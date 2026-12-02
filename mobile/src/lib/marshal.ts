@@ -135,6 +135,18 @@ export interface RosterEntry {
   id: string
   deviceId: string
   name: string
+  agentId?: string
+  isPrimary?: boolean
+  model?: string
+  permission?: string
+  brief?: string
+  directSessionId?: string
+  status?: string
+  managedCount?: number
+  managedRunningCount?: number
+  managedSessionIds?: string[]
+  excludedSessionIds?: string[]
+  sessionWorkspaces?: Record<string, string>
 }
 
 export interface BoardReceipt {
@@ -428,9 +440,34 @@ export class MarshalApi {
       const id = typeof item.id === 'string' ? item.id : item.agent === 'dsh' ? undefined : item.agent
       if (typeof id !== 'string' || !id || typeof item.deviceId !== 'string' || !item.deviceId
         || typeof item.name !== 'string' || !item.name) return []
-      return [{ id, deviceId: item.deviceId, name: item.name }]
+      const sessionWorkspaces = typeof item.sessionWorkspaces === 'object' && item.sessionWorkspaces !== null && !Array.isArray(item.sessionWorkspaces)
+        ? Object.fromEntries(Object.entries(item.sessionWorkspaces as Record<string, unknown>).filter(([, v]) => typeof v === 'string')) as Record<string, string>
+        : undefined
+      return [{
+        id,
+        deviceId: item.deviceId,
+        name: item.name,
+        ...(typeof item.agentId === 'string' && item.agentId ? { agentId: item.agentId } : {}),
+        ...(item.isPrimary === true ? { isPrimary: true } : {}),
+        ...(typeof item.model === 'string' && item.model ? { model: item.model } : {}),
+        ...(typeof item.permission === 'string' && item.permission ? { permission: item.permission } : {}),
+        ...(typeof item.brief === 'string' && item.brief ? { brief: item.brief } : {}),
+        ...(typeof item.directSessionId === 'string' && item.directSessionId ? { directSessionId: item.directSessionId } : {}),
+        ...(typeof item.status === 'string' && item.status ? { status: item.status } : {}),
+        ...(typeof item.managedCount === 'number' ? { managedCount: item.managedCount } : {}),
+        ...(typeof item.managedRunningCount === 'number' ? { managedRunningCount: item.managedRunningCount } : {}),
+        ...(Array.isArray(item.managedSessionIds) ? { managedSessionIds: item.managedSessionIds.filter((s): s is string => typeof s === 'string') } : {}),
+        ...(Array.isArray(item.excludedSessionIds) ? { excludedSessionIds: item.excludedSessionIds.filter((s): s is string => typeof s === 'string') } : {}),
+        ...(sessionWorkspaces && Object.keys(sessionWorkspaces).length ? { sessionWorkspaces } : {}),
+      }]
     }) : []
     return { ok: true, data: agents }
+  }
+
+  async decideMemoryProposal(deviceId: string, proposalId: string, decision: 'approve' | 'reject'): Promise<ApiResult<{ commandId?: string }>> {
+    return this.request<{ commandId?: string }>('/marshal/api/memory', {
+      body: { deviceId, action: 'decide-proposal', proposalId, decision },
+    })
   }
 
   async board(): Promise<ApiResult<{ tasks: Ticket[]; revisions: Record<string, number>; receipts: BoardReceipt[] }>> {

@@ -50,8 +50,21 @@ export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
         if (agent === undefined) throw new Error('agent-not-found');
         return agent;
     };
-    const chatMember = async (teamId, memberId, signal, purpose) =>
-        (await request('/dsh-agents/api/run', { teamId, memberId, ...(purpose ? { purpose } : {}) }, signal)).run;
+    let supportsRunPurpose = null;
+    const chatMember = async (teamId, memberId, signal, purpose) => {
+        if (purpose && supportsRunPurpose !== false) {
+            try {
+                const data = await request('/dsh-agents/api/run', { teamId, memberId, purpose }, signal);
+                supportsRunPurpose = true;
+                return data.run;
+            } catch (error) {
+                const msg = String(error?.message || '');
+                if (!msg.includes('invalid-request') && !msg.includes('HTTP 400')) throw error;
+                supportsRunPurpose = false;
+            }
+        }
+        return (await request('/dsh-agents/api/run', { teamId, memberId }, signal)).run;
+    };
     return {
         async workspace(id, signal) {
             const state = await request('/dsh-agents/api/state', undefined, signal);
@@ -59,6 +72,17 @@ export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
             return typeof workspace?.path === 'string' ? workspace.path : undefined;
         },
         chatMember,
+        async unpinWorkspace(team) {
+            if (!team?.id || !team?.name) return;
+            return request('/dsh-agents/api/team', {
+                team: {
+                    id: team.id,
+                    name: team.name,
+                    ...(team.description ? { description: team.description } : {}),
+                    ...(team.leadPreset ? { leadPreset: team.leadPreset } : {}),
+                },
+            });
+        },
         async list() {
             return collect(await request('/dsh-agents/api/state'));
         },

@@ -4,7 +4,7 @@
       const title = String(ws.title || ws.name || '').trim();
       const path = String(ws.path || '').trim();
       if (title.startsWith('Agent · ')) return true;
-      if (path.includes('/.dsh-marshal/agents/Agent · ') || /\/Agent · [^/]+$/.test(path)) return true;
+      if (/[\\/]\.dsh-marshal[\\/]agents(?:[\\/]|$)/.test(path) || /\/Agent · [^/]+$/.test(path)) return true;
       return false;
     }
     function resolveNavTarget(raw) {

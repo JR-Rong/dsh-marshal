@@ -125,7 +125,8 @@ async function readPhoneMemory(memory, allowContent) {
     if (!allowContent)
         return { code: 'withheld' };
     try {
-        const result = await memory?.readPhone?.({ allowContent, capBytes: 24_000 });
+        const includeScoped = typeof memory?.approveProposal === 'function';
+        const result = await memory?.readPhone?.({ allowContent, capBytes: 24_000, ...(includeScoped ? { includeScoped: true } : {}) });
         if (typeof result === 'object' && result !== null) {
             const { entries, code } = result;
             if (code === 'withheld')
@@ -210,11 +211,28 @@ export function startPhoneRelay(input) {
         const memory = grant && grant.connectionId === current?.connectionId && grant.policyRevision === current.policyRevision
             ? { ...faces.memory, ...grant }
             : { code: 'withheld' };
-        const [first] = await Promise.all([
+        const [first, memRes] = await Promise.all([
             postBoard(faces),
             post('memory', memory),
             faces.roster === null ? undefined : post('roster', { agents: faces.roster }),
         ]);
+        if (!stopped && memRes?.status === 200) {
+            const decisions = Array.isArray(memRes.body?.decisions) ? memRes.body.decisions : [];
+            const settledDecisions = [];
+            const memHost = input.host()?.memory;
+            for (const item of decisions) {
+                if (typeof item?.id !== 'string' || typeof item.proposalId !== 'string') continue;
+                try {
+                    if (item.decision === 'approve') await memHost?.approveProposal?.(item.proposalId);
+                    else if (item.decision === 'reject') await memHost?.rejectProposal?.(item.proposalId);
+                    settledDecisions.push(item.id);
+                } catch { /* ignore */ }
+            }
+            if (!stopped && settledDecisions.length > 0 && current) {
+                const refreshed = await readPhoneMemory(memHost, true);
+                await post('memory', { ...refreshed, ...current, settledDecisions });
+            }
+        }
         if (stopped || first.status !== 200)
             return;
         const commands = Array.isArray(first.body?.commands)

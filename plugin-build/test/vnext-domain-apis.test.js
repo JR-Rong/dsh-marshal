@@ -902,32 +902,55 @@ test('un-roomed plain card hitting permission error on tasks/revise persists blo
     } finally { app.close(); }
 });
 
-test('each agent gets its own registered Workspace and an unbound run is not the 1:1 home', async () => {
+test('agents stay decoupled from Host Workspaces, unbound 1:1 runs work directly, and primary agent tracks workspace sessions', async () => {
     const home = mkdtempSync(join(tmpdir(), 'marshal-home-'));
     const savedHome = process.env.HOME;
     process.env.HOME = home;
-    const items = [{ id: 'project', path: '/elsewhere', sessionIds: [] }];
+    const removed = [];
+    const items = [
+        { id: 'project', title: 'dsh-marshal', path: '/elsewhere', sessionIds: ['other'] },
+        { id: 'legacy-pseudo', title: '丞相', path: join(home, '.dsh-marshal', 'agents', '丞相'), sessionIds: ['casual-1'] },
+    ];
     const workspaceRegistry = {
         list: () => items,
-        async create(path) { const workspace = { id: 'agent-ws', path: realpathSync(path), sessionIds: [] }; items.push(workspace); return workspace; },
+        async create() { throw new Error('must not register pseudo Host Workspace'); },
+        async remove(id) { removed.push(id); },
     };
-    const app = fixture({ workspaceRegistry });
+    const app = fixture({
+        workspaceRegistry,
+        history: () => [{ seq: 1, type: 'user/message', data: { id: 'u1', content: [{ type: 'text', text: '汇报进展' }] } }],
+    });
     try {
         const headers = await app.signIn();
         const ensure = name => app.request('POST', '/marshal/agents/agent-workspace', { name }, headers);
         const first = await ensure('丞相');
         assert.equal(first.status, 200);
-        assert.equal(first.body.workspaceId, 'agent-ws');
-        assert.equal(first.body.created, true);
+        assert.equal(first.body.workspaceId, null);
+        assert.equal(first.body.decoupled, true);
         assert.equal(first.body.path, realpathSync(join(home, '.dsh-marshal', 'agents', '丞相')));
-        const again = await ensure('丞相');
-        assert.deepEqual([again.body.workspaceId, again.body.created, items.length], ['agent-ws', false, 2]);
+        assert.deepEqual(removed, ['legacy-pseudo']);
         assert.equal((await ensure('')).status, 400);
         assert.equal((await ensure('../escape')).body.path, realpathSync(join(home, '.dsh-marshal', 'agents', '-escape')));
-        const sessions = () => app.request('GET', '/marshal/agent-direct-sessions?agentKey=coder', undefined, headers);
-        assert.equal((await sessions()).body.mainSession, null);
-        items[1].sessionIds.push('main');
-        assert.equal((await sessions()).body.mainSession.id, 'main');
+
+        // Unbound 1:1 direct session is immediately recognized as mainSession without needing a Host Workspace
+        const sessions = await app.request('GET', '/marshal/agent-direct-sessions?agentKey=coder', undefined, headers);
+        assert.equal(sessions.status, 200);
+        assert.equal(sessions.body.isPrimary, true);
+        assert.equal(sessions.body.mainSession.id, 'main');
+
+        // Overview identifies primaryAgentKey and attributes real workspace sessions to primary agent
+        const overview = await app.request('GET', '/marshal/desktop/overview', undefined, headers);
+        assert.equal(overview.status, 200);
+        assert.equal(overview.body.primaryAgentKey, 'node-one/squad/coder');
+        assert.equal(overview.body.agents.items[0].isPrimary, true);
+
+        // Embedded official chat endpoints serve history and accept direct prompts
+        const hist = await app.request('GET', '/marshal/agents/direct-session/history?sessionId=main', undefined, headers);
+        assert.equal(hist.status, 200);
+        assert.equal(Array.isArray(hist.body.frames), true);
+        const sent = await app.request('POST', '/marshal/agents/direct-session/prompt', { sessionId: 'main', text: '继续推进' }, headers);
+        assert.equal(sent.status, 200);
+        assert.equal(sent.body.status, 'accepted');
     } finally {
         app.close();
         if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

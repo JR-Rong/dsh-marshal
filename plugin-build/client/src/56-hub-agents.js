@@ -29,6 +29,8 @@
       const [drawer, setDrawer] = React.useState(false);
       const [workspaceId, setWorkspace] = React.useState('');
       const [draft, setDraft] = React.useState(null);
+      const [creating, setCreating] = React.useState(false);
+      const [newAgent, setNewAgent] = React.useState({ name: '', brief: '', model: '', permission: 'workspace-write' });
       const overview = data.directory?.overview;
       const workspaces = (data.workspaces?.workspaces ?? data.library?.workspaces ?? []).filter(row => !isPseudoAgentWorkspace(row));
       const workspace = workspaceId || (workspaces.length === 1 ? workspaces[0].id : '');
@@ -68,8 +70,44 @@
       });
       return h('section', { className: 'mv-scope mv-room', 'aria-label': '智能体与集群' },
         h('header', { className: 'mv-actions' }, h('h2', { className: 'mv-copy mv-voice-title' }, '智能体与集群'),
-          onOpenChats && h(MvButton, { label: '历史单聊', onClick: onOpenChats }),
+          h(MvButton, { icon: 'plus', label: creating ? '收起新建' : '新建智能体', onClick: () => { setSub('pool'); setCreating(v => !v); } }),
+          h(MvButton, { icon: 'chat', label: '发起群聊', onClick: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'groups' })); } }),
+          onOpenChats && h(MvButton, { label: '单聊与历史', onClick: onOpenChats }),
           h(MvButton, { label: '设备节点', 'aria-expanded': drawer, onClick: () => setDrawer(true) })),
+        creating && h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '新建智能体' },
+          h('strong', null, '新建独立智能体（无需绑定代码工作区，自带专属长期记忆）'),
+          h('input', { value: newAgent.name, placeholder: '智能体名称（例如：架构师、独立审查员）', style: uiInput,
+            onChange: e => setNewAgent(prev => ({ ...prev, name: e.target.value })) }),
+          h('textarea', { rows: 3, value: newAgent.brief, placeholder: '角色职责与人设说明（系统提示词）…', style: uiInput,
+            onChange: e => setNewAgent(prev => ({ ...prev, brief: e.target.value })) }),
+          h('div', { className: 'mv-actions' },
+            h('input', { value: newAgent.model, placeholder: '指定模型（留空跟随默认，如 deepseek-account/deepseek-flash）', style: { ...uiInput, flex: 1 },
+              onChange: e => setNewAgent(prev => ({ ...prev, model: e.target.value })) }),
+            h('select', { 'aria-label': '默认权限', value: newAgent.permission, style: { ...uiInput, width: 'auto' },
+              onChange: e => setNewAgent(prev => ({ ...prev, permission: e.target.value })) },
+              h('option', { value: 'read-only' }, '只读'),
+              h('option', { value: 'workspace-write' }, '工作区读写'),
+              h('option', { value: 'danger-full-access' }, '完全访问')),
+            h(MvButton, {
+              label: action.busy ? '创建中…' : '确认创建',
+              disabled: action.busy || !newAgent.name.trim(),
+              onClick: () => action.run(async signal => {
+                const name = newAgent.name.trim();
+                const suffix = Math.random().toString(36).slice(2, 8);
+                const created = await fetchJson('dsh-agents/api/team', { team: { name: 'marshal-agent:' + name.replace(/\s+/g, '-').slice(0, 40) + '-' + suffix } }, false, signal);
+                const memberDraft = {
+                  name,
+                  ...(newAgent.brief.trim() ? { brief: newAgent.brief.trim() } : {}),
+                  ...(newAgent.model.trim() ? { model: newAgent.model.trim() } : {}),
+                  ...(newAgent.permission ? { permission: newAgent.permission } : {}),
+                };
+                await fetchJson('dsh-agents/api/member', { teamId: created.team.id, member: memberDraft }, false, signal);
+                setNewAgent({ name: '', brief: '', model: '', permission: 'workspace-write' });
+                setCreating(false);
+                try { window.dispatchEvent(new CustomEvent('marshal:agents-changed')); } catch {}
+                refresh();
+              }),
+            }))),
         h('div', { className: 'mv-actions', role: 'group', 'aria-label': '智能体与集群分类' },
           h(MvButton, { label: '智能体团队', 'aria-pressed': sub !== 'rosters', onClick: () => setSub('pool') }),
           h(MvButton, { label: '工作区默认阵容', 'aria-pressed': sub === 'rosters', onClick: () => setSub('rosters') })),

@@ -1087,8 +1087,27 @@ export function registerMarshalRoutes(options) {
             json(res, 200, { ok: true, entries: phone.readMemory(auth) });
             return;
         }
-        if (req.method !== 'POST' || parsed.kind !== 'node') {
-            deny(res, 403, 'forbidden');
+        if (req.method !== 'POST') {
+            deny(res, 405, 'method-not-allowed');
+            return;
+        }
+        if (parsed.kind === 'phone') {
+            const auth = phone.authenticate(parsed.token);
+            if (!auth.ok) {
+                deny(res, 401, 'unauthorized');
+                return;
+            }
+            const read = await readJsonBody(req, res, SMALL_BODY_LIMIT);
+            if (!read.ok)
+                return;
+            try {
+                const queued = phone.queueMemoryDecision(auth, asRecord(read.value) ?? {});
+                json(res, 200, { ok: true, code: 'queued', ...queued });
+            }
+            catch (err) {
+                const code = typeof err === 'object' && err !== null && typeof err.code === 'string' ? err.code : 'invalid';
+                json(res, code === 'forbidden' ? 403 : code === 'size-limit' ? 429 : 400, { ok: false, code });
+            }
             return;
         }
         const auth = phone.authenticateNode(parsed.token);
@@ -1099,8 +1118,8 @@ export function registerMarshalRoutes(options) {
         const read = await readJsonBody(req, res, 65_536);
         if (!read.ok)
             return;
-        phone.writeMemory(auth, asRecord(read.value) ?? {});
-        json(res, 200, { ok: true });
+        const out = phone.writeMemory(auth, asRecord(read.value) ?? {});
+        json(res, 200, { ok: true, ...(out?.decisions?.length ? { decisions: out.decisions } : {}) });
     }));
     register('/marshal/api/roster', guard(async (req, res) => {
         if (phone === undefined) {

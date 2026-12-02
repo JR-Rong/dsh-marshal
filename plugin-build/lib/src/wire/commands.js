@@ -50,9 +50,18 @@ const ConfigureArgsSchema = z.object({
 }).strict();
 // acquire 不携带参数：是否可取得写权只能由适配器按排他证据裁定。
 const AcquireArgsSchema = z.object({}).strict();
+const CreateAgentDraftSchema = z.object({
+    name: z.string().min(1).max(80),
+    brief: z.string().max(4000).optional(),
+    model: z.string().max(160).optional(),
+    permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+}).strict();
 const CreateArgsSchema = z.object({
     // cwd 只接受显式、有界路径；缺省由适配器决定，不猜机器目录。
     cwd: z.string().min(1).max(4096).optional(),
+    rosterAgentId: z.string().min(1).max(200).optional(),
+    forceNew: z.boolean().optional(),
+    createAgent: CreateAgentDraftSchema.optional(),
 }).strict();
 // fork 的目标是父会话，新会话身份由原生返回。
 const ForkArgsSchema = z.object({}).strict();

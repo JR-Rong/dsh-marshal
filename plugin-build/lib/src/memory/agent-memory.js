@@ -132,11 +132,29 @@ export function workspaceKey(cwd) {
 
 export function isPseudoAgentWorkspace(ws) {
     if (!ws || typeof ws !== 'object') return false;
-    const title = String(ws.title ?? '').trim();
+    const title = String(ws.title ?? ws.name ?? '').trim();
     const path = String(ws.path ?? '').trim();
     if (/^Agent\s*·\s*/.test(title)) return true;
-    if (/\/\.dsh-marshal\/agents\/Agent\s*·\s*/.test(path)) return true;
+    if (/[\\/]\.dsh-marshal[\\/]agents(?:[\\/]|$)/.test(path)) return true;
     return false;
+}
+
+export function isResidentAgentTeam(team) {
+    const name = String(team?.name ?? '');
+    return name === '智能体库' || name.startsWith('marshal-agent:');
+}
+
+export function resolvePrimaryAgentMember(teams) {
+    const candidates = [];
+    for (const team of Array.isArray(teams) ? teams : []) {
+        if (!isResidentAgentTeam(team)) continue;
+        for (const member of Array.isArray(team?.members) ? team.members : []) {
+            if (!member || typeof member.id !== 'string' || !member.id) continue;
+            candidates.push({ team, member, createdAt: member.createdAt ?? team.createdAt ?? Infinity });
+        }
+    }
+    candidates.sort((a, b) => a.createdAt - b.createdAt);
+    return candidates[0];
 }
 
 export function resolveWorkspaceIdForCwd(cwd, workspaces) {
@@ -167,30 +185,43 @@ export function resolveMemoryIdentity(context, options = {}) {
     const run = Array.isArray(ledger.runs) ? ledger.runs.find(entry => entry?.sessionId === sessionId) : undefined;
     let team = run === undefined ? undefined : (ledger.teams ?? []).find(entry => entry?.id === run.teamId);
     let member = team === undefined ? undefined : (team.members ?? []).find(entry => entry?.id === run.memberId);
-    const registeredAgent = member !== undefined;
+    let registeredAgent = member !== undefined;
     let name = member?.name;
-    if (member === undefined && cwd !== '') {
-        const root = resolve(options.agentsRoot ?? join(homedir(), '.dsh-marshal', 'agents'));
+    const agentsRoot = resolve(options.agentsRoot ?? join(homedir(), '.dsh-marshal', 'agents'));
+    const inAgentsHome = cwd !== '' && (() => {
         const absolute = resolve(cwd);
-        if (absolute === root || absolute.startsWith(root + sep)) {
-            const folder = absolute.slice(root.length).replace(/^[/\\]+/, '').split(/[/\\]/)[0];
-            if (folder.startsWith(AGENT_PREFIX)) name = folder.slice(AGENT_PREFIX.length).trim();
-            if (name !== undefined) {
-                const found = findMember(ledger.teams, name);
-                if (found !== undefined) { team = found.team; member = found.member; }
-            }
+        return absolute === agentsRoot || absolute.startsWith(agentsRoot + sep);
+    })();
+    if (member === undefined && inAgentsHome) {
+        const folder = resolve(cwd).slice(agentsRoot.length).replace(/^[/\\]+/, '').split(/[/\\]/)[0];
+        const candidateName = folder.startsWith(AGENT_PREFIX) ? folder.slice(AGENT_PREFIX.length).trim() : folder.trim();
+        if (candidateName !== '') {
+            name = candidateName;
+            const found = findMember(ledger.teams, candidateName);
+            if (found !== undefined) { team = found.team; member = found.member; registeredAgent = true; }
         }
     }
     const agentId = member?.id ?? (name === undefined ? undefined : 'legacy:' + name);
     const workspaces = Array.isArray(options.workspaces)
         ? options.workspaces
         : (options.ledger === undefined ? readRegisteredWorkspaces() : []);
-    const workspaceId = team?.workspaceId ?? (cwd === '' ? undefined : resolveWorkspaceIdForCwd(cwd, workspaces));
+    const pinnedWorkspace = team?.workspaceId ? workspaces.find(ws => ws?.id === team.workspaceId) : undefined;
+    const realTeamWorkspaceId = team?.workspaceId && (!pinnedWorkspace || !isPseudoAgentWorkspace(pinnedWorkspace))
+        ? team.workspaceId
+        : undefined;
+    const isDirectUnbound = (run?.purpose === 'direct' && !realTeamWorkspaceId) || inAgentsHome;
+    const workspaceId = isDirectUnbound
+        ? undefined
+        : (realTeamWorkspaceId ?? (cwd === '' ? undefined : resolveWorkspaceIdForCwd(cwd, workspaces)));
+    const matchedWorkspace = workspaceId ? workspaces.find(ws => ws?.id === workspaceId && !isPseudoAgentWorkspace(ws)) : undefined;
+    const primary = agentId === undefined ? resolvePrimaryAgentMember(ledger.teams) : undefined;
     return {
         agentId,
         registeredAgent,
         agentName: name,
+        ...(primary?.member?.id ? { managedByAgentId: primary.member.id, managedByAgentName: primary.member.name } : {}),
         workspaceId,
+        ...(matchedWorkspace?.title ? { workspaceTitle: matchedWorkspace.title } : {}),
         workspacePath: cwd === '' ? undefined : cwd,
         sessionId,
         session,
@@ -268,8 +299,18 @@ function completedDialog(session, endEvent) {
 function captureSummary(service, session, endEvent) {
     const dialog = completedDialog(session, endEvent);
     if (dialog.length === 0) return undefined;
-    const { agentId, sessionId } = service.identity({ session });
-    return agentId === undefined ? undefined : { agentId, sessionId, dialog };
+    const identity = service.identity({ session });
+    if (service.isGroup(identity)) return undefined;
+    const ownerAgentId = identity.agentId ?? identity.managedByAgentId;
+    if (ownerAgentId === undefined) return undefined;
+    return {
+        agentId: ownerAgentId,
+        managedSession: identity.agentId === undefined && identity.managedByAgentId !== undefined,
+        workspaceId: identity.workspaceId,
+        workspaceTitle: identity.workspaceTitle ?? (identity.workspacePath ? identity.workspacePath.split(/[/\\]/).filter(Boolean).pop() : undefined),
+        sessionId: identity.sessionId,
+        dialog,
+    };
 }
 
 function heuristicSummary(dialog) {
@@ -547,10 +588,23 @@ async function writeSummary(service, snapshot) {
     for (const raw of entries) {
         const entry = normalizeRefined(raw);
         if (entry === undefined) continue;
-        const stored = await service.rememberEntry('agent', snapshot.agentId, entry, {
-            sessionId: snapshot.sessionId, deviceId: service.deviceId,
+        const wsLabel = snapshot.workspaceTitle || snapshot.workspaceId;
+        const agentEntry = snapshot.managedSession && wsLabel
+            ? {
+                ...entry,
+                title: ('[工作区 · ' + wsLabel + '] ' + entry.title).slice(0, 120),
+                tags: [...new Set([...(Array.isArray(entry.tags) ? entry.tags : []), 'workspace-progress', String(wsLabel).slice(0, 32)])],
+            }
+            : entry;
+        const stored = await service.rememberEntry('agent', snapshot.agentId, agentEntry, {
+            sessionId: snapshot.sessionId, deviceId: service.deviceId, workspaceId: snapshot.workspaceId,
         });
         if (stored !== undefined) written++;
+        if (snapshot.managedSession && snapshot.workspaceId) {
+            await service.rememberEntry('workspace', snapshot.workspaceId, entry, {
+                sessionId: snapshot.sessionId, deviceId: service.deviceId, workspaceId: snapshot.workspaceId,
+            }).catch(() => undefined);
+        }
     }
     return written;
 }
@@ -670,17 +724,70 @@ export function createAgentMemoryService({ root, logger, deviceId, hubUrl, token
         return '';
     };
     service.summarizeSession = session => writeSummary(service, captureSummary(service, session));
-    service.readPhone = ({ allowContent, capBytes }) => {
+    service.readPhone = ({ allowContent, capBytes, includeScoped = false }) => {
         if (!allowContent) return { code: 'withheld' };
         const entries = [];
         let remaining = Number.isSafeInteger(capBytes) ? Math.max(0, Math.min(24_000, capBytes)) : 0;
-        for (const item of store.list('global', 'global', { visibility: 'all', limit: 24 })) {
-            const text = (item.title + '\n' + item.content)
-                .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').slice(0, 2000);
+        const clean = str => String(str ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
+        const pushRow = (item, layer, agent, extra = {}) => {
+            const text = clean((item.title ? item.title + '\n' : '') + (item.content ?? '')).slice(0, 2000);
             const size = Buffer.byteLength(text);
-            if (size === 0 || size > remaining) continue;
-            entries.push({ id: item.id, layer: 'global', agent: '', text });
+            if (size === 0 || size > remaining) return false;
             remaining -= size;
+            if (!includeScoped) {
+                entries.push({ id: item.id, layer, agent, text });
+                return true;
+            }
+            entries.push({
+                id: item.id,
+                layer,
+                agent,
+                title: clean(item.title).slice(0, 120),
+                text,
+                kind: item.kind ?? 'fact',
+                clarity: item.clarity ?? 'clear',
+                importance: typeof item.importance === 'number' ? item.importance : 0.7,
+                pinned: item.pinned === true,
+                ...(Array.isArray(item.tags) && item.tags.length > 0 ? { tags: item.tags.slice(0, 8) } : {}),
+                ...(typeof item.cue === 'string' && item.cue ? { cue: clean(item.cue).slice(0, 160) } : {}),
+                ...(typeof item.sourceSession === 'string' && item.sourceSession ? { sourceSession: item.sourceSession } : {}),
+                ...extra,
+            });
+            return true;
+        };
+        for (const item of store.list('global', 'global', { visibility: 'all', limit: 24 })) {
+            pushRow(item, 'global', '');
+        }
+        if (includeScoped) {
+            const currentLedger = ledger ?? readLedger();
+            const memberToRoster = new Map();
+            for (const team of Array.isArray(currentLedger?.teams) ? currentLedger.teams : []) {
+                if (!isResidentAgentTeam(team)) continue;
+                for (const member of Array.isArray(team?.members) ? team.members : []) {
+                    if (!member?.id) continue;
+                    memberToRoster.set(member.id, team.id + '/' + member.id);
+                }
+            }
+            for (const prop of store.listProposals('pending').slice(0, 16)) {
+                const rawAgent = prop.agentId ?? '';
+                pushRow(prop, 'global', memberToRoster.get(rawAgent) ?? rawAgent, { pending: true, status: 'pending' });
+            }
+            for (const team of Array.isArray(currentLedger?.teams) ? currentLedger.teams : []) {
+                if (!isResidentAgentTeam(team)) continue;
+                for (const member of Array.isArray(team?.members) ? team.members : []) {
+                    if (!member?.id) continue;
+                    const rosterId = team.id + '/' + member.id;
+                    for (const item of store.list('agent', member.id, { limit: 16 })) {
+                        pushRow(item, 'private', rosterId);
+                    }
+                }
+            }
+            for (const ws of currentWorkspaces()) {
+                if (!ws?.id || isPseudoAgentWorkspace(ws)) continue;
+                for (const item of store.list('workspace', ws.id, { limit: 12 })) {
+                    pushRow(item, 'workspace', '', { tags: [...new Set([...(item.tags ?? []), ws.title || ws.id])].slice(0, 8) });
+                }
+            }
         }
         return { entries };
     };

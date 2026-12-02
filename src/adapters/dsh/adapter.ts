@@ -19,13 +19,14 @@ const TURN_BINDING_MISSING = 'interrupt requires an atomic turn binding'
  * attached 表示已连接同一 DSH 原生宿主。prompt 由该宿主恢复并受理，
  * 不需要另起运行时；这不是跨窗口排他声明。
  */
-function buildCapability(surface: DshSurface): Capability {
+function buildCapability(surface: DshSurface, canCreate = false): Capability {
   const operations = new Set<Operation>(['prompt', 'answer', 'cancel'])
   const unavailable: Record<string, string> = {
-    create: 'not-exposed-in-v0',
+    ...(canCreate ? {} : { create: 'not-exposed-in-v0' }),
     fork: 'not-exposed-in-v0',
     configure: 'read-only-in-v0',
   }
+  if (canCreate) operations.add('create')
   if (!surface.history) unavailable['observe.history'] = 'history-unavailable'
   // interrupt 只在原生控制器给出 atomic turn binding 时开放；否则关闭并说明原因。
   if (surface.activeTurn !== undefined && surface.cancelTurn !== undefined) {
@@ -58,6 +59,7 @@ export interface DshAdapterOptions {
   readonly deviceId: string
   readonly nodeEpoch: string
   readonly answers?: AnswerSink
+  readonly createSession?: (args: Record<string, unknown>) => Promise<{ sessionId: string; rosterAgentId?: string }>
 }
 
 export function createDshAdapter(surface: DshSurface, options: DshAdapterOptions) {
@@ -72,7 +74,7 @@ export function createDshAdapter(surface: DshSurface, options: DshAdapterOptions
     nodeEpoch: options.nodeEpoch, seq: nextSeq(sessionId), ts: Date.now(), kind, payload,
   })
 
-  const capability = buildCapability(surface)
+  const capability = buildCapability(surface, typeof options.createSession === 'function')
   const dedupe = createEventDeduper()
   let completeness: SnapshotCompleteness = 'unconfirmed'
 
@@ -180,6 +182,13 @@ export function createDshAdapter(surface: DshSurface, options: DshAdapterOptions
     async execute(command: { op: string; target: { sessionId: string }; args?: unknown }): Promise<unknown> {
       const sessionId = command.target.sessionId
       switch (command.op) {
+        case 'create': {
+          if (typeof options.createSession !== 'function') {
+            throw new PreCallRejection('unsupported', 'not-exposed-in-v0')
+          }
+          const args = (command.args ?? {}) as Record<string, unknown>
+          return await options.createSession(args)
+        }
         case 'observe':
           // 跟随由 runner 的订阅表处理；适配器没有只读历史入口。
           throw new PreCallRejection('unsupported', 'history-unavailable')
