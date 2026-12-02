@@ -114,6 +114,14 @@ export function createDshAdapter(surface, options) {
     return {
         agent: 'dsh',
         ...(surface.controls ? { controls: surface.controls } : {}),
+        ...(typeof options.createSession === 'function'
+            ? {
+                async createSession(request) {
+                    const created = await options.createSession(request);
+                    return { ...created, runtimeEpoch: options.nodeEpoch };
+                },
+            }
+            : {}),
         capabilities(_sessionId) { return capability; },
         get snapshotCompleteness() { return completeness; },
         frame,

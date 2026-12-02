@@ -2282,7 +2282,7 @@ function sessionsView(): Child[] {
     const primaryMatches = !q || Boolean(primary && [primary.name, primary.brief || '', primary.model || '', dev.name].join(' ').toLowerCase().includes(q)) || filteredManaged.length > 0
     if (primaryMatches && (primary || filteredManaged.length > 0)) {
       const runningCount = managedRows.filter(r => r.running).length
-      const defaultExpanded = q !== '' || runningCount > 0 || managedRows.length <= 6 || !primary
+      const defaultExpanded = q !== '' || managedRows.length <= 5 || !primary
       const expanded = managedFoldState.get(dev.id) ?? defaultExpanded
       const shownManaged = filteredManaged.slice(0, sessionLimit)
       primaryCards.push(el('section', { class: 'card agent-group', 'aria-label': `驻机主智能体 · ${dev.name}` },

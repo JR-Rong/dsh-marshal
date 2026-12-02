@@ -188,7 +188,7 @@ export async function applyBoardCommand(host, command) {
 }
 export function startPhoneRelay(input) {
     let stopped = false;
-    let running = false;
+    let inFlight = null;
     const post = (path, body) => postNodeJsonRead({
         origin: input.origin,
         path: '/marshal/api/' + path,
@@ -264,16 +264,26 @@ export function startPhoneRelay(input) {
         if (!stopped)
             await postBoard(after ?? { tasks: null, revision: null }, { applied, rejected });
     };
-    const run = () => {
-        if (stopped || running)
+    const runOnce = () => {
+        if (stopped)
+            return Promise.resolve();
+        if (inFlight)
+            return inFlight;
+        inFlight = tick().catch(() => { }).finally(() => { inFlight = null; });
+        return inFlight;
+    };
+    const run = () => { void runOnce(); };
+    const syncNow = async () => {
+        if (stopped)
             return;
-        running = true;
-        void tick().catch(() => { }).finally(() => { running = false; });
+        if (inFlight)
+            await inFlight;
+        await runOnce();
     };
     const timer = setInterval(run, input.intervalMs ?? 15_000);
     timer.unref?.();
     run();
-    return () => { stopped = true; clearInterval(timer); };
+    return Object.assign(() => { stopped = true; clearInterval(timer); }, { syncNow });
 }
 function postNodeJsonRead(input) {
     const url = new URL(input.path, input.origin);

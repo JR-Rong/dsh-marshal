@@ -189,6 +189,7 @@ function applyNode(ctx, config) {
             throw new Error('marshal: agents no-web-server');
         },
     });
+    let stopRelay;
     if (config.agents.includes('dsh')) {
         let dshRelay;
         const dshSurface = createDshSurface(ctx.sessionController);
@@ -216,6 +217,7 @@ function applyNode(ctx, config) {
                     catch { run = await nodeAgentsClient.chatMember(createdTeam.id, member.id, AbortSignal.timeout(15_000)); }
                     publishInventory();
                     void nodeSync?.begin();
+                    await stopRelay?.syncNow?.().catch(() => {});
                     return { sessionId: run.sessionId, rosterAgentId: createdTeam.id + '/' + member.id };
                 }
                 if (typeof args?.rosterAgentId === 'string' && args.rosterAgentId.trim() !== '') {
@@ -263,6 +265,7 @@ function applyNode(ctx, config) {
                     catch { run = await nodeAgentsClient.chatMember(chosenTeam.id, chosenMember.id, AbortSignal.timeout(15_000)); }
                     publishInventory();
                     void nodeSync?.begin();
+                    await stopRelay?.syncNow?.().catch(() => {});
                     return { sessionId: run.sessionId, rosterAgentId: chosenTeam.id + '/' + chosenMember.id };
                 }
                 if (typeof ctx.sessionController?.create === 'function') {
@@ -693,7 +696,7 @@ function applyNode(ctx, config) {
             ...(roster === undefined ? {} : { roster }),
         };
     };
-    const stopRelay = config.hubUrl !== undefined && config.token !== undefined && config.deviceId !== undefined
+    stopRelay = config.hubUrl !== undefined && config.token !== undefined && config.deviceId !== undefined
         ? startPhoneRelay({
             host: phoneHost,
             contentGrant: () => {
