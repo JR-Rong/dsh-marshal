@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { mountSidebarConnection } from "./sidebar.js";
 import { parseConfig } from "./config.js";
 import { decodeFrame, encodeFrame } from "./wire/frames.js";
-import { readAgentsLedger } from "./groups/inventory.js";
+import { agentsLedgerPath, readAgentsLedger } from "./groups/inventory.js";
 import { createDshSurface } from "./adapters/dsh/surface.js";
 import { createDshAdapter } from "./adapters/dsh/adapter.js";
 import { createCodexAdapter } from "./agents/codex/adapter.js";
@@ -26,7 +26,9 @@ import { createPrivacyProjector } from "./node/privacy.js";
 import { mountSetup } from "./setup.js";
 import { mountDispatch } from "./dispatch/mount.js";
 import { attachFileProposals, mountMemory } from "./memory/mount.js";
-import { mountAgentMemory } from "./memory/agent-memory.js";
+import { isPseudoAgentWorkspace, isResidentAgentTeam, mountAgentMemory } from "./memory/agent-memory.js";
+import { createAgentsHttpClient } from "./groups/agent-tools.js";
+import { readWorkspaceRegistry } from "./groups/session-titles.js";
 import { mountGroups } from "./groups/mount.js";
 import { mountWorkspaceIdentity } from "./groups/workspace-identity.js";
 export const name = 'marshal';
@@ -172,15 +174,108 @@ function applyNode(ctx, config) {
         routes.set(agent, { adapter, follower, runtime: { projector: () => currentProjector(agent), audit, inputs,
                 ...(config.allowDiscussion ? { discussion: (frame, args) => discussions.execute(frame, args) } : {}) } });
     };
+    const resolveLocalWebOrigin = () => {
+        const ws = lookupService(ctx, 'webServer') ?? ctx.webServer;
+        if (typeof ws?.getOrigin === 'function') {
+            try { const o = ws.getOrigin(); if (o) return o; } catch { /* ignore */ }
+        }
+        if (typeof ws?.port === 'number') return 'http://127.0.0.1:' + ws.port;
+        return '';
+    };
+    const nodeAgentsClient = createAgentsHttpClient({
+        baseUrl: () => {
+            const origin = resolveLocalWebOrigin();
+            if (origin) return origin;
+            throw new Error('marshal: agents no-web-server');
+        },
+    });
+    let stopRelay;
     if (config.agents.includes('dsh')) {
         let dshRelay;
-        const dshAdapter = createDshAdapter(createDshSurface(ctx.sessionController), {
+        const dshSurface = createDshSurface(ctx.sessionController);
+        const dshAdapter = createDshAdapter(dshSurface, {
             deviceId: config.deviceId,
             nodeEpoch,
             answers: {
                 settle: (sessionId, requestId, answers) => dshRelay?.settle(sessionId, requestId, answers) ?? 'unknown',
                 // 普通提问的 cancel 只结算本进程待答表，不是原生会话取消。
                 cancel: (sessionId, requestId) => dshRelay?.cancel(sessionId, requestId) ?? 'unknown',
+            },
+            createSession: async (args) => {
+                if (args?.createAgent && typeof args.createAgent === 'object') {
+                    const draft = args.createAgent;
+                    const createdTeam = await nodeAgentsClient.create({
+                        name: String(draft.name || '智能体').trim().slice(0, 80),
+                        ...(typeof draft.brief === 'string' && draft.brief.trim() ? { brief: draft.brief.trim() } : {}),
+                        ...(typeof draft.model === 'string' && draft.model.trim() ? { model: draft.model.trim() } : {}),
+                        ...(typeof draft.permission === 'string' ? { permission: draft.permission } : {}),
+                    });
+                    const member = createdTeam?.members?.[0];
+                    if (!createdTeam?.id || !member?.id) throw new Error('agent-create-failed');
+                    let run;
+                    try { run = await nodeAgentsClient.chatMember(createdTeam.id, member.id, AbortSignal.timeout(15_000), 'direct'); }
+                    catch { run = await nodeAgentsClient.chatMember(createdTeam.id, member.id, AbortSignal.timeout(15_000)); }
+                    publishInventory();
+                    void nodeSync?.begin();
+                    await stopRelay?.syncNow?.().catch(() => {});
+                    return { sessionId: run.sessionId, rosterAgentId: createdTeam.id + '/' + member.id };
+                }
+                if (typeof args?.rosterAgentId === 'string' && args.rosterAgentId.trim() !== '') {
+                    const targetId = args.rosterAgentId.trim();
+                    let rawLedger = {};
+                    try { rawLedger = JSON.parse(readFileSync(agentsLedgerPath(), 'utf8')); } catch { rawLedger = {}; }
+                    const teams = Array.isArray(rawLedger.teams) ? rawLedger.teams : [];
+                    let chosenTeam, chosenMember;
+                    if (targetId === 'primary') {
+                        const candidates = [];
+                        for (const t of teams) {
+                            if (!isResidentAgentTeam(t)) continue;
+                            for (const m of t.members ?? []) if (m?.id) candidates.push({ t, m, c: m.createdAt ?? t.createdAt ?? Infinity });
+                        }
+                        candidates.sort((a, b) => a.c - b.c);
+                        if (candidates[0]) { chosenTeam = candidates[0].t; chosenMember = candidates[0].m; }
+                    } else {
+                        const slash = targetId.indexOf('/');
+                        const tId = slash > 0 ? targetId.slice(0, slash) : '';
+                        const mId = slash > 0 ? targetId.slice(slash + 1) : targetId;
+                        for (const t of teams) {
+                            if (tId && t.id !== tId) continue;
+                            const m = (t.members ?? []).find(item => item?.id === mId);
+                            if (m) { chosenTeam = t; chosenMember = m; break; }
+                        }
+                    }
+                    if (!chosenTeam || !chosenMember) throw new Error('agent-not-found');
+                    if (args.forceNew !== true) {
+                        const runs = (Array.isArray(rawLedger.runs) ? rawLedger.runs : [])
+                            .filter(r => r?.teamId === chosenTeam.id && r.memberId === chosenMember.id && r.status !== 'failed' && typeof r.sessionId === 'string' && r.sessionId)
+                            .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+                        const recordsPurpose = (rawLedger.runs ?? []).some(r => r && r.purpose !== undefined);
+                        const existing = runs.find(r => r.purpose === 'direct' || (!recordsPurpose && r.purpose === undefined));
+                        if (existing?.sessionId) {
+                            return { sessionId: existing.sessionId, rosterAgentId: chosenTeam.id + '/' + chosenMember.id };
+                        }
+                    }
+                    if (chosenTeam.workspaceId) {
+                        const wsReg = readWorkspaceRegistry();
+                        const ws = wsReg.workspaces.find(w => w.id === chosenTeam.workspaceId);
+                        if (!ws || isPseudoAgentWorkspace(ws)) await nodeAgentsClient.unpinWorkspace?.(chosenTeam).catch(() => {});
+                    }
+                    let run;
+                    try { run = await nodeAgentsClient.chatMember(chosenTeam.id, chosenMember.id, AbortSignal.timeout(15_000), 'direct'); }
+                    catch { run = await nodeAgentsClient.chatMember(chosenTeam.id, chosenMember.id, AbortSignal.timeout(15_000)); }
+                    publishInventory();
+                    void nodeSync?.begin();
+                    await stopRelay?.syncNow?.().catch(() => {});
+                    return { sessionId: run.sessionId, rosterAgentId: chosenTeam.id + '/' + chosenMember.id };
+                }
+                if (typeof ctx.sessionController?.create === 'function') {
+                    const created = await ctx.sessionController.create(typeof args?.cwd === 'string' && args.cwd ? { cwd: args.cwd } : {});
+                    if (created?.sessionId) {
+                        void nodeSync?.begin();
+                        return { sessionId: created.sessionId };
+                    }
+                }
+                throw new Error('session-create-unsupported');
             },
         });
         if (config.questionRelay !== 'off') {
@@ -503,12 +598,97 @@ function applyNode(ctx, config) {
         const hostMemory = lookupService(ctx, 'memory');
         const memory = typeof hostMemory?.readPhone === 'function' ? hostMemory : agentMemoryService;
         const hostRoster = lookupService(ctx, 'roster');
-        const roster = typeof hostRoster?.list === 'function' ? hostRoster : config.groups ? { list() {
-            const ledger = readAgentsLedger();
-            if (!ledger.available) return { code: 'unavailable' };
-            return { agents: ledger.teams.flatMap(team => team.members.map(member => ({
-                id: team.id + '/' + member.id, name: member.name,
-            }))) };
+        const roster = typeof hostRoster?.list === 'function' ? hostRoster : config.groups ? { async list() {
+            let rawLedger;
+            try { rawLedger = JSON.parse(readFileSync(agentsLedgerPath(), 'utf8')); }
+            catch { return { code: 'unavailable' }; }
+            const teams = Array.isArray(rawLedger?.teams) ? rawLedger.teams : [];
+            const rawRuns = Array.isArray(rawLedger?.runs) ? rawLedger.runs : [];
+            const recordsPurpose = rawRuns.some(r => r && r.purpose !== undefined);
+            const isDirect = r => r?.purpose === 'direct' || (!recordsPurpose && r?.purpose === undefined);
+            const excludedIds = new Set(rawRuns.filter(r => !isDirect(r) || r.status === 'failed').map(r => r?.sessionId).filter(Boolean));
+            const allAgentRunIds = new Set(rawRuns.map(r => r?.sessionId).filter(Boolean));
+            try {
+                for (const card of board?.snapshot?.()?.tasks ?? []) {
+                    for (const sid of [card?.sessionId, ...(card?.executions ?? []).map(e => e?.sessionId)]) {
+                        if (sid) excludedIds.add(sid);
+                    }
+                }
+            } catch { /* ignore */ }
+            const liveMap = new Map();
+            try {
+                if (typeof ctx.sessionController?.list === 'function') {
+                    const listed = await ctx.sessionController.list({}, AbortSignal.timeout(3000));
+                    for (const row of (Array.isArray(listed) ? listed : listed?.items ?? listed?.sessions ?? [])) {
+                        const sid = row?.sessionId ?? row?.id;
+                        if (typeof sid === 'string' && sid) liveMap.set(sid, row);
+                    }
+                }
+            } catch { /* ignore */ }
+            const wsReg = readWorkspaceRegistry();
+            const sessionWorkspaces = {};
+            const pseudoSessionIds = new Set();
+            for (const ws of wsReg.workspaces ?? []) {
+                if (isPseudoAgentWorkspace(ws)) {
+                    for (const sid of ws.sessionIds ?? []) pseudoSessionIds.add(sid);
+                    continue;
+                }
+                for (const sid of ws.sessionIds ?? []) {
+                    if (sid && ws.title) sessionWorkspaces[sid] = ws.title;
+                }
+            }
+            const managedIds = [];
+            let managedRunningCount = 0;
+            for (const [sid, row] of liveMap) {
+                if (excludedIds.has(sid) || allAgentRunIds.has(sid) || pseudoSessionIds.has(sid) || wsReg.archived?.has(sid)) continue;
+                const values = row.projections?.values;
+                const parent = row.parentSessionId ?? row.forkedFromId ?? values?.parentSessionId ?? values?.forkedFromId;
+                if (typeof parent === 'string' && parent && parent !== sid) continue;
+                if (row.blank === true && !row.running) continue;
+                managedIds.push(sid);
+                if (row.running === true || row.status === 'running' || row.status?.kind === 'running') managedRunningCount++;
+            }
+            const residentCandidates = [];
+            for (const team of teams) {
+                if (!isResidentAgentTeam(team)) continue;
+                for (const member of team.members ?? []) {
+                    if (member?.id && member?.name) {
+                        residentCandidates.push({ id: team.id + '/' + member.id, createdAt: member.createdAt ?? team.createdAt ?? Infinity });
+                    }
+                }
+            }
+            residentCandidates.sort((a, b) => a.createdAt - b.createdAt);
+            const primaryRosterId = residentCandidates[0]?.id;
+            const agents = teams.filter(team => isResidentAgentTeam(team) || !residentCandidates.length).flatMap(team => (team.members ?? []).flatMap(member => {
+                if (!member?.id || !member?.name) return [];
+                const id = team.id + '/' + member.id;
+                const isPrimary = id === primaryRosterId;
+                const runs = rawRuns
+                    .filter(r => r?.teamId === team.id && r.memberId === member.id && typeof r.sessionId === 'string' && r.sessionId)
+                    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+                const directRun = runs.find(r => isDirect(r) && r.status !== 'failed' && !excludedIds.has(r.sessionId));
+                const liveRow = directRun ? liveMap.get(directRun.sessionId) : undefined;
+                const status = liveRow?.running ? 'running' : (directRun ? 'idle' : undefined);
+                return [{
+                    id,
+                    agentId: member.id,
+                    name: member.name,
+                    ...(isPrimary ? {
+                        isPrimary: true,
+                        managedCount: managedIds.length,
+                        managedRunningCount,
+                        managedSessionIds: managedIds.slice(0, 50),
+                        excludedSessionIds: [...excludedIds, ...pseudoSessionIds].slice(0, 100),
+                        ...(Object.keys(sessionWorkspaces).length ? { sessionWorkspaces } : {}),
+                    } : {}),
+                    ...(member.model ? { model: member.model } : {}),
+                    ...(member.permission ? { permission: member.permission } : {}),
+                    ...(member.brief ? { brief: member.brief.slice(0, 400) } : {}),
+                    ...(directRun?.sessionId ? { directSessionId: directRun.sessionId } : {}),
+                    ...(status ? { status } : {}),
+                }];
+            }));
+            return { agents };
         } } : undefined;
         return {
             ...(board === undefined ? {} : { board }),
@@ -516,7 +696,7 @@ function applyNode(ctx, config) {
             ...(roster === undefined ? {} : { roster }),
         };
     };
-    const stopRelay = config.hubUrl !== undefined && config.token !== undefined && config.deviceId !== undefined
+    stopRelay = config.hubUrl !== undefined && config.token !== undefined && config.deviceId !== undefined
         ? startPhoneRelay({
             host: phoneHost,
             contentGrant: () => {

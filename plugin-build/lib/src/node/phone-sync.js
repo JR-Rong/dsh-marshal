@@ -125,7 +125,8 @@ async function readPhoneMemory(memory, allowContent) {
     if (!allowContent)
         return { code: 'withheld' };
     try {
-        const result = await memory?.readPhone?.({ allowContent, capBytes: 24_000 });
+        const includeScoped = typeof memory?.approveProposal === 'function';
+        const result = await memory?.readPhone?.({ allowContent, capBytes: 24_000, ...(includeScoped ? { includeScoped: true } : {}) });
         if (typeof result === 'object' && result !== null) {
             const { entries, code } = result;
             if (code === 'withheld')
@@ -187,7 +188,7 @@ export async function applyBoardCommand(host, command) {
 }
 export function startPhoneRelay(input) {
     let stopped = false;
-    let running = false;
+    let inFlight = null;
     const post = (path, body) => postNodeJsonRead({
         origin: input.origin,
         path: '/marshal/api/' + path,
@@ -210,11 +211,28 @@ export function startPhoneRelay(input) {
         const memory = grant && grant.connectionId === current?.connectionId && grant.policyRevision === current.policyRevision
             ? { ...faces.memory, ...grant }
             : { code: 'withheld' };
-        const [first] = await Promise.all([
+        const [first, memRes] = await Promise.all([
             postBoard(faces),
             post('memory', memory),
             faces.roster === null ? undefined : post('roster', { agents: faces.roster }),
         ]);
+        if (!stopped && memRes?.status === 200) {
+            const decisions = Array.isArray(memRes.body?.decisions) ? memRes.body.decisions : [];
+            const settledDecisions = [];
+            const memHost = input.host()?.memory;
+            for (const item of decisions) {
+                if (typeof item?.id !== 'string' || typeof item.proposalId !== 'string') continue;
+                try {
+                    if (item.decision === 'approve') await memHost?.approveProposal?.(item.proposalId);
+                    else if (item.decision === 'reject') await memHost?.rejectProposal?.(item.proposalId);
+                    settledDecisions.push(item.id);
+                } catch { /* ignore */ }
+            }
+            if (!stopped && settledDecisions.length > 0 && current) {
+                const refreshed = await readPhoneMemory(memHost, true);
+                await post('memory', { ...refreshed, ...current, settledDecisions });
+            }
+        }
         if (stopped || first.status !== 200)
             return;
         const commands = Array.isArray(first.body?.commands)
@@ -246,16 +264,26 @@ export function startPhoneRelay(input) {
         if (!stopped)
             await postBoard(after ?? { tasks: null, revision: null }, { applied, rejected });
     };
-    const run = () => {
-        if (stopped || running)
+    const runOnce = () => {
+        if (stopped)
+            return Promise.resolve();
+        if (inFlight)
+            return inFlight;
+        inFlight = tick().catch(() => { }).finally(() => { inFlight = null; });
+        return inFlight;
+    };
+    const run = () => { void runOnce(); };
+    const syncNow = async () => {
+        if (stopped)
             return;
-        running = true;
-        void tick().catch(() => { }).finally(() => { running = false; });
+        if (inFlight)
+            await inFlight;
+        await runOnce();
     };
     const timer = setInterval(run, input.intervalMs ?? 15_000);
     timer.unref?.();
     run();
-    return () => { stopped = true; clearInterval(timer); };
+    return Object.assign(() => { stopped = true; clearInterval(timer); }, { syncNow });
 }
 function postNodeJsonRead(input) {
     const url = new URL(input.path, input.origin);

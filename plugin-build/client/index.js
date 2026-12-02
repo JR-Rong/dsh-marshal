@@ -225,7 +225,7 @@ window.__ModuleLoader__.load({
       const title = String(ws.title || ws.name || '').trim();
       const path = String(ws.path || '').trim();
       if (title.startsWith('Agent · ')) return true;
-      if (path.includes('/.dsh-marshal/agents/Agent · ') || /\/Agent · [^/]+$/.test(path)) return true;
+      if (/[\\/]\.dsh-marshal[\\/]agents(?:[\\/]|$)/.test(path) || /\/Agent · [^/]+$/.test(path)) return true;
       return false;
     }
     function resolveNavTarget(raw) {
@@ -514,6 +514,8 @@ window.__ModuleLoader__.load({
       send: 'm22 2-7 20-4-9-9-4 20-7ZM22 2 11 13',
       back: 'm10 5-7 7 7 7M3 12h18',
       refresh: 'M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-1l3 4M4 14l3 4a7 7 0 0 0 11-1',
+      plus: 'M12 5v14M5 12h14',
+      external: 'M14 4h6v6M20 4l-9 9M10 6H5v13h13v-5',
     };
     function MvIcon({ name, className = '', size = 16 }) {
       return h('svg', { className: 'mv-svg ' + className, width: size, height: size, viewBox: '0 0 24 24',
@@ -681,7 +683,8 @@ window.__ModuleLoader__.load({
         count > 0 && h('span', { className: 'mv-badge' }, count > 99 ? '99+' : count));
     }
     function MarshalSessionActionHoc({ wide, children, sidebar, voice, onOpenAgentDirect, voiceAvailable }) {
-      const agent = useMvSnapshot(sidebar).agents[0];
+      const snapAgents = useMvSnapshot(sidebar).agents;
+      const agent = snapAgents.find(row => row.isPrimary) ?? snapAgents[0];
       const call = useMvSnapshot(voice);
       const compact = wide === false;
       const [direct, setDirect] = React.useState(null);
@@ -711,7 +714,9 @@ window.__ModuleLoader__.load({
                     h(MvIcon, { name: 'dot', size: 12 })),
                   h('strong', { className: 'mv-truncate', title: agent.name }, agent.name),
                   h('span', { className: 'mv-muted' }, '主智能体')),
-                h('span', { className: 'mv-model mv-truncate', title: agent.model }, agent.model || '默认模型'))),
+                h('span', { className: 'mv-model mv-truncate', title: agent.model },
+                  [agent.managedRunningCount > 0 ? agent.managedRunningCount + ' 运行中' : (agent.managedCount > 0 ? '统管 ' + agent.managedCount + ' 会话' : ''),
+                    agent.model || '默认模型'].filter(Boolean).join(' · ')))),
             voiceAvailable && h(MvButton, { icon: 'phone', label: '语音通话 · ' + agent.name, iconOnly: true,
               onClick: () => { if (call.status === 'idle') void voice.start(agent); else voice.setExpanded(true); } })),
           directState?.message && h('div', { className: 'mv-danger', role: 'status' }, directState.message)),
@@ -724,7 +729,7 @@ window.__ModuleLoader__.load({
     function readMvFold() {
       try { return JSON.parse(window.localStorage?.getItem(mvFoldKey)) ?? {}; } catch { return {}; }
     }
-    function MarshalSidebarSections({ sidebar, openRoom, onOpenAgentDirect }) {
+    function MarshalSidebarSections({ sidebar, openRoom, onOpenAgentDirect, onGoTab }) {
       const { rooms, groups, agents, loading, incomplete } = useMvSnapshot(sidebar);
       const [folded, setFolded] = React.useState(readMvFold);
       const [directError, setDirectError] = React.useState('');
@@ -739,15 +744,17 @@ window.__ModuleLoader__.load({
         try { window.localStorage?.setItem(mvFoldKey, JSON.stringify(next)); } catch {}
       };
       const sections = [
-        ['taskRooms', '工单群', 'room', rooms, room => openRoom('taskRooms', room)],
-        ['groups', '群聊', 'chat', groups, group => openRoom(group.kind, group)],
-        ['agents', '智能体', 'agent', agents, openDirect],
+        ['agents', '智能体', 'agent', agents, openDirect, onGoTab ? { label: '管理或新建智能体', tab: 'agents' } : null],
+        ['groups', '群聊', 'chat', groups, group => openRoom(group.kind, group), onGoTab ? { label: '发起多智能体群聊', tab: 'groups' } : null],
+        ['taskRooms', '工单群', 'room', rooms, room => openRoom('taskRooms', room), onGoTab ? { label: '查看工单看板', tab: 'tasks' } : null],
       ];
       return h('nav', { className: 'mv-scope mv-sections', 'aria-label': '调度官会话快捷入口' },
-        ...sections.map(([key, label, icon, rows, open]) => h('section', { key },
-          h('button', { className: 'mv-row mv-section-label', type: 'button', 'aria-expanded': !folded[key],
-            'aria-controls': 'mv-sidebar-' + key, onClick: () => toggle(key) },
-            h(MvIcon, { name: folded[key] ? 'chevron' : 'down' }), label, h('span', { className: 'mv-muted' }, rows.length)),
+        ...sections.map(([key, label, icon, rows, open, quick]) => h('section', { key },
+          h('div', { className: 'mv-line', style: { display: 'flex', alignItems: 'center' } },
+            h('button', { className: 'mv-row mv-section-label', style: { flex: 1 }, type: 'button', 'aria-expanded': !folded[key],
+              'aria-controls': 'mv-sidebar-' + key, onClick: () => toggle(key) },
+              h(MvIcon, { name: folded[key] ? 'chevron' : 'down' }), label, h('span', { className: 'mv-muted' }, rows.length)),
+            quick && h(MvButton, { icon: 'plus', label: quick.label, iconOnly: true, onClick: () => onGoTab(quick.tab) })),
           h('ul', { id: 'mv-sidebar-' + key, className: 'mv-row-list', hidden: Boolean(folded[key]) },
             rows.length === 0 ? h('li', { className: 'mv-muted' }, loading ? '正在读取…' : incomplete ? '暂无可显示的内容' : '暂无' + label)
               : rows.map(row => h('li', { key: row.agentKey ?? (row.kind ?? key) + ':' + row.id },
@@ -2898,20 +2905,8 @@ window.__ModuleLoader__.load({
     // Each agent owns ~/.dsh-marshal/agents/<name>. Make it a Host Workspace and pin it on
     // the agent's squad before a run, so the agents plugin starts the session bound and
     // the composer never asks which Workspace to use. Best effort: failure keeps the picker.
-    async function mvEnsureAgentWorkspace(teamId, name, signal) {
-      if (!teamId || !name || signal?.aborted) return undefined;
-      try {
-        const result = await fetchJson('marshal/agents/agent-workspace', { name }, true, signal);
-        const workspaceId = result?.workspaceId;
-        if (!workspaceId) return undefined;
-        const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
-        const team = (state?.teams ?? []).find(row => row?.id === teamId);
-        if (!team || team.workspaceId === workspaceId) return team ? workspaceId : undefined;
-        const draft = { id: team.id, name: team.name, workspaceId };
-        for (const key of ['description', 'leadPreset', 'order']) if (team[key] !== undefined) draft[key] = team[key];
-        await fetchJson('dsh-agents/api/team', { team: draft }, false, signal);
-        return workspaceId;
-      } catch { return undefined; }
+    async function mvEnsureAgentWorkspace() {
+      return undefined;
     }
     // A host that installs the standalone @linxin666/dsh-agents plugin serves its
     // own /api/run, whose body refuses any field it does not read. Only the bundled
@@ -2990,8 +2985,6 @@ window.__ModuleLoader__.load({
           }
           return false;
         };
-        // Pin the agent's own Workspace first, so a session created below starts bound.
-        if (!sessionId) await mvEnsureAgentWorkspace(agent.teamId, agent.name, signal);
         if (signal?.aborted) return;
         const resolved = sessionId ?? (onOpenAgentDirect ? await onOpenAgentDirect(agent, signal) :
           mvSessionId((await mvRead(mvAgentQuery('agent-direct-sessions', agent.agentKey), signal))?.mainSession));
@@ -3522,7 +3515,232 @@ window.__ModuleLoader__.load({
             h(MvButton, { type: 'submit', icon: 'send', className: 'mv-guidance-action', label: busy ? '正在同步…' : '确认同步指导',
               disabled: busy || cannotSubmit }))));
     }
-    function AgentDirectChatsView({ openSession, mvOpenDirect, onOpenAgents, initialAgentId = '' }) {
+    function MarshalAgentEmbeddedPane({ agent, initialSessionId = '', marshalContext, SessionProvider, renderSlot,
+      openSession, onStartVoice, onOpenMemory, onShowHistory, historyItems = [] }) {
+      const [sessionInfo, setSessionInfo] = React.useState(null);
+      const [binding, setBinding] = React.useState(null);
+      const [loading, setLoading] = React.useState(true);
+      const [error, setError] = React.useState('');
+      const [catalog, setCatalog] = React.useState(null);
+      const [selection, setSelection] = React.useState({ model: '', reasoning: '' });
+      const [drawerOpen, setDrawerOpen] = React.useState(Boolean(agent?.isPrimary));
+      const [steerDrafts, setSteerDrafts] = React.useState({});
+      const [steerBusyId, setSteerBusyId] = React.useState('');
+      const [steerNotice, setSteerNotice] = React.useState('');
+      const bridgeRef = React.useRef(null);
+      const selectionRef = React.useRef(selection);
+      selectionRef.current = selection;
+
+      const agentKey = agent?.agentKey || (agent?.squadId && agent?.id ? agent.squadId + '/' + agent.id : agent?.teamId && agent?.agentId ? agent.teamId + '/' + agent.agentId : '');
+
+      const openTargetSession = React.useCallback(async (opts = {}) => {
+        if (!agentKey) return;
+        setLoading(true);
+        setError('');
+        try {
+          const opened = await fetchJson('marshal/agents/direct-open', {
+            agentKey,
+            ...(opts.forceNew ? { forceNew: true } : {}),
+          }, true);
+          const chosenId = opts.overrideSessionId || opened?.mainSession?.id || opened?.mainSession?.sessionId;
+          setSessionInfo({
+            sessionId: chosenId,
+            isPrimary: Boolean(opened?.agent?.isPrimary ?? agent?.isPrimary),
+            managedSessions: Array.isArray(opened?.managedSessions) ? opened.managedSessions : [],
+            subSessions: Array.isArray(opened?.subSessions) ? opened.subSessions : [],
+          });
+        } catch (err) {
+          setError(err?.message || '无法打开智能体 1:1 会话');
+        } finally {
+          setLoading(false);
+        }
+      }, [agentKey, agent?.isPrimary]);
+
+      React.useEffect(() => {
+        void openTargetSession({ overrideSessionId: initialSessionId || '' });
+      }, [openTargetSession, initialSessionId]);
+
+      React.useEffect(() => {
+        const sid = sessionInfo?.sessionId;
+        if (!sid || typeof marshalContext?.sessions?.retainAgentScope !== 'function') return undefined;
+        let disposed = false;
+        let es;
+        const abort = new AbortController();
+        const target = { deviceId: 'local', agent: 'dsh', sessionId: sid };
+        let bridge;
+        try {
+          bridge = createSessionBridge(marshalContext, target, async (op, args) => {
+            if (op === 'prompt') {
+              const sel = selectionRef.current;
+              const options = (sel.model || sel.reasoning) ? {
+                ...(sel.model ? { model: sel.model } : {}),
+                ...(sel.reasoning ? { reasoning: sel.reasoning } : {}),
+              } : undefined;
+              const res = await fetchJson('marshal/agents/direct-session/prompt', {
+                sessionId: sid,
+                text: args.text,
+                requestId: args.requestId,
+                ...(options ? { options } : {}),
+              }, true);
+              return { ok: Boolean(res?.ok), status: res?.status || 'accepted' };
+            }
+            if (op === 'interrupt') {
+              const res = await fetchJson('marshal/agents/direct-session/interrupt', { sessionId: sid }, true);
+              return { ok: Boolean(res?.ok) };
+            }
+            return { ok: false, code: 'unsupported' };
+          });
+        } catch (err) {
+          setError(err?.message || '初始化原生聊天桥失败');
+          return undefined;
+        }
+        bridgeRef.current = bridge;
+        setBinding(bridge.reference);
+        bridge.availability(true, '');
+
+        void fetchJson('marshal/agents/direct-session/history?' + new URLSearchParams({ sessionId: sid, limit: '100' }), undefined, true, abort.signal)
+          .then(data => {
+            if (disposed) return;
+            bridge.replace(Array.isArray(data?.frames) ? data.frames : []);
+            bridge.running(Boolean(data?.running));
+          }).catch(() => {});
+
+        void fetchJson('marshal/agents/direct-session/controls?' + new URLSearchParams({ sessionId: sid }), undefined, true, abort.signal)
+          .then(ctrl => {
+            if (disposed || !ctrl) return;
+            setCatalog(ctrl);
+            if (ctrl.current) setSelection({ model: ctrl.current.model || '', reasoning: ctrl.current.reasoning || '' });
+          }).catch(() => {});
+
+        if (typeof EventSource === 'function') {
+          try {
+            es = new EventSource(new URL('marshal/agents/direct-session/stream?' + new URLSearchParams({ sessionId: sid }), document.baseURI).href, { withCredentials: true });
+            es.addEventListener('frame', ev => {
+              if (disposed) return;
+              try {
+                const frame = JSON.parse(ev.data);
+                bridge.append(frame);
+                if (frame?.kind === 'turn.started') bridge.running(true);
+                if (frame?.kind === 'turn.completed') bridge.running(false);
+              } catch { /* ignore malformed frame */ }
+            });
+          } catch { /* EventSource optional in test env */ }
+        }
+
+        return () => {
+          disposed = true;
+          abort.abort();
+          try { es?.close(); } catch {}
+          bridge.dispose();
+          if (bridgeRef.current === bridge) bridgeRef.current = null;
+          setBinding(null);
+        };
+      }, [sessionInfo?.sessionId, marshalContext]);
+
+      const sendManagedSteer = async targetSid => {
+        const text = (steerDrafts[targetSid] || '').trim();
+        if (!text || steerBusyId) return;
+        setSteerBusyId(targetSid);
+        setSteerNotice('');
+        try {
+          await fetchJson('marshal/agents/direct-session/prompt', { sessionId: targetSid, text }, true);
+          setSteerDrafts(prev => ({ ...prev, [targetSid]: '' }));
+          setSteerNotice('已将指导发送至该工作区会话');
+        } catch (err) {
+          setSteerNotice('发送失败：' + (err?.message || err));
+        } finally {
+          setSteerBusyId('');
+        }
+      };
+
+      const selectedModel = catalog?.models?.find(m => m.id === (selection.model || catalog?.current?.model));
+      const managed = sessionInfo?.managedSessions ?? [];
+      const isPrimary = Boolean(sessionInfo?.isPrimary ?? agent?.isPrimary);
+
+      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
+        h('header', { style: { padding: '10px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
+            h(Avatar, { name: agent?.name || '?', size: 30 }),
+            h('div', { style: { minWidth: 0 } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                h('strong', { style: { fontSize: 14 } }, agent?.name || '智能体'),
+                h('span', { style: { fontSize: 11, padding: '1px 7px', borderRadius: 999, border: '1px solid ' + dswTheme.border, color: dswTheme.muted } },
+                  isPrimary ? '驻机主智能体' : '专职智能体')),
+              h('div', { style: { fontSize: 11, color: dswTheme.faint } },
+                isPrimary ? ('独立记忆 · 自动统管本机 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定任何代码工作区'))),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            catalog?.models?.length > 0 && h('select', {
+              'aria-label': '对话模型',
+              value: selection.model,
+              style: { ...uiInput, width: 'auto', maxWidth: 210, padding: '4px 8px', fontSize: 12 },
+              onChange: e => setSelection({ model: e.target.value, reasoning: '' }),
+            },
+              h('option', { value: '' }, '默认模型' + (catalog.current?.model ? ' (' + catalog.current.model.split('/').pop() + ')' : '')),
+              ...catalog.models.map(m => h('option', { key: m.id, value: m.id }, m.label))),
+            selectedModel?.efforts?.length > 0 && h('select', {
+              'aria-label': '推理强度',
+              value: selection.reasoning,
+              style: { ...uiInput, width: 'auto', padding: '4px 8px', fontSize: 12 },
+              onChange: e => setSelection(prev => ({ ...prev, reasoning: e.target.value })),
+            },
+              h('option', { value: '' }, '默认强度'),
+              ...selectedModel.efforts.map(ef => h('option', { key: ef, value: ef }, ef))),
+            onStartVoice && h(MvButton, { icon: 'phone', label: '语音通话', onClick: () => onStartVoice(agent) }),
+            onOpenMemory && h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.id || agent.agentId) }),
+            h(MvButton, { label: '新开单聊', disabled: loading, onClick: () => void openTargetSession({ forceNew: true }) }),
+            onShowHistory && h(MvButton, { label: '历史记录', onClick: onShowHistory }),
+            h(MvButton, {
+              label: isPrimary ? ('名下工作区会话 (' + managed.length + ')') : ('历史切换 (' + historyItems.length + ')'),
+              'aria-pressed': drawerOpen,
+              onClick: () => setDrawerOpen(v => !v),
+            }))),
+        error && h('div', { role: 'alert', style: { margin: '8px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12, color: dswTheme.danger, border: '1px solid ' + dswTheme.border } }, error),
+        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
+          h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+            loading && !binding
+              ? h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '正在连接 ' + (agent?.name || '智能体') + '…')
+              : binding && SessionProvider && renderSlot
+                ? h(SessionProvider, { session: binding, key: binding.sessionId }, renderSlot('marshal.native.body', { canSend: true, reason: '' }))
+                : h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '当前宿主环境未挂载嵌入式对话组件')),
+          drawerOpen && h('aside', { 'aria-label': '名下会话与切换', style: { width: 290, flexShrink: 0, borderLeft: '1px solid ' + dswTheme.border, padding: 12, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 } },
+            isPrimary && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+                h('strong', { style: { fontSize: 12 } }, '本机工作区会话 (' + managed.length + ')'),
+                h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 8px', fontSize: 11 }, onClick: () => void openTargetSession({ overrideSessionId: sessionInfo?.sessionId }) }, '刷新')),
+              steerNotice && h('div', { role: 'status', style: { fontSize: 11, color: dswTheme.muted } }, steerNotice),
+              managed.length === 0
+                ? h('p', { style: { fontSize: 12, color: dswTheme.faint, margin: 0 } }, '当前各代码工作区暂无活跃会话。你在左侧原生工作区开启的会话会自动归入此处统管。')
+                : managed.map(ms => h('div', { key: ms.id, style: { border: '1px solid ' + dswTheme.border, borderRadius: 8, padding: 9, display: 'flex', flexDirection: 'column', gap: 6 } },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                      h('span', { className: ms.running ? 'mv-online' : 'mv-muted' }, h(MvIcon, { name: 'dot', size: 10 })),
+                      h('span', { style: { fontSize: 12, fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: ms.title }, ms.title)),
+                    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11, color: dswTheme.faint } },
+                      h('span', null, (ms.workspaceTitle || '默认目录') + (ms.running ? ' · 运行中' : '')),
+                      openSession && h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 7px', fontSize: 11 }, onClick: () => openSession(ms.id) }, '进入现场')),
+                    h('div', { style: { display: 'flex', gap: 4 } },
+                      h('input', {
+                        value: steerDrafts[ms.id] || '',
+                        placeholder: '直接追发指导…',
+                        style: { ...uiInput, flex: 1, padding: '4px 7px', fontSize: 11 },
+                        onChange: e => setSteerDrafts(prev => ({ ...prev, [ms.id]: e.target.value })),
+                        onKeyDown: e => { if (e.key === 'Enter') void sendManagedSteer(ms.id); },
+                      }),
+                      h('button', { type: 'button', disabled: steerBusyId === ms.id || !(steerDrafts[ms.id] || '').trim(),
+                        style: { ...uiButton(true), padding: '4px 8px', fontSize: 11 }, onClick: () => void sendManagedSteer(ms.id) }, '发送'))))),
+            historyItems.length > 0 && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              h('strong', { style: { fontSize: 12 } }, '该智能体历史单聊'),
+              ...historyItems.slice(0, 12).map(item => h('button', {
+                key: item.sessionId,
+                type: 'button',
+                style: { ...uiButton(item.sessionId === sessionInfo?.sessionId), textAlign: 'left', padding: '6px 9px', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 2 },
+                onClick: () => setSessionInfo(prev => ({ ...(prev || {}), sessionId: item.sessionId })),
+              },
+                h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title || '单聊会话'),
+                h('span', { style: { fontSize: 10, opacity: 0.7 } }, formatSessionTime(item.updatedAt || item.createdAt))))))));
+    }
+
+    function AgentDirectChatsView({ openSession, mvOpenDirect, onOpenAgents, onOpenMemory, onStartVoice,
+      marshalContext, SessionProvider, renderSlot, initialAgentId = '', initialAgent = null }) {
       const [library, setLibrary] = React.useState(null);
       const [sessions, setSessions] = React.useState([]);
       const [selectedAgentId, setSelectedAgentId] = React.useState(initialAgentId || 'all');
@@ -3532,6 +3750,8 @@ window.__ModuleLoader__.load({
       const [renamingId, setRenamingId] = React.useState('');
       const [renameDraft, setRenameDraft] = React.useState('');
       const [summarizingId, setSummarizingId] = React.useState('');
+      const [mode, setMode] = React.useState('chat');
+      const [pickedSessionId, setPickedSessionId] = React.useState('');
 
       const load = async () => {
         try {
@@ -3546,10 +3766,15 @@ window.__ModuleLoader__.load({
         catch (e) { setError(friendlyError(e, '智能体单聊')); }
       };
       React.useEffect(() => { void load(); }, []);
-      React.useEffect(() => { if (initialAgentId) setSelectedAgentId(initialAgentId); }, [initialAgentId]);
+      React.useEffect(() => {
+        if (initialAgentId) { setSelectedAgentId(initialAgentId); setMode('chat'); setPickedSessionId(''); }
+      }, [initialAgentId]);
 
       const agents = library?.agents ?? [];
-      const selectedAgent = selectedAgentId !== 'all' ? agents.find(a => a.id === selectedAgentId) : undefined;
+      const selectedAgent = selectedAgentId !== 'all'
+        ? (agents.find(a => a.id === selectedAgentId) ?? (initialAgent && (initialAgent.agentId === selectedAgentId || initialAgent.id === selectedAgentId) ? initialAgent : undefined))
+        : undefined;
+      const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && typeof marshalContext?.sessions?.retainAgentScope === 'function');
       const countForAgent = agent => sessions.filter(s => s.memberId === agent.id || (s.teamId === agent.squadId && s.agentName === agent.name)).length;
 
       const filtered = React.useMemo(() => {
@@ -3594,15 +3819,15 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError('');
         try {
-          // Pin the agent's own Workspace first: an unbound session makes the composer ask.
-          await mvEnsureAgentWorkspace(agent.squadId, agent.name);
-          const data = await fetchJson('dsh-agents/api/run', { teamId: agent.squadId, memberId: agent.id });
+          const data = await fetchJson('dsh-agents/api/run', { teamId: agent.squadId ?? agent.teamId, memberId: agent.id ?? agent.agentId, purpose: 'direct' })
+            .catch(() => fetchJson('dsh-agents/api/run', { teamId: agent.squadId ?? agent.teamId, memberId: agent.id ?? agent.agentId }));
           const sessionId = data?.run?.sessionId;
           if (!sessionId) throw new Error('未能创建会话');
           await load();
-          openSession && openSession(sessionId);
+          if (canEmbedOfficial) { setPickedSessionId(sessionId); setMode('chat'); }
+          else if (openSession) openSession(sessionId);
         }
-        catch (e) { setError('新建闲聊失败：' + (e.message || e)); }
+        catch (e) { setError('新建单聊失败：' + (e.message || e)); }
         finally { setBusy(false); }
       };
 
@@ -3612,22 +3837,37 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             style: { ...tabStyle(selectedAgentId === 'all'), textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px' },
-            onClick: () => setSelectedAgentId('all'),
-          }, h('span', null, '全部闲聊'), h('span', { style: { fontSize: 11, opacity: .65 } }, String(sessions.length))),
+            onClick: () => { setSelectedAgentId('all'); setMode('history'); },
+          }, h('span', null, '全部历史单聊'), h('span', { style: { fontSize: 11, opacity: .65 } }, String(sessions.length))),
           agents.map(agent => h('button', {
             key: agent.id, type: 'button',
             style: { ...tabStyle(selectedAgentId === agent.id), textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px' },
-            onClick: () => setSelectedAgentId(agent.id),
+            onClick: () => { setSelectedAgentId(agent.id); setMode('chat'); setPickedSessionId(''); },
           },
             h(Avatar, { name: agent.name, size: 22 }),
             h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, agent.name),
             h('span', { style: { fontSize: 11, opacity: .65 } }, String(countForAgent(agent)))))),
-        h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+        canEmbedOfficial && mode === 'chat'
+          ? h(MarshalAgentEmbeddedPane, {
+              key: selectedAgent.id + ':' + (pickedSessionId || 'main'),
+              agent: selectedAgent,
+              initialSessionId: pickedSessionId,
+              marshalContext,
+              SessionProvider,
+              renderSlot,
+              openSession,
+              onStartVoice,
+              onOpenMemory,
+              onShowHistory: () => setMode('history'),
+              historyItems: filtered,
+            })
+          : h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
           h('div', { style: { padding: '12px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-            h('div', { style: { fontSize: 14, fontWeight: 600 } }, selectedAgent ? selectedAgent.name + ' · 闲聊历史' : '全部智能体单聊历史'),
+            h('div', { style: { fontSize: 14, fontWeight: 600 } }, selectedAgent ? selectedAgent.name + ' · 单聊历史' : '全部智能体单聊历史'),
             h('input', { value: search, onChange: event => setSearch(event.target.value), placeholder: '搜索历史会话标题或智能体…', style: { ...uiInput, width: 220, marginLeft: 'auto' } }),
-            selectedAgent && mvOpenDirect && h(mvDirectLink, { key: selectedAgent.id, agent: selectedAgent, open: mvOpenDirect }),
-            selectedAgent && h('button', { type: 'button', disabled: busy, style: uiButton(true), onClick: () => { void startNewChat(selectedAgent); } }, busy ? '创建中…' : '＋ 新建闲聊'),
+            canEmbedOfficial && h('button', { type: 'button', style: uiButton(true), onClick: () => setMode('chat') }, '返回实时对话'),
+            !canEmbedOfficial && selectedAgent && mvOpenDirect && h(mvDirectLink, { key: selectedAgent.id, agent: selectedAgent, open: mvOpenDirect }),
+            selectedAgent && h('button', { type: 'button', disabled: busy, style: uiButton(false), onClick: () => { void startNewChat(selectedAgent); } }, busy ? '创建中…' : '＋ 新建单聊'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => { void load(); } }, '刷新')),
           error && h('div', { style: { padding: '8px 16px', color: dswTheme.danger, fontSize: 12 } }, error),
           h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 8 } },
@@ -3641,7 +3881,11 @@ window.__ModuleLoader__.load({
               : filtered.map(item => h('div', {
                 key: item.sessionId,
                 style: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', borderRadius: 10, border: '1px solid ' + dswTheme.border, background: dswTheme.layer, cursor: renamingId === item.sessionId ? 'default' : 'pointer' },
-                onClick: () => { if (renamingId !== item.sessionId) openSession && openSession(item.sessionId); },
+                onClick: () => {
+                  if (renamingId === item.sessionId) return;
+                  if (canEmbedOfficial) { setPickedSessionId(item.sessionId); setMode('chat'); }
+                  else if (openSession) openSession(item.sessionId);
+                },
               },
                 h(Avatar, { name: item.agentName || '?', size: 30 }),
                 h('div', { style: { flex: 1, minWidth: 0 } },
@@ -3667,7 +3911,7 @@ window.__ModuleLoader__.load({
                     [item.agentName || '智能体', formatSessionTime(item.updatedAt || item.createdAt), item.sessionId.slice(0, 8)].filter(Boolean).join(' · '))),
                 renamingId !== item.sessionId && h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 }, onClick: e => e.stopPropagation() },
                   h('button', { type: 'button', title: '手动重命名', style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { setRenamingId(item.sessionId); setRenameDraft(item.title || ''); } }, '重命名'),
-                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '✨ 总结'),
+                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '自动总结'),
                   h('button', { type: 'button', style: { ...uiButton(false), padding: '5px 10px', fontSize: 11 }, onClick: () => openSession && openSession(item.sessionId) }, '打开')))))));
     }
 
@@ -4153,7 +4397,7 @@ window.__ModuleLoader__.load({
                   ? h(GroupsPage, { openSession, onOpenAgents: () => chooseTab('agents') })
                   : h(CrossGroupsPage))),
             chatSection === 'direct' && h(MarshalErrorBoundary, { resetKey: 'direct' },
-              h(AgentDirectChatsView, { openSession, mvOpenDirect, onOpenAgents: () => chooseTab('agents') })),
+              h(AgentDirectChatsView, { openSession, mvOpenDirect, marshalContext, SessionProvider, renderSlot, onStartVoice: mvStartVoice, onOpenMemory: id => openAgentMemory(id, 'agent'), onOpenAgents: () => chooseTab('agents') })),
             chatSection === 'remote' && h('div', { style: { display: 'flex', flex: 1, minHeight: 0 } },
               address && h('iframe', { ref: iframe, onLoad: connect, title: '调度官设备与群聊', src: address,
                 sandbox: 'allow-scripts allow-same-origin allow-forms', allow: 'clipboard-write', referrerPolicy: 'no-referrer',
@@ -7794,6 +8038,8 @@ window.__ModuleLoader__.load({
       const [drawer, setDrawer] = React.useState(false);
       const [workspaceId, setWorkspace] = React.useState('');
       const [draft, setDraft] = React.useState(null);
+      const [creating, setCreating] = React.useState(false);
+      const [newAgent, setNewAgent] = React.useState({ name: '', brief: '', model: '', permission: 'workspace-write' });
       const overview = data.directory?.overview;
       const workspaces = (data.workspaces?.workspaces ?? data.library?.workspaces ?? []).filter(row => !isPseudoAgentWorkspace(row));
       const workspace = workspaceId || (workspaces.length === 1 ? workspaces[0].id : '');
@@ -7833,8 +8079,44 @@ window.__ModuleLoader__.load({
       });
       return h('section', { className: 'mv-scope mv-room', 'aria-label': '智能体与集群' },
         h('header', { className: 'mv-actions' }, h('h2', { className: 'mv-copy mv-voice-title' }, '智能体与集群'),
-          onOpenChats && h(MvButton, { label: '历史单聊', onClick: onOpenChats }),
+          h(MvButton, { icon: 'plus', label: creating ? '收起新建' : '新建智能体', onClick: () => { setSub('pool'); setCreating(v => !v); } }),
+          h(MvButton, { icon: 'chat', label: '发起群聊', onClick: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'groups' })); } }),
+          onOpenChats && h(MvButton, { label: '单聊与历史', onClick: onOpenChats }),
           h(MvButton, { label: '设备节点', 'aria-expanded': drawer, onClick: () => setDrawer(true) })),
+        creating && h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '新建智能体' },
+          h('strong', null, '新建独立智能体（无需绑定代码工作区，自带专属长期记忆）'),
+          h('input', { value: newAgent.name, placeholder: '智能体名称（例如：架构师、独立审查员）', style: uiInput,
+            onChange: e => setNewAgent(prev => ({ ...prev, name: e.target.value })) }),
+          h('textarea', { rows: 3, value: newAgent.brief, placeholder: '角色职责与人设说明（系统提示词）…', style: uiInput,
+            onChange: e => setNewAgent(prev => ({ ...prev, brief: e.target.value })) }),
+          h('div', { className: 'mv-actions' },
+            h('input', { value: newAgent.model, placeholder: '指定模型（留空跟随默认，如 deepseek-account/deepseek-flash）', style: { ...uiInput, flex: 1 },
+              onChange: e => setNewAgent(prev => ({ ...prev, model: e.target.value })) }),
+            h('select', { 'aria-label': '默认权限', value: newAgent.permission, style: { ...uiInput, width: 'auto' },
+              onChange: e => setNewAgent(prev => ({ ...prev, permission: e.target.value })) },
+              h('option', { value: 'read-only' }, '只读'),
+              h('option', { value: 'workspace-write' }, '工作区读写'),
+              h('option', { value: 'danger-full-access' }, '完全访问')),
+            h(MvButton, {
+              label: action.busy ? '创建中…' : '确认创建',
+              disabled: action.busy || !newAgent.name.trim(),
+              onClick: () => action.run(async signal => {
+                const name = newAgent.name.trim();
+                const suffix = Math.random().toString(36).slice(2, 8);
+                const created = await fetchJson('dsh-agents/api/team', { team: { name: 'marshal-agent:' + name.replace(/\s+/g, '-').slice(0, 40) + '-' + suffix } }, false, signal);
+                const memberDraft = {
+                  name,
+                  ...(newAgent.brief.trim() ? { brief: newAgent.brief.trim() } : {}),
+                  ...(newAgent.model.trim() ? { model: newAgent.model.trim() } : {}),
+                  ...(newAgent.permission ? { permission: newAgent.permission } : {}),
+                };
+                await fetchJson('dsh-agents/api/member', { teamId: created.team.id, member: memberDraft }, false, signal);
+                setNewAgent({ name: '', brief: '', model: '', permission: 'workspace-write' });
+                setCreating(false);
+                try { window.dispatchEvent(new CustomEvent('marshal:agents-changed')); } catch {}
+                refresh();
+              }),
+            }))),
         h('div', { className: 'mv-actions', role: 'group', 'aria-label': '智能体与集群分类' },
           h(MvButton, { label: '智能体团队', 'aria-pressed': sub !== 'rosters', onClick: () => setSub('pool') }),
           h(MvButton, { label: '工作区默认阵容', 'aria-pressed': sub === 'rosters', onClick: () => setSub('rosters') })),
@@ -7981,7 +8263,9 @@ window.__ModuleLoader__.load({
             h(MarshalErrorBoundary, { resetKey: kind === 'taskRooms' ? 'taskRooms-' + (item.taskId || 'archive') : key },
               h('div', { className: 'mv-room-fill' },
                 kind === 'taskRooms' ? h(MarshalTicketRoomView, { key, task: { id: item.taskId, title: item.title, taskRoom: item }, openBoard: () => goTab('tasks') })
-                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId, openSession: props.openSession,
+                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId ?? item.id, initialAgent: item,
+                    marshalContext: props.marshalContext, SessionProvider: props.SessionProvider, renderSlot: props.renderSlot,
+                    onStartVoice: props.mvStartVoice, openSession: props.openSession,
                     mvOpenDirect: props.mvOpenDirect, onOpenAgents: () => goTab('agents') })
                     : h(MarshalSidebarGroupRoom, { key, route, ownerSignal: routeLifetime.signal }))));
         };
@@ -8057,6 +8341,7 @@ window.__ModuleLoader__.load({
               mvNavigationAttempt?.abort();
               runtime.drawer.set(null);
             };
+            const canEmbedOfficialChat = () => typeof (desktopContext ?? nativeContext)?.sessions?.retainAgentScope === 'function';
             const canOpenNative = () => Boolean(openSessionRef.current || typeof service(ctx, 'uiWorkspace')?.openSession === 'function');
             const openNative = (agent, sessionId) => {
               if (routeLifetime.signal.aborted) return;
@@ -8079,13 +8364,21 @@ window.__ModuleLoader__.load({
                 },
               });
             };
-            mvNativeDirect = agent => openNative({
-              ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
-              teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
-            });
+            mvNativeDirect = agent => {
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat()) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
+            };
             const openSidebarAgent = (agent, fromPrimary) => {
-              if (!canOpenNative() && !fromPrimary) { openRoom('direct', agent); return; }
-              return mvNativeDirect(agent);
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat() || (!canOpenNative() && !fromPrimary)) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
             };
             const navigation = {
               openAgent: agent => mvNativeDirect?.(agent),
@@ -8177,7 +8470,7 @@ window.__ModuleLoader__.load({
               return h(React.Fragment, null, voice && h(MarshalVoiceCallOverlay, { voice,
                 guidanceRuntime: mvTasksTabRegistered || guidance ? runtime : undefined }),
                 guidance && h(mvSyncGuidanceModal, { runtime, data: guidance }),
-                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent }));
+                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent, onGoTab: goTab }));
             };
             const SessionAction = props => {
               const voice = useMvSnapshot(voiceLayer);

@@ -14,6 +14,8 @@
       send: 'm22 2-7 20-4-9-9-4 20-7ZM22 2 11 13',
       back: 'm10 5-7 7 7 7M3 12h18',
       refresh: 'M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-1l3 4M4 14l3 4a7 7 0 0 0 11-1',
+      plus: 'M12 5v14M5 12h14',
+      external: 'M14 4h6v6M20 4l-9 9M10 6H5v13h13v-5',
     };
     function MvIcon({ name, className = '', size = 16 }) {
       return h('svg', { className: 'mv-svg ' + className, width: size, height: size, viewBox: '0 0 24 24',
@@ -181,7 +183,8 @@
         count > 0 && h('span', { className: 'mv-badge' }, count > 99 ? '99+' : count));
     }
     function MarshalSessionActionHoc({ wide, children, sidebar, voice, onOpenAgentDirect, voiceAvailable }) {
-      const agent = useMvSnapshot(sidebar).agents[0];
+      const snapAgents = useMvSnapshot(sidebar).agents;
+      const agent = snapAgents.find(row => row.isPrimary) ?? snapAgents[0];
       const call = useMvSnapshot(voice);
       const compact = wide === false;
       const [direct, setDirect] = React.useState(null);
@@ -211,7 +214,9 @@
                     h(MvIcon, { name: 'dot', size: 12 })),
                   h('strong', { className: 'mv-truncate', title: agent.name }, agent.name),
                   h('span', { className: 'mv-muted' }, '主智能体')),
-                h('span', { className: 'mv-model mv-truncate', title: agent.model }, agent.model || '默认模型'))),
+                h('span', { className: 'mv-model mv-truncate', title: agent.model },
+                  [agent.managedRunningCount > 0 ? agent.managedRunningCount + ' 运行中' : (agent.managedCount > 0 ? '统管 ' + agent.managedCount + ' 会话' : ''),
+                    agent.model || '默认模型'].filter(Boolean).join(' · ')))),
             voiceAvailable && h(MvButton, { icon: 'phone', label: '语音通话 · ' + agent.name, iconOnly: true,
               onClick: () => { if (call.status === 'idle') void voice.start(agent); else voice.setExpanded(true); } })),
           directState?.message && h('div', { className: 'mv-danger', role: 'status' }, directState.message)),
@@ -224,7 +229,7 @@
     function readMvFold() {
       try { return JSON.parse(window.localStorage?.getItem(mvFoldKey)) ?? {}; } catch { return {}; }
     }
-    function MarshalSidebarSections({ sidebar, openRoom, onOpenAgentDirect }) {
+    function MarshalSidebarSections({ sidebar, openRoom, onOpenAgentDirect, onGoTab }) {
       const { rooms, groups, agents, loading, incomplete } = useMvSnapshot(sidebar);
       const [folded, setFolded] = React.useState(readMvFold);
       const [directError, setDirectError] = React.useState('');
@@ -239,15 +244,17 @@
         try { window.localStorage?.setItem(mvFoldKey, JSON.stringify(next)); } catch {}
       };
       const sections = [
-        ['taskRooms', '工单群', 'room', rooms, room => openRoom('taskRooms', room)],
-        ['groups', '群聊', 'chat', groups, group => openRoom(group.kind, group)],
-        ['agents', '智能体', 'agent', agents, openDirect],
+        ['agents', '智能体', 'agent', agents, openDirect, onGoTab ? { label: '管理或新建智能体', tab: 'agents' } : null],
+        ['groups', '群聊', 'chat', groups, group => openRoom(group.kind, group), onGoTab ? { label: '发起多智能体群聊', tab: 'groups' } : null],
+        ['taskRooms', '工单群', 'room', rooms, room => openRoom('taskRooms', room), onGoTab ? { label: '查看工单看板', tab: 'tasks' } : null],
       ];
       return h('nav', { className: 'mv-scope mv-sections', 'aria-label': '调度官会话快捷入口' },
-        ...sections.map(([key, label, icon, rows, open]) => h('section', { key },
-          h('button', { className: 'mv-row mv-section-label', type: 'button', 'aria-expanded': !folded[key],
-            'aria-controls': 'mv-sidebar-' + key, onClick: () => toggle(key) },
-            h(MvIcon, { name: folded[key] ? 'chevron' : 'down' }), label, h('span', { className: 'mv-muted' }, rows.length)),
+        ...sections.map(([key, label, icon, rows, open, quick]) => h('section', { key },
+          h('div', { className: 'mv-line', style: { display: 'flex', alignItems: 'center' } },
+            h('button', { className: 'mv-row mv-section-label', style: { flex: 1 }, type: 'button', 'aria-expanded': !folded[key],
+              'aria-controls': 'mv-sidebar-' + key, onClick: () => toggle(key) },
+              h(MvIcon, { name: folded[key] ? 'chevron' : 'down' }), label, h('span', { className: 'mv-muted' }, rows.length)),
+            quick && h(MvButton, { icon: 'plus', label: quick.label, iconOnly: true, onClick: () => onGoTab(quick.tab) })),
           h('ul', { id: 'mv-sidebar-' + key, className: 'mv-row-list', hidden: Boolean(folded[key]) },
             rows.length === 0 ? h('li', { className: 'mv-muted' }, loading ? '正在读取…' : incomplete ? '暂无可显示的内容' : '暂无' + label)
               : rows.map(row => h('li', { key: row.agentKey ?? (row.kind ?? key) + ':' + row.id },

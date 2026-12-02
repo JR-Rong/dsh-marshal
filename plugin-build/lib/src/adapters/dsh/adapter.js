@@ -10,13 +10,14 @@ const TURN_BINDING_MISSING = 'interrupt requires an atomic turn binding';
  * attached 表示已连接同一 DSH 原生宿主。prompt 由该宿主恢复并受理，
  * 不需要另起运行时；这不是跨窗口排他声明。
  */
-function buildCapability(surface) {
+function buildCapability(surface, canCreate = false) {
     const operations = new Set(['prompt', 'answer', 'cancel']);
     const unavailable = {
-        create: 'not-exposed-in-v0',
+        ...(canCreate ? {} : { create: 'not-exposed-in-v0' }),
         fork: 'not-exposed-in-v0',
         configure: 'read-only-in-v0',
     };
+    if (canCreate) operations.add('create');
     if (!surface.history)
         unavailable['observe.history'] = 'history-unavailable';
     // interrupt 只在原生控制器给出 atomic turn binding 时开放；否则关闭并说明原因。
@@ -57,7 +58,7 @@ export function createDshAdapter(surface, options) {
         v: 2, type: 'event', deviceId: options.deviceId, agent: 'dsh', sessionId,
         nodeEpoch: options.nodeEpoch, seq: nextSeq(sessionId), ts: Date.now(), kind, payload,
     });
-    const capability = buildCapability(surface);
+    const capability = buildCapability(surface, typeof options.createSession === 'function');
     const dedupe = createEventDeduper();
     let completeness = 'unconfirmed';
     const list = async (signal) => {
@@ -113,6 +114,14 @@ export function createDshAdapter(surface, options) {
     return {
         agent: 'dsh',
         ...(surface.controls ? { controls: surface.controls } : {}),
+        ...(typeof options.createSession === 'function'
+            ? {
+                async createSession(request) {
+                    const created = await options.createSession(request);
+                    return { ...created, runtimeEpoch: options.nodeEpoch };
+                },
+            }
+            : {}),
         capabilities(_sessionId) { return capability; },
         get snapshotCompleteness() { return completeness; },
         frame,
@@ -162,6 +171,12 @@ export function createDshAdapter(surface, options) {
         async execute(command) {
             const sessionId = command.target.sessionId;
             switch (command.op) {
+                case 'create': {
+                    if (typeof options.createSession !== 'function') {
+                        throw new PreCallRejection('unsupported', 'not-exposed-in-v0');
+                    }
+                    return await options.createSession(command.args ?? {});
+                }
                 case 'observe':
                     // 跟随由 runner 的订阅表处理；适配器没有只读历史入口。
                     throw new PreCallRejection('unsupported', 'history-unavailable');

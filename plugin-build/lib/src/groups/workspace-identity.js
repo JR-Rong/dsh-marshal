@@ -43,9 +43,8 @@ export function workspaceIdentityText(context, options = {}) {
     const absolute = resolve(cwd);
     if (absolute !== root && !absolute.startsWith(root + sep)) return '';
     const relative = absolute.slice(root.length).replace(/^[/\\]+/, '');
-    const folder = relative.split(/[/\\]/)[0];
-    if (!folder.startsWith('Agent · ')) return '';
-    const name = folder.slice('Agent · '.length).trim();
+    const folder = relative.split(/[/\\]/)[0] ?? '';
+    const name = (folder.startsWith('Agent · ') ? folder.slice('Agent · '.length) : folder).trim();
     if (name === '') return '';
     const ledger = options.ledger ?? readLedger(options.env ?? process.env);
     if (isMemberRun(ledger, session?.id ?? session?.sessionId)) return '';

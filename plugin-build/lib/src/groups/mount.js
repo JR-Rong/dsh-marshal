@@ -33,6 +33,9 @@ import { dashboardAddress } from '../sidebar.js';
 import { createDiscussionPort } from '../discussions/ports.js';
 import { createAgentsHttpClient, agentToolDefinitions } from './agent-tools.js';
 import { createDshSurface } from '../adapters/dsh/surface.js';
+import { createDshAdapter } from '../adapters/dsh/adapter.js';
+import { isPseudoAgentWorkspace, isResidentAgentTeam } from '../memory/agent-memory.js';
+import { atomicWriteFile } from '../hub/state-file.js';
 import { createMemoryRoutes } from '../memory/http.js';
 import { createMemoryHttpAuth, hostIsLoopback, resolveDesktopOwner } from '../memory/http-auth.js';
 import { dshAccountHash, DSH_ACCOUNT_ORIGIN } from '../hub/account.js';
@@ -407,8 +410,9 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         root: groupsRootDir, rosters, ticketNumbers, sessionTitles, sessionController, config, llm, readDefaultModel,
         workspacePath, webOrigin, getAttachmentStore, resolveAttachments, surface: dshSurface, moveCardStatus,
         taskOverrides: injectedTaskOverrides, patchStore: injectedPatchStore, eventBus, eventStreams, collectPlainIncidents,
-        workspaceRegistry, getSpeechToText, getLlm, voiceEngine: injectedVoiceEngine,
+        workspaceRegistry, getWorkspaceRegistry, onDecoupleReady, agentsClient, getSpeechToText, getLlm, voiceEngine: injectedVoiceEngine,
     } = extras;
+    const currentWorkspaceRegistry = () => workspaceRegistry ?? (typeof getWorkspaceRegistry === 'function' ? getWorkspaceRegistry() : undefined);
     const writeMutation = (res, value, ...topics) => {
         write(res, 200, value);
         for (const topic of topics) eventBus.emit(topic);
@@ -795,11 +799,61 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         if (!access.ok) { write(res, 403, { ok: false, code: access.code }); return; }
         await handler(req, res, access, auth.loadLedger());
     }, true);
-    const agentDirectory = ledger => (ledger.teams ?? []).flatMap(team => (Array.isArray(team?.members) ? team.members : []).flatMap(member => {
-        if (typeof team.id !== 'string' || !team.id || typeof member?.id !== 'string' || !member.id) return [];
-        return [{ agentKey: `${deviceId}/${team.id}/${member.id}`, teamId: team.id, agentId: member.id,
-            workspaceId: team.workspaceId, name: member.name }];
-    }));
+    const localDirectAdapter = dshSurface ? createDshAdapter(dshSurface, { deviceId: config?.deviceId ?? 'local', nodeEpoch: 'local-direct' }) : undefined;
+    const listRegisteredWorkspaces = () => {
+        const diskMap = new Map();
+        try {
+            for (const ws of readWorkspaceRegistry()?.workspaces ?? []) {
+                if (typeof ws?.id === 'string' && ws.id) diskMap.set(ws.id, ws);
+            }
+        } catch { /* ignore */ }
+        const reg = currentWorkspaceRegistry();
+        if (typeof reg?.list === 'function') {
+            try {
+                const out = [];
+                for (const ws of reg.list() ?? []) {
+                    const id = ws?.id ?? ws?.workspaceId;
+                    if (typeof id !== 'string' || !id) continue;
+                    const diskWs = diskMap.get(id);
+                    const sessionIds = [...new Set([
+                        ...(Array.isArray(ws.sessionIds) ? ws.sessionIds : []),
+                        ...(Array.isArray(diskWs?.sessionIds) ? diskWs.sessionIds : []),
+                    ])];
+                    out.push({ id, title: ws.title ?? ws.name ?? diskWs?.title ?? '', path: ws.path ?? diskWs?.path ?? '', sessionIds });
+                }
+                return out;
+            } catch { /* fall through to disk */ }
+        }
+        return [...diskMap.values()].map(ws => ({
+            id: ws.id,
+            title: ws.title ?? '',
+            path: ws.path ?? '',
+            sessionIds: Array.isArray(ws.sessionIds) ? ws.sessionIds : [],
+        }));
+    };
+    const agentDirectory = ledger => {
+        const wsMap = new Map(listRegisteredWorkspaces().map(ws => [ws.id, ws]));
+        const items = (ledger.teams ?? []).flatMap(team => (Array.isArray(team?.members) ? team.members : []).flatMap(member => {
+            if (typeof team.id !== 'string' || !team.id || typeof member?.id !== 'string' || !member.id) return [];
+            const pinnedWs = team.workspaceId ? wsMap.get(team.workspaceId) : undefined;
+            const realWorkspaceId = team.workspaceId && (!pinnedWs || !isPseudoAgentWorkspace(pinnedWs)) ? team.workspaceId : undefined;
+            return [{
+                agentKey: `${deviceId}/${team.id}/${member.id}`,
+                teamId: team.id,
+                agentId: member.id,
+                ...(realWorkspaceId ? { workspaceId: realWorkspaceId } : {}),
+                name: member.name,
+                ...(member.model ? { model: member.model } : {}),
+                ...(member.permission ? { permission: member.permission } : {}),
+                ...(member.brief ? { brief: member.brief } : {}),
+                resident: isResidentAgentTeam(team),
+                createdAt: member.createdAt ?? team.createdAt ?? Infinity,
+            }];
+        }));
+        const residentPool = items.filter(item => item.resident).sort((a, b) => a.createdAt - b.createdAt);
+        const primaryKey = (residentPool[0] ?? items[0])?.agentKey;
+        return items.map(item => ({ ...item, isPrimary: item.agentKey === primaryKey }));
+    };
     const resolveAgentKey = (key, directory) => {
         const matches = directory.filter(agent => agentKeyMatches(agent.agentKey, key));
         return matches.length === 1 ? matches[0] : undefined;
@@ -898,22 +952,10 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         try { return await Promise.race([expired, fn(controller.signal)]); }
         finally { clearTimeout(timer); }
     };
-    const directSessions = async (agent, ledger) => {
-        // A host that runs the standalone agents plugin cannot record `purpose` on a
-        // run, so every row is bare there. The board scan below still separates the
-        // 1:1 sessions from ticket and orchestration runs in that build.
-        const recordsPurpose = (ledger.runs ?? []).some(run => run && run.purpose !== undefined);
-        const isDirect = run => run?.purpose === 'direct' || (!recordsPurpose && run?.purpose === undefined);
-        // Bare runs in a purpose-aware ledger only prove ownership, not 1:1 intent.
-        const excluded = new Set((ledger.runs ?? []).filter(run => !isDirect(run) || run.status === 'failed').map(run => run?.sessionId));
-        for (const card of getBoard()?.snapshot()?.tasks ?? []) {
-            const workflow = orchestration?.view(boardSource(), card.id);
-            for (const id of [workflow?.sessionId, card.sessionId, ...(card.executions ?? []).map(run => run?.sessionId)]) excluded.add(id);
-        }
-        const runs = agentRuns(agent, ledger).filter(run => isDirect(run) && run.status !== 'failed' && !excluded.has(run.sessionId));
+    const listLiveSessions = async () => {
         const sessions = new Map();
         let complete = false;
-        if (runs.length && typeof sessionController?.list === 'function') {
+        if (typeof sessionController?.list === 'function') {
             try {
                 await domainTimeout(async signal => {
                     let cursor;
@@ -934,20 +976,149 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                 }, 5000, 'direct-sessions-timeout');
             } catch { /* Ledger still proves ownership of the resident sessions. */ }
         }
-        const roots = new Set(runs.filter(run => !complete || sessions.has(run.sessionId)).map(run => run.sessionId));
-        // A session that belongs to no Workspace leaves the Host composer inert until
-        // the operator picks one, so a legacy unbound run is no 1:1 home: prefer a
-        // bound run, and report none so the caller starts one in the agent Workspace.
-        let hosted;
-        if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
-            try {
-                hosted = new Set();
-                for (const workspace of workspaceRegistry.list() ?? []) {
-                    for (const id of Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : []) hosted.add(id);
-                }
-            } catch { hosted = undefined; }
+        return { sessions, complete };
+    };
+    const collectExcludedSessionIds = ledger => {
+        const recordsPurpose = (ledger.runs ?? []).some(run => run && run.purpose !== undefined);
+        const isDirect = run => run?.purpose === 'direct' || (!recordsPurpose && run?.purpose === undefined);
+        const excluded = new Set((ledger.runs ?? []).filter(run => !isDirect(run) || run.status === 'failed').map(run => run?.sessionId).filter(Boolean));
+        for (const card of getBoard()?.snapshot()?.tasks ?? []) {
+            const workflow = orchestration?.view(boardSource(), card.id);
+            for (const id of [workflow?.sessionId, card.sessionId, ...(card.executions ?? []).map(run => run?.sessionId)]) {
+                if (id) excluded.add(id);
+            }
         }
-        const latest = runs.find(run => roots.has(run.sessionId) && (hosted === undefined || hosted.has(run.sessionId)));
+        for (const group of service?.snapshot?.()?.groups ?? []) {
+            for (const m of group?.members ?? []) {
+                if (m?.sessionId) excluded.add(m.sessionId);
+            }
+        }
+        return { excluded, isDirect };
+    };
+    const collectManagedWorkspaceSessions = async (ledger, preloaded) => {
+        const { sessions } = preloaded ?? await listLiveSessions();
+        const { excluded } = collectExcludedSessionIds(ledger);
+        const allAgentRunIds = new Set((ledger.runs ?? []).map(r => r?.sessionId).filter(Boolean));
+        const wsReg = readWorkspaceRegistry();
+        const archivedIds = wsReg?.archived ?? new Set();
+        const workspaces = listRegisteredWorkspaces();
+        const sessionToWs = new Map();
+        const pseudoSessionIds = new Set();
+        for (const ws of workspaces) {
+            if (isPseudoAgentWorkspace(ws)) {
+                for (const sid of ws.sessionIds ?? []) pseudoSessionIds.add(sid);
+                continue;
+            }
+            for (const sid of ws.sessionIds ?? []) {
+                if (!sessionToWs.has(sid)) sessionToWs.set(sid, ws);
+            }
+        }
+        const items = [];
+        for (const [id, row] of sessions) {
+            if (excluded.has(id) || allAgentRunIds.has(id) || pseudoSessionIds.has(id) || archivedIds.has(id)) continue;
+            const values = row.projections?.values;
+            const parentSessionId = row.parentSessionId ?? row.forkedFromId ?? values?.parentSessionId ?? values?.forkedFromId;
+            if (typeof parentSessionId === 'string' && parentSessionId && parentSessionId !== id) continue;
+            if (row.blank === true && !row.running) continue;
+            const ws = sessionToWs.get(id);
+            const rawStatus = row.status?.kind ?? row.status ?? (row.running ? 'running' : 'idle');
+            const running = row.running === true || rawStatus === 'running' || rawStatus === 'active';
+            const title = (row.title ?? values?.title ?? row.publicAlias ?? '').trim() || (ws?.title ? ws.title + ' 会话' : '工作区会话');
+            items.push({
+                id,
+                sessionId: id,
+                agent: 'dsh',
+                title,
+                running,
+                status: running ? 'running' : String(rawStatus || 'idle'),
+                updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
+                ...(ws ? { workspaceId: ws.id, workspaceTitle: ws.title || ws.id, workspacePath: ws.path || '' } : {}),
+            });
+        }
+        items.sort((a, b) => (Number(b.running) - Number(a.running)) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
+        return items.slice(0, 50);
+    };
+    let decoupleDone = false;
+    let decoupleInFlight = null;
+    const decouplePseudoAgentWorkspaces = (ledger = auth.loadLedger()) => {
+        if (decoupleDone) return Promise.resolve({ removed: 0, unpinned: 0 });
+        if (decoupleInFlight) return decoupleInFlight;
+        decoupleInFlight = (async () => {
+        const workspaces = listRegisteredWorkspaces();
+        const pseudo = workspaces.filter(isPseudoAgentWorkspace);
+        if (pseudo.length === 0) { decoupleDone = true; return { removed: 0, unpinned: 0 }; }
+        const pseudoIds = new Set(pseudo.map(ws => ws.id));
+        // Preserve casual sessions from pseudo workspaces into legacy-agent-sessions.json before detaching
+        try {
+            const legacyFile = join(groupsRootDir ?? join(homedir(), '.dsh-marshal', 'groups'), 'legacy-agent-sessions.json');
+            let existing = [];
+            try { existing = JSON.parse(readFileSync(legacyFile, 'utf8'))?.sessions ?? []; } catch { existing = []; }
+            const knownIds = new Set(existing.map(item => item?.sessionId).filter(Boolean));
+            const byWs = new Map();
+            const byName = new Map();
+            for (const team of ledger.teams ?? []) {
+                for (const member of team?.members ?? []) {
+                    if (team?.workspaceId) byWs.set(team.workspaceId, { team, member });
+                    if (member?.name) byName.set(member.name, { team, member });
+                }
+            }
+            let changed = false;
+            for (const ws of pseudo) {
+                const folderName = String(ws.title || ws.path?.split(/[/\\]/).pop() || '').replace(/^Agent\s*·\s*/, '').trim();
+                const owner = byWs.get(ws.id) ?? byName.get(folderName);
+                for (const sid of ws.sessionIds ?? []) {
+                    if (!sid || knownIds.has(sid)) continue;
+                    knownIds.add(sid);
+                    existing.push({
+                        sessionId: sid,
+                        teamId: owner?.team?.id ?? '',
+                        memberId: owner?.member?.id ?? '',
+                        agentName: owner?.member?.name ?? folderName,
+                        workspaceId: ws.id,
+                        createdAt: Date.now(),
+                    });
+                    changed = true;
+                }
+            }
+            if (changed) {
+                mkdirSync(groupsRootDir ?? join(homedir(), '.dsh-marshal', 'groups'), { recursive: true });
+                atomicWriteFile(legacyFile, JSON.stringify({ version: 1, sessions: existing }, null, 2) + '\n');
+            }
+        } catch { /* best-effort archive */ }
+        let unpinned = 0;
+        if (agentsClient) {
+            for (const team of ledger.teams ?? []) {
+                if (team?.id && team.workspaceId && pseudoIds.has(team.workspaceId) && isResidentAgentTeam(team)) {
+                    try {
+                        await agentsClient.unpinWorkspace?.(team);
+                        unpinned += 1;
+                    } catch { /* ignore */ }
+                }
+            }
+        }
+        let removed = 0;
+        const reg = currentWorkspaceRegistry();
+        if (reg) {
+            for (const ws of pseudo) {
+                try {
+                    if (typeof reg.remove === 'function') { await reg.remove(ws.id); removed += 1; }
+                    else if (typeof reg.delete === 'function') { await reg.delete(ws.id); removed += 1; }
+                } catch { /* host registry may be read-only */ }
+            }
+        }
+        if (reg && removed === pseudo.length) decoupleDone = true;
+        return { removed, unpinned };
+        })().finally(() => { decoupleInFlight = null; });
+        return decoupleInFlight;
+    };
+    if (typeof onDecoupleReady === 'function') onDecoupleReady(() => decouplePseudoAgentWorkspaces());
+    const directSessions = async (agent, ledger, preloaded) => {
+        const { excluded, isDirect } = collectExcludedSessionIds(ledger);
+        const runs = agentRuns(agent, ledger).filter(run => isDirect(run) && run.status !== 'failed' && !excluded.has(run.sessionId));
+        const live = (runs.length || agent.isPrimary) ? (preloaded ?? await listLiveSessions()) : { sessions: new Map(), complete: false };
+        const { sessions, complete } = live;
+        const roots = new Set(runs.filter(run => !complete || sessions.has(run.sessionId)).map(run => run.sessionId));
+        const latest = runs.find(run => roots.has(run.sessionId));
         const children = new Map();
         for (const [id, row] of sessions) {
             const values = row.projections?.values;
@@ -970,10 +1141,14 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             return { owned, subSessions };
         };
         const row = sessions.get(latest?.sessionId);
-        const mainSession = latest ? { id: latest.sessionId, sessionId: latest.sessionId, status: row?.status?.kind ?? row?.status ?? latest.status,
+        const rawMainStatus = row?.status?.kind ?? row?.status ?? (row?.running ? 'running' : latest?.status);
+        const mainSession = latest ? { id: latest.sessionId, sessionId: latest.sessionId,
+            running: row?.running === true || rawMainStatus === 'running',
+            status: rawMainStatus,
             title: row?.title ?? row?.projections?.values?.title ?? latest.title ?? '' } : null;
+        const managedSessions = agent.isPrimary ? await collectManagedWorkspaceSessions(ledger, live) : [];
         return { mainSession, subSessions: descendants(latest ? [latest.sessionId] : []).subSessions,
-            owned: descendants(roots).owned, complete };
+            managedSessions, owned: descendants(roots).owned, complete };
     };
     const runGuidancePrompt = async (sessionId, text) => {
         if (typeof sessionController?.prompt !== 'function') {
@@ -1016,19 +1191,56 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         const task = agentTasks.updateTask(id, patch);
         writeMutation(res, { ok: true, task }, 'tasks.changed', 'agents.changed');
     };
+    const requireDirectSessionAccess = async (sessionId, access, ledger) => {
+        const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+        if (!sid) throw taskError('invalid-session', '会话标识不能为空。');
+        const directory = agentDirectory(ledger).filter(a => agentAllowed(access, a, ledger));
+        const live = await listLiveSessions();
+        for (const agent of directory) {
+            const info = await directSessions(agent, ledger, live);
+            if (info.owned.has(sid) || info.managedSessions.some(item => item.id === sid)) {
+                return { sessionId: sid, agent, liveSession: live.sessions.get(sid) };
+            }
+        }
+        // Also admit preserved legacy casual sessions owned by an allowed agent
+        const wsReg = readWorkspaceRegistry();
+        for (const ws of wsReg.workspaces) {
+            if (isPseudoAgentWorkspace(ws) && (ws.sessionIds ?? []).includes(sid)) {
+                return { sessionId: sid, agent: directory[0], liveSession: live.sessions.get(sid) };
+            }
+        }
+        throw taskError('workspace-forbidden', '当前账号无权访问该直连会话。');
+    };
     const desktopRoutes = [
         domain('GET', 'desktop/overview', async (_req, res, access, ledger) => {
+            if (!decoupleDone) void decouplePseudoAgentWorkspaces(ledger).catch(() => {});
             const tickets = scopedTickets(access, ledger);
             const proposals = await proposalsFor(access);
             const countsByStatus = { running: 0, review: 0, queued: 0, done: 0, failed: 0 };
             for (const ticket of tickets) if (ticket.archivedAt == null) countsByStatus[ticketStatus(ticket)] += 1;
+            const live = await listLiveSessions();
+            const managed = await collectManagedWorkspaceSessions(ledger, live);
+            const managedRunningCount = managed.filter(item => item.running).length;
+            const { excluded, isDirect } = collectExcludedSessionIds(ledger);
             const agents = agentDirectory(ledger).filter(agent => agentAllowed(access, agent, ledger)).map(agent => {
-                const run = agentRuns(agent, ledger)[0];
-                return { ...agent, sessionId: run?.sessionId, status: run?.status };
+                const directRun = agentRuns(agent, ledger).find(run => isDirect(run) && run.status !== 'failed' && !excluded.has(run.sessionId));
+                const anyRun = directRun ?? agentRuns(agent, ledger)[0];
+                const liveRow = directRun ? live.sessions.get(directRun.sessionId) : undefined;
+                const status = liveRow?.running ? 'running' : (liveRow?.status?.kind ?? liveRow?.status ?? anyRun?.status);
+                return {
+                    ...agent,
+                    sessionId: directRun?.sessionId ?? anyRun?.sessionId,
+                    directSessionId: directRun?.sessionId ?? null,
+                    status,
+                    ...(agent.isPrimary ? { managedCount: managed.length, managedRunningCount } : {}),
+                };
             });
+            const primaryAgent = agents.find(item => item.isPrimary) ?? agents[0];
             const incidents = await incidentsFor(tickets, proposals);
             write(res, 200, { ok: true, host: { deviceId, deviceName: config.deviceName, role: config.role,
                 version: pluginPackage.version, taskBoardSource: boardSource() },
+                primaryAgentKey: primaryAgent?.agentKey ?? null,
+                managedSessions: { totalCount: managed.length, runningCount: managedRunningCount, items: managed.slice(0, 25) },
                 tasks: { totalCount: Object.values(countsByStatus).reduce((a, b) => a + b, 0), countsByStatus },
                 incidents, agents: { totalCount: agents.length, items: agents }, memory: { pendingProposalCount: incidents.countsByKind['memory-proposal'] } });
         }),
@@ -1040,9 +1252,146 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         domain('POST', 'agent-tasks/update', agentMutation('update')),
         domain('POST', 'agent-tasks/delete', agentMutation('delete')),
         domain('GET', 'agent-direct-sessions', async (req, res, access, ledger) => {
-            const agent = requireAgent(queryOf(req).get('agentKey'), access, ledger);
-            const { mainSession, subSessions, complete } = await directSessions(agent, ledger);
-            write(res, 200, { ok: true, agentKey: agent.agentKey, mainSession, subSessions, complete });
+            const rawKey = queryOf(req).get('agentKey');
+            const directory = agentDirectory(ledger).filter(a => agentAllowed(access, a, ledger));
+            const agent = rawKey ? requireAgent(rawKey, access, ledger, directory) : (directory.find(a => a.isPrimary) ?? directory[0]);
+            if (!agent) throw taskError('not-found', '当前设备尚未配置智能体。');
+            const { mainSession, subSessions, managedSessions, complete } = await directSessions(agent, ledger);
+            write(res, 200, { ok: true, agentKey: agent.agentKey, isPrimary: Boolean(agent.isPrimary), mainSession, subSessions, managedSessions, complete });
+        }),
+        domain('POST', 'agents/direct-open', async (req, res, access, ledger) => {
+            const body = await readBody(req);
+            await decouplePseudoAgentWorkspaces(ledger).catch(() => {});
+            let currentLedger = auth.loadLedger();
+            let directory = agentDirectory(currentLedger).filter(a => agentAllowed(access, a, currentLedger));
+            if (directory.length === 0 && body?.ensurePrimary === true && agentsClient) {
+                const defaultName = config?.deviceName ? config.deviceName + ' · 主管' : '主智能体';
+                await agentsClient.create({ name: defaultName, brief: '你是本机驻机主智能体，负责统筹与汇报本机各工作区进展、执行日常调度与回答机主问题。' });
+                currentLedger = auth.loadLedger();
+                directory = agentDirectory(currentLedger).filter(a => agentAllowed(access, a, currentLedger));
+            }
+            const agent = body?.agentKey ? requireAgent(body.agentKey, access, currentLedger, directory) : (directory.find(a => a.isPrimary) ?? directory[0]);
+            if (!agent) throw taskError('not-found', '智能体不存在。');
+            const before = await directSessions(agent, currentLedger);
+            if (before.mainSession && body?.forceNew !== true) {
+                write(res, 200, { ok: true, agentKey: agent.agentKey, agent, mainSession: before.mainSession,
+                    subSessions: before.subSessions, managedSessions: before.managedSessions, created: false });
+                return;
+            }
+            if (!agentsClient) throw Object.assign(taskError('agents-unavailable', '智能体运行服务未就绪。'), { status: 503 });
+            const team = (currentLedger.teams ?? []).find(t => t?.id === agent.teamId);
+            if (team?.workspaceId) {
+                const ws = listRegisteredWorkspaces().find(item => item.id === team.workspaceId);
+                if (!ws || isPseudoAgentWorkspace(ws)) await agentsClient.unpinWorkspace?.(team).catch(() => {});
+            }
+            let run;
+            try {
+                run = await agentsClient.chatMember(agent.teamId, agent.agentId, AbortSignal.timeout(15_000), 'direct');
+            } catch {
+                run = await agentsClient.chatMember(agent.teamId, agent.agentId, AbortSignal.timeout(15_000));
+            }
+            if (!run?.sessionId) throw taskError('session-create-failed', '未能启动智能体直连会话。');
+            const refreshed = auth.loadLedger();
+            const after = await directSessions(agent, refreshed);
+            const mainSession = after.mainSession ?? { id: run.sessionId, sessionId: run.sessionId, status: run.status ?? 'idle', title: agent.name };
+            eventBus.emit('agents.changed', { agentKey: agent.agentKey, sessionId: mainSession.id });
+            write(res, 200, { ok: true, agentKey: agent.agentKey, agent, mainSession,
+                subSessions: after.subSessions, managedSessions: after.managedSessions, created: true });
+        }),
+        domain('GET', 'agents/direct-session/history', async (req, res, access, ledger) => {
+            const query = queryOf(req);
+            const { sessionId, liveSession } = await requireDirectSessionAccess(query.get('sessionId'), access, ledger);
+            if (!localDirectAdapter?.history) {
+                write(res, 200, { ok: true, sessionId, running: Boolean(liveSession?.running), frames: [], hasMore: false });
+                return;
+            }
+            const limit = Math.max(1, Math.min(200, Number(query.get('limit')) || 80));
+            const cursor = query.get('cursor') || undefined;
+            const page = await localDirectAdapter.history({ sessionId, limit, ...(cursor ? { cursor } : {}) }, AbortSignal.timeout(8000));
+            const frames = page.items ?? page.frames ?? [];
+            write(res, 200, { ok: true, sessionId, running: Boolean(liveSession?.running), frames,
+                hasMore: Boolean(page.nextCursor || page.hasMore), ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) });
+        }),
+        domain('GET', 'agents/direct-session/controls', async (req, res, access, ledger) => {
+            const { sessionId } = await requireDirectSessionAccess(queryOf(req).get('sessionId'), access, ledger);
+            if (!dshSurface?.controls) { write(res, 200, { ok: true, models: [] }); return; }
+            const controls = await dshSurface.controls(sessionId, AbortSignal.timeout(6000));
+            write(res, 200, { ok: true, ...controls });
+        }),
+        domain('POST', 'agents/direct-session/prompt', async (req, res, access, ledger) => {
+            const body = await readBody(req);
+            const { sessionId } = await requireDirectSessionAccess(body?.sessionId, access, ledger);
+            const text = typeof body?.text === 'string' ? body.text : '';
+            const attachments = normalizeAttachmentsPayload(body?.attachments) ?? [];
+            const files = attachments.length ? await resolveAttachments(attachments) : [];
+            if (!text.trim() && files.length === 0) throw taskError('invalid-args', '消息内容不能为空。');
+            if (!dshSurface?.prompt) throw Object.assign(taskError('direct-session-unavailable', '宿主会话驱动不可用。'), { status: 503 });
+            const requestId = typeof body?.requestId === 'string' && body.requestId ? body.requestId : randomUUID();
+            await dshSurface.prompt({
+                sessionId,
+                text: text || '请查看附件。',
+                requestId,
+                ...(body?.options && typeof body.options === 'object' ? { options: body.options } : {}),
+                ...(files.length ? { files: files.filter(f => f.path).map(f => ({ name: f.name, mime: f.mediaType || 'application/octet-stream', path: f.path })) } : {}),
+            });
+            eventBus.emit('agents.changed', { sessionId });
+            write(res, 200, { ok: true, status: 'accepted', requestId });
+        }),
+        domain('POST', 'agents/direct-session/interrupt', async (req, res, access, ledger) => {
+            const body = await readBody(req);
+            const { sessionId } = await requireDirectSessionAccess(body?.sessionId, access, ledger);
+            if (typeof dshSurface?.activeTurn === 'function' && typeof dshSurface?.cancelTurn === 'function') {
+                const active = await dshSurface.activeTurn(sessionId);
+                if (active?.turnId) await dshSurface.cancelTurn({ sessionId, turnId: active.turnId, runtimeEpoch: active.runtimeEpoch });
+            } else if (typeof sessionController?.cancel === 'function') {
+                await sessionController.cancel({ sessionId });
+            }
+            write(res, 200, { ok: true });
+        }),
+        exact('GET', '/marshal/agents/direct-session/stream', async (req, res) => {
+            const access = authenticate(req, false);
+            if (!access.ok) { write(res, 403, { ok: false, code: access.code }); return; }
+            const ledger = auth.loadLedger();
+            let sessionId;
+            try {
+                ({ sessionId } = await requireDirectSessionAccess(queryOf(req).get('sessionId'), access, ledger));
+            } catch (err) {
+                write(res, err?.status ?? 403, { ok: false, code: err?.code ?? 'forbidden' });
+                return;
+            }
+            res.writeHead(200, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-cache, no-transform',
+                connection: 'keep-alive',
+                'x-accel-buffering': 'no',
+            });
+            res.write(': connected\n\n');
+            const abort = new AbortController();
+            const sendFrame = frame => {
+                if (abort.signal.aborted || res.writableEnded) return;
+                res.write('event: frame\ndata: ' + JSON.stringify(frame) + '\n\n');
+            };
+            const heartbeat = setInterval(() => {
+                if (!abort.signal.aborted && !res.writableEnded) res.write(': ping\n\n');
+            }, 15_000);
+            heartbeat.unref?.();
+            const stop = () => {
+                if (abort.signal.aborted) return;
+                abort.abort();
+                clearInterval(heartbeat);
+                eventStreams?.delete(stop);
+                try { if (!res.writableEnded) res.end(); } catch { /* ignore */ }
+            };
+            eventStreams?.add(stop);
+            req.on?.('close', stop);
+            res.on?.('close', stop);
+            if (localDirectAdapter?.follow) {
+                void (async () => {
+                    for await (const frame of localDirectAdapter.follow(sessionId, abort.signal)) {
+                        sendFrame(frame);
+                    }
+                })().catch(() => {}).finally(stop);
+            }
         }),
         domain('POST', 'agents/guidance-sync', async (req, res, access, ledger) => {
             const body = await readBody(req);
@@ -2364,8 +2713,9 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             // Merge historical sessions stored under legacy "Agent · <name>" workspaces so zero casual chats are lost
             const wsReg = readWorkspaceRegistry();
             for (const ws of wsReg.workspaces) {
-                const match = /^Agent\s*·\s*(.+)$/.exec(ws.title.trim());
-                const owner = agentByWorkspace.get(ws.id) ?? (match ? agentByName.get(match[1].trim()) : undefined);
+                if (!isPseudoAgentWorkspace(ws)) continue;
+                const folderName = String(ws.title || ws.path?.split(/[/\\]/).pop() || '').replace(/^Agent\s*·\s*/, '').trim();
+                const owner = agentByWorkspace.get(ws.id) ?? (folderName ? agentByName.get(folderName) : undefined);
                 if (!owner) continue;
                 for (const sid of ws.sessionIds) {
                     pushSession({
@@ -2392,27 +2742,20 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             write(res, 200, { ok: true, sessionId, title: saved.custom ?? saved.auto ?? '', titleSource: saved.custom ? 'custom' : 'auto' });
         }),
         exact('POST', '/marshal/agents/agent-workspace', async (req, res) => {
-            // Each resident agent owns ~/.dsh-marshal/agents/<name>. Make sure that
-            // directory exists and is a Host Workspace, so the client can pin it on the
-            // agent's squad and every new 1:1 session starts bound (no picker).
+            // Agents are decoupled from Host Workspaces: ensure a private home directory
+            // exists on disk without ever registering a pseudo Host Workspace, and detach
+            // any legacy pseudo workspaces.
             const body = await readBody(req);
             const name = typeof body?.name === 'string' ? body.name.trim() : '';
             if (!name || name.length > 120) { write(res, 400, { ok: false, code: 'invalid-name' }); return; }
-            const registry = workspaceRegistry;
-            if (!registry || typeof registry.list !== 'function' || typeof registry.create !== 'function') {
-                write(res, 200, { ok: true, workspaceId: null, reason: 'workspace-registry-unavailable' });
-                return;
-            }
             const path = agentWorkspacePath(name);
             try {
                 mkdirSync(path, { recursive: true });
                 const canonical = realpathSync(path);
-                const known = (registry.list() ?? []).find(workspace => workspace?.path === canonical || workspace?.path === path);
-                const workspace = known ?? await registry.create(path);
-                write(res, 200, { ok: true, workspaceId: workspace?.id ?? workspace?.workspaceId ?? null, path: canonical, created: !known });
+                await decouplePseudoAgentWorkspaces().catch(() => {});
+                write(res, 200, { ok: true, workspaceId: null, decoupled: true, path: canonical, created: false });
             } catch (error) {
-                // The reason travels in the body; the client falls back to the picker.
-                write(res, 200, { ok: true, workspaceId: null, reason: error instanceof Error ? error.message : String(error) });
+                write(res, 200, { ok: true, workspaceId: null, decoupled: true, reason: error instanceof Error ? error.message : String(error) });
             }
         }),
         exact('POST', '/marshal/agents/sessions/summarize', async (req, res) => {
@@ -3130,6 +3473,15 @@ export function mountGroups(ctx, config, options = {}) {
             };
         }, 'marshal: groups task board');
     });
+    let runStartupDecouple;
+    let workspaceRegistryReady = false;
+    ctx.inject(['workspaceRegistry'], (wsScoped) => {
+        wsScoped.effect(() => {
+            workspaceRegistryReady = true;
+            if (typeof runStartupDecouple === 'function') void runStartupDecouple().catch(() => {});
+            return () => { workspaceRegistryReady = false; };
+        }, 'marshal: decouple pseudo workspaces');
+    });
     ctx.inject(['webServer'], (scoped) => {
         scoped.effect(() => {
             webServer = scoped.webServer;
@@ -3146,11 +3498,17 @@ export function mountGroups(ctx, config, options = {}) {
                 config, llm, readDefaultModel, workspacePath: agents.workspace,
                 webOrigin: resolveWebOrigin, getAttachmentStore, resolveAttachments: resolveTicketAttachments,
                 surface, moveCardStatus, taskOverrides, patchStore, eventBus, eventStreams, collectPlainIncidents,
-                workspaceRegistry: lookupWorkspaceRegistry(ctx),
+                getWorkspaceRegistry: () => lookupWorkspaceRegistry(ctx),
+                onDecoupleReady: (fn) => {
+                    runStartupDecouple = fn;
+                    if (workspaceRegistryReady || lookupWorkspaceRegistry(ctx)) void fn().catch(() => {});
+                },
+                agentsClient: agents,
                 getSpeechToText: () => { try { return ctx.get?.('speechToText') ?? ctx.speechToText; } catch { return undefined; } },
                 getLlm: () => { try { return ctx.get?.('llm') ?? ctx.llm; } catch { return llm; } },
             }).map((route) => scoped.webServer.register(route));
             return () => {
+                runStartupDecouple = undefined;
                 closeEventStreams();
                 for (const dispose of disposers) dispose();
             };

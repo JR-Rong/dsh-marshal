@@ -254,7 +254,7 @@ async function main() {
   step('设备列表')
   await page.screenshot({ path: join(SHOTS, '02-home.png') })
 
-  await tab('会话').click()
+  await tab('智能体').click()
   await page.getByRole('combobox', { name: '会话列表主机' }).selectOption('mac-local')
   await page.getByText('dsh-marshal手机端').first().waitFor()
   step('会话列表')
@@ -335,7 +335,7 @@ async function main() {
     localStorage.setItem(key, JSON.stringify(config))
   })
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await tab('会话').click()
+  await tab('智能体').click()
   await category('Agent 群聊').click()
   await page.getByText('手机端验收群').waitFor()
   step('群聊列表（ticket 会话）')

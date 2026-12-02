@@ -103,7 +103,9 @@
             h(MarshalErrorBoundary, { resetKey: kind === 'taskRooms' ? 'taskRooms-' + (item.taskId || 'archive') : key },
               h('div', { className: 'mv-room-fill' },
                 kind === 'taskRooms' ? h(MarshalTicketRoomView, { key, task: { id: item.taskId, title: item.title, taskRoom: item }, openBoard: () => goTab('tasks') })
-                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId, openSession: props.openSession,
+                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId ?? item.id, initialAgent: item,
+                    marshalContext: props.marshalContext, SessionProvider: props.SessionProvider, renderSlot: props.renderSlot,
+                    onStartVoice: props.mvStartVoice, openSession: props.openSession,
                     mvOpenDirect: props.mvOpenDirect, onOpenAgents: () => goTab('agents') })
                     : h(MarshalSidebarGroupRoom, { key, route, ownerSignal: routeLifetime.signal }))));
         };
@@ -179,6 +181,7 @@
               mvNavigationAttempt?.abort();
               runtime.drawer.set(null);
             };
+            const canEmbedOfficialChat = () => typeof (desktopContext ?? nativeContext)?.sessions?.retainAgentScope === 'function';
             const canOpenNative = () => Boolean(openSessionRef.current || typeof service(ctx, 'uiWorkspace')?.openSession === 'function');
             const openNative = (agent, sessionId) => {
               if (routeLifetime.signal.aborted) return;
@@ -201,13 +204,21 @@
                 },
               });
             };
-            mvNativeDirect = agent => openNative({
-              ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
-              teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
-            });
+            mvNativeDirect = agent => {
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat()) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
+            };
             const openSidebarAgent = (agent, fromPrimary) => {
-              if (!canOpenNative() && !fromPrimary) { openRoom('direct', agent); return; }
-              return mvNativeDirect(agent);
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat() || (!canOpenNative() && !fromPrimary)) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
             };
             const navigation = {
               openAgent: agent => mvNativeDirect?.(agent),
@@ -299,7 +310,7 @@
               return h(React.Fragment, null, voice && h(MarshalVoiceCallOverlay, { voice,
                 guidanceRuntime: mvTasksTabRegistered || guidance ? runtime : undefined }),
                 guidance && h(mvSyncGuidanceModal, { runtime, data: guidance }),
-                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent }));
+                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent, onGoTab: goTab }));
             };
             const SessionAction = props => {
               const voice = useMvSnapshot(voiceLayer);

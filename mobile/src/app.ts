@@ -16,7 +16,7 @@ import {
 } from './lib/account.ts'
 import type { AccountSession } from './lib/config.ts'
 import { openEventStream, type StreamHandle, type StreamFrame } from './lib/sse.ts'
-import { ALL_DEVICES_ID, SESSION_PAGE_SIZE, SESSION_PAGE_STEP, sliceSessions } from './lib/sessions.ts'
+import { ALL_DEVICES_ID, SESSION_PAGE_SIZE, SESSION_PAGE_STEP } from './lib/sessions.ts'
 import {
   acceptEventSeq, extractPayloadText, fetchHistoryAdaptive, historyLoadsForward, initialHistoryLimit,
   TOOL_ARGS_PREVIEW_LIMIT, TOOL_OUTPUT_PREVIEW_LIMIT, truncateWithNotice,
@@ -186,9 +186,9 @@ const rootNode = (): HTMLElement => {
 }
 
 const TAB_ITEMS = [
+  { view: 'sessions', label: '智能体', icon: 'agents' },
   { view: 'board', label: '工单', icon: 'board' },
-  { view: 'sessions', label: '会话', icon: 'chat' },
-  { view: 'agents', label: '智能体', icon: 'agents' },
+  { view: 'memory', label: '记忆', icon: 'thought' },
   { view: 'home', label: '节点', icon: 'device' },
 ] as const
 
@@ -221,7 +221,8 @@ function tabBar(): HTMLElement {
   const badges = computeTabBadges(boardTasks, pendingInputs.waitingCounts(), state.online && !hubUnavailable)
   return el('nav', { class: 'tabbar', 'aria-label': '主导航' },
     ...TAB_ITEMS.map(({ view, label, icon }) => {
-      const active = view === state.view || (view === 'sessions' && (state.view === 'groups' || state.view === 'ticketGroup'))
+      const active = view === state.view
+        || (view === 'sessions' && (state.view === 'groups' || state.view === 'ticketGroup' || state.view === 'session' || state.view === 'groupRoom' || state.view === 'groupNew' || state.view === 'agents'))
       const count = view === 'board' ? badges.board : view === 'sessions' ? badges.sessions : 0
       const offline = view === 'home' && badges.home
       return el('button', {
@@ -257,6 +258,7 @@ function switchTab(view: View): void {
     return
   }
   if (view === 'board') { state.view = 'board'; render(); void loadBoard(); return }
+  if (view === 'memory') { state.view = 'memory'; render(); void loadMemory(); return }
   if (view === 'agents') {
     state.view = 'agents'
     render()
@@ -581,10 +583,12 @@ async function enterApp(): Promise<void> {
   memoryMode = 'galaxy'
   selectedMemory = ''
   Object.assign(galaxyCamera, initialGalaxyCamera())
-  state.view = 'board'
+  state.view = 'sessions'
   state.statusText = '正在连接…'
-  render()
+  if (sessionCategory !== 'single') showSessionCategory(sessionCategory)
+  else render()
   await Promise.all([refreshDevices(), loadBoard()])
+  if (state.view === 'sessions' && sessionCategory === 'single' && !state.deviceId) openDefaultDeviceScope()
   void recoverPendingInputs(state.api)
   await openStream()
   void registerDevicePush()
@@ -680,6 +684,8 @@ function redrawConnectivity(): void {
     render()
     const memberStatus = activeMemberStatus
     if (memberStatus) memberStatus.node.textContent = memberHostText(memberStatus.member)
+  } else if (state.view === 'sessions' && sessionCategory === 'single' && !chatSheet && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'SELECT') {
+    render()
   } else if (state.view === 'board') { refreshTicketList(); updateTicketSheet(); refreshTabBar() }
   else refreshTabBar()
 }
@@ -1991,7 +1997,16 @@ function chatSegments<T extends string>(label: string, choices: ReadonlyArray<re
 function chatCenterHeader(subtitle: string): Child[] {
   const add = button('', openChatSheet, { class: 'primary ticket-add chat-add', 'aria-label': '新建会话', 'aria-haspopup': 'dialog' })
   add.append(tabIcon('plus'))
-  return [topbar('会话中心', subtitle, [add], backButton(state.view === 'groups' ? groupsParent : 'home')),
+  return [topbar('智能体中心', subtitle, [add, button('刷新', () => {
+    void (async () => {
+      await refreshDevices()
+      if (state.deviceId === ALL_DEVICES_ID) await openAllDevices()
+      else {
+        const dev = state.devices.find(d => d.id === state.deviceId)
+        if (dev) await openDevice(dev)
+      }
+    })()
+  }, { class: 'icon-button' })]),
     chatSegments('会话类型', [['single', '单聊'], ['group', 'Agent 群聊'], ['ticketRoom', '工单群']], sessionCategory, category => {
       if (category === sessionCategory) return
       showSessionCategory(category)
@@ -2003,7 +2018,9 @@ function chatCenterHeader(subtitle: string): Child[] {
 const unconfirmedCreates = new WeakMap<MarshalApi, Map<string, string>>()
 
 function openChatSheet(): void {
-  let wizard = initialWizardState(sessionCategory === 'group' ? 'group' : 'single')
+  let sheetKind: 'agent' | 'group' | 'single' = sessionCategory === 'group' ? 'group' : 'agent'
+  let wizard = initialWizardState('single')
+  let agentDraft = { deviceId: state.devices.find(d => !d.stale && d.agents.includes('dsh'))?.id ?? '', name: '', brief: '', model: '' }
   let attempt = { key: '', busy: false }
   let notice = ''
   const dialog = el('dialog', { class: 'ticket-sheet chat-sheet', 'aria-labelledby': 'chat-sheet-title' })
@@ -2018,21 +2035,76 @@ function openChatSheet(): void {
   dialog.addEventListener('cancel', event => { event.preventDefault(); close() })
   dialog.addEventListener('click', event => { if (event.target === dialog) close() })
 
+  async function createNewAgent(): Promise<void> {
+    const api = state.api
+    if (!api || attempt.busy) return
+    const name = agentDraft.name.trim()
+    if (!agentDraft.deviceId) { notice = '请选择一台支持 DSH 的在线主机。'; draw(); return }
+    if (!name) { notice = '请填写智能体名称。'; draw(); return }
+    attempt = { key: newIdempotencyKey(), busy: true }
+    notice = ''
+    draw()
+    const result = await api.command('create', { deviceId: agentDraft.deviceId, agent: 'dsh', sessionId: null }, {
+      createAgent: {
+        name,
+        ...(agentDraft.brief.trim() ? { brief: agentDraft.brief.trim() } : {}),
+        ...(agentDraft.model.trim() ? { model: agentDraft.model.trim() } : {}),
+      },
+    }, attempt.key)
+    attempt = { key: '', busy: false }
+    if (!dialog.open) return
+    if (!result.ok) { notice = result.message; draw(); return }
+    const receipt = result.data.result as { sessionId?: unknown } | undefined
+    const sessionId = typeof receipt?.sessionId === 'string' ? receipt.sessionId : ''
+    close()
+    await refreshDevices()
+    if (sessionId) {
+      sessionCategory = 'single'
+      void openSession(agentDraft.deviceId, { deviceId: agentDraft.deviceId, agent: 'dsh', sessionId, running: false, updatedAt: Date.now(), title: name })
+    } else {
+      toast('已创建智能体：' + name)
+    }
+  }
+
   function draw(focus?: string): void {
     const busy = attempt.busy
-    const modes = chatSegments('新建类型', [['single', '新建单聊会话'], ['group', '多智能体群聊']], wizard.mode, mode => {
-      if (mode === wizard.mode) return
-      wizard = initialWizardState(mode)
+    const modes = chatSegments('新建类型', [['agent', '新建智能体'], ['group', '多智能体群聊'], ['single', '工作区会话']], sheetKind, nextKind => {
+      if (nextKind === sheetKind) return
+      sheetKind = nextKind
+      wizard = initialWizardState(nextKind === 'group' ? 'group' : 'single')
       notice = ''
       draw('.chat-segments [aria-pressed="true"]')
     }, busy)
     const body = el('div', { class: 'ticket-sheet-body' }, modes)
-    if (wizard.mode === 'group') {
+    if (sheetKind === 'agent') {
+      const dshHosts = state.devices.filter(d => !d.stale && d.agents.includes('dsh'))
+      if (!agentDraft.deviceId && dshHosts[0]) agentDraft.deviceId = dshHosts[0].id
+      const hostSel = el('select', { 'aria-label': '所属主机', disabled: busy, onChange: () => { agentDraft.deviceId = hostSel.value } },
+        ...dshHosts.map(d => optionNode(d.id, d.name))) as HTMLSelectElement
+      hostSel.value = agentDraft.deviceId
+      const nameInput = el('input', { type: 'text', placeholder: '智能体名称（如：架构师、审查员）', value: agentDraft.name, maxlength: 80, disabled: busy,
+        onInput: () => { agentDraft.name = nameInput.value } }) as HTMLInputElement
+      const briefInput = el('textarea', { rows: 3, placeholder: '角色职责与人设说明（无需绑定工作区，自带独立记忆）', value: agentDraft.brief, maxlength: 2000, disabled: busy,
+        onInput: () => { agentDraft.brief = briefInput.value } }) as HTMLTextAreaElement
+      const modelInput = el('input', { type: 'text', placeholder: '模型（留空使用默认）', value: agentDraft.model, maxlength: 160, disabled: busy,
+        onInput: () => { agentDraft.model = modelInput.value } }) as HTMLInputElement
+      body.append(
+        dshHosts.length === 0
+          ? el('p', { class: 'empty', text: '当前暂无在线的 DSH 主机可创建智能体。' })
+          : el('div', { class: 'ticket-field' },
+              el('label', { text: '运行主机' }), hostSel,
+              el('label', { text: '智能体名称' }), nameInput,
+              el('label', { text: '人设与职责说明' }), briefInput,
+              el('label', { text: '指定模型（可选）' }), modelInput,
+              button(busy ? '正在创建…' : '创建并进入单聊', () => { void createNewAgent() }, { class: 'primary block', disabled: busy }),
+            ),
+      )
+    } else if (sheetKind === 'group' || wizard.mode === 'group') {
       const ready = !!phoneApi()
       body.append(button(ready ? '继续选择群成员' : '去设置登录或配对', () => {
         close()
         if (ready) {
-          groupsParent = 'home'
+          groupsParent = 'sessions'
           openGroupNew()
         } else { state.view = 'settings'; render() }
       }, { class: 'primary block' }))
@@ -2114,9 +2186,71 @@ function openChatSheet(): void {
   dialog.showModal()
 }
 
+let openingAgentId = ''
+const managedFoldState = new Map<string, boolean>()
+
+async function openRosterAgentChat(member: RosterEntry): Promise<void> {
+  const api = state.api
+  if (!api || openingAgentId) return
+  if (member.directSessionId) {
+    const existing = state.sessions.find(s => s.deviceId === member.deviceId && s.sessionId === member.directSessionId)
+    void openSession(member.deviceId, existing ? { ...existing, title: member.name } : {
+      deviceId: member.deviceId,
+      agent: 'dsh',
+      sessionId: member.directSessionId,
+      running: member.status === 'running',
+      updatedAt: Date.now(),
+      title: member.name,
+    })
+    return
+  }
+  const dev = state.devices.find(d => d.id === member.deviceId)
+  if (!dev || !dev.agents.includes('dsh')) {
+    const fallback = state.sessions.find(s => s.deviceId === member.deviceId && s.agent === member.id)
+    if (fallback) { void openSession(member.deviceId, fallback); return }
+    toast('该主机暂不支持直接唤醒此智能体会话', 'error')
+    return
+  }
+  openingAgentId = member.id
+  render()
+  const result = await api.command('create', { deviceId: member.deviceId, agent: 'dsh', sessionId: null }, {
+    rosterAgentId: member.id,
+  }, newIdempotencyKey())
+  openingAgentId = ''
+  if (!result.ok) { toast(result.message, 'error'); render(); return }
+  const receipt = result.data.result as { sessionId?: unknown } | undefined
+  const sessionId = typeof receipt?.sessionId === 'string' ? receipt.sessionId : ''
+  if (!sessionId) { toast('未能唤醒智能体会话，请稍后重试', 'error'); render(); return }
+  member.directSessionId = sessionId
+  void openSession(member.deviceId, {
+    deviceId: member.deviceId,
+    agent: 'dsh',
+    sessionId,
+    running: false,
+    updatedAt: Date.now(),
+    title: member.name,
+  })
+}
+
+function managedSessionsForDevice(devId: string): { primary?: RosterEntry; specialists: RosterEntry[]; managedRows: SessionRow[]; wsMap: Record<string, string> } {
+  const devRoster = roster.filter(r => r.deviceId === devId)
+  const devObj = state.devices.find(d => d.id === devId)
+  const dshMembers = devRoster.filter(r => r.id.includes('/') || r.isPrimary || devObj?.agents.includes('dsh'))
+  const primary = dshMembers.find(r => r.isPrimary) ?? dshMembers[0]
+  const specialists = devRoster.filter(r => r !== primary)
+  const directIds = new Set(devRoster.map(r => r.directSessionId).filter((x): x is string => Boolean(x)))
+  const excludedIds = new Set(primary?.excludedSessionIds ?? [])
+  const wsMap = primary?.sessionWorkspaces ?? {}
+  const managedRows = state.sessions.filter(row => {
+    const rowDev = row.deviceId || (state.deviceId !== ALL_DEVICES_ID ? state.deviceId : '')
+    return rowDev === devId && !directIds.has(row.sessionId) && !excludedIds.has(row.sessionId)
+  })
+  return { primary, specialists, managedRows, wsMap }
+}
+
 function sessionsView(): Child[] {
   if (sessionCategory !== 'single') return groupsView()
-  const isAllDevices = state.deviceId === ALL_DEVICES_ID
+  const isAllDevices = state.deviceId === ALL_DEVICES_ID || !state.deviceId
   const device = isAllDevices ? undefined : state.devices.find(entry => entry.id === state.deviceId)
   const host = el('select', { 'aria-label': '会话列表主机', onChange: () => {
     if (host.value === ALL_DEVICES_ID) { void openAllDevices(); return }
@@ -2126,71 +2260,133 @@ function sessionsView(): Child[] {
   optionNode(ALL_DEVICES_ID, `全部主机（${state.devices.length} 台）`),
   ...state.devices.map(entry => optionNode(entry.id, entry.name))) as HTMLSelectElement
   host.value = isAllDevices ? ALL_DEVICES_ID : (device?.id ?? ALL_DEVICES_ID)
+
   const search = el('input', {
-    type: 'search', placeholder: '搜索会话（标题 / 编号 / 引擎 / 主机）', value: sessionQuery,
+    type: 'search', placeholder: '搜索智能体或名下工作区会话…', value: sessionQuery,
     onInput: (event: Event) => { sessionQuery = (event.target as HTMLInputElement).value; sessionLimit = SESSION_PAGE_SIZE; render() },
   }) as HTMLInputElement
-  let page = sliceSessions(state.sessions, sessionQuery, sessionLimit, sessionAgentFilter, deviceName)
-  if (sessionAgentFilter && !page.agentCounts.some(([agent]) => agent === sessionAgentFilter)) {
-    sessionAgentFilter = ''
-    page = sliceSessions(state.sessions, sessionQuery, sessionLimit, '', deviceName)
-  }
-  const sections: Child[] = [search]
-  if (page.agentCounts.length > 1) {
-    sections.push(el('div', { class: 'session-agent-filters', role: 'group', 'aria-label': '按引擎筛选' },
-      button(`全部 ${page.total}`, () => {
-        if (!sessionAgentFilter) return
-        sessionAgentFilter = ''
-        sessionLimit = SESSION_PAGE_SIZE
-        render()
-      }, { type: 'button', 'aria-pressed': sessionAgentFilter === '' }),
-      ...page.agentCounts.map(([agent, count]) => button(`${agentLabel(agent)} ${count}`, () => {
-        sessionAgentFilter = sessionAgentFilter === agent ? '' : agent
-        sessionLimit = SESSION_PAGE_SIZE
-        render()
-      }, { type: 'button', 'aria-pressed': sessionAgentFilter === agent })),
-    ))
-  }
-  if (page.shown.length === 0) {
-    sections.push(el('p', { class: 'empty', text: state.statusText || (sessionQuery ? '没有匹配的会话。' : isAllDevices ? '所有已连主机暂无会话。' : '这台设备暂无会话。') }))
-  } else {
-    const scopeLabel = sessionAgentFilter ? agentLabel(sessionAgentFilter) : '全部'
-    const summaryText = page.hasMore
-      ? `${scopeLabel} · 共 ${page.filteredTotal} 个会话（已显示最近 ${page.shown.length} 个）`
-      : `${scopeLabel} · 共 ${page.filteredTotal} 个会话`
-    sections.push(el('div', { class: 'agent-group' },
-      el('h3', { class: 'agent-title', text: summaryText }),
-      ...page.shown.map((row) => {
-        const metaParts = [agentLabel(row.agent)]
-        if (isAllDevices) metaParts.push(deviceName(row.deviceId))
-        metaParts.push(formatTime(row.updatedAt))
-        const targetDeviceId = row.deviceId || (state.deviceId && state.deviceId !== ALL_DEVICES_ID ? state.deviceId : '')
-        return el('button', {
+
+  const q = sessionQuery.trim().toLowerCase()
+  const visibleDevices = isAllDevices ? state.devices : (device ? [device] : [])
+  const primaryCards: Child[] = []
+  const specialistCards: Child[] = []
+
+  for (const dev of visibleDevices) {
+    const { primary, specialists, managedRows, wsMap } = managedSessionsForDevice(dev.id)
+    const filteredManaged = managedRows.filter(row => {
+      if (sessionAgentFilter && row.agent !== sessionAgentFilter) return false
+      if (!q) return true
+      const hay = [sessionTitle(row), row.sessionId, row.agent, dev.name, wsMap[row.sessionId] || ''].join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+    const primaryMatches = !q || Boolean(primary && [primary.name, primary.brief || '', primary.model || '', dev.name].join(' ').toLowerCase().includes(q)) || filteredManaged.length > 0
+    if (primaryMatches && (primary || filteredManaged.length > 0)) {
+      const runningCount = managedRows.filter(r => r.running).length
+      const defaultExpanded = q !== '' || managedRows.length <= 5 || !primary
+      const expanded = managedFoldState.get(dev.id) ?? defaultExpanded
+      const shownManaged = filteredManaged.slice(0, sessionLimit)
+      primaryCards.push(el('section', { class: 'card agent-group', 'aria-label': `驻机主智能体 · ${dev.name}` },
+        primary
+          ? el('div', { class: 'row-between', style: 'gap:8px;align-items:center' },
+              el('button', {
+                type: 'button',
+                class: 'session',
+                style: 'flex:1;margin:0',
+                disabled: openingAgentId === primary.id,
+                onClick: () => { vibrate(); void openRosterAgentChat(primary) },
+              },
+                el('span', { class: 'dot' + (!dev.stale ? ' online' : '') }),
+                el('span', { class: 'copy' },
+                  el('strong', { text: `${primary.name} · 主智能体` }),
+                  el('span', { text: [dev.name, primary.model ? primary.model.split('/').pop() : '独立记忆', openingAgentId === primary.id ? '正在连接…' : '点击 1:1 对话'].filter(Boolean).join(' · ') }),
+                ),
+                el('span', { class: 'state' + (primary.status === 'running' ? ' running' : ''), text: primary.status === 'running' ? '运行中' : '1:1 对话' }),
+              ),
+              button('记忆', () => {
+                memoryMember = primary
+                memoryLayer = 'private'
+                switchTab('memory')
+              }, { class: 'icon-button', 'aria-label': `查看 ${primary.name} 记忆` }),
+            )
+          : el('h3', { class: 'agent-title', text: `${dev.name} · 驻机工作会话` }),
+        managedRows.length > 0
+          ? el('div', { style: 'margin-top:8px' },
+              button(`${expanded ? '▾' : '▸'} 名下工作区会话（${filteredManaged.length}${runningCount ? ` · ${runningCount} 运行中` : ''}）`, () => {
+                managedFoldState.set(dev.id, !expanded)
+                render()
+              }, { class: 'ghost block', 'aria-expanded': String(expanded) }),
+              expanded ? el('div', { class: 'agent-group', style: 'margin-top:6px' },
+                ...shownManaged.map(row => {
+                  const wsTitle = wsMap[row.sessionId]
+                  const metaParts = [wsTitle ? `工作区:${wsTitle}` : agentLabel(row.agent)]
+                  if (wsTitle) metaParts.push(agentLabel(row.agent))
+                  metaParts.push(formatTime(row.updatedAt))
+                  return el('button', {
+                    class: 'session',
+                    onClick: () => { vibrate(); void openSession(dev.id, row) },
+                  },
+                    el('span', { class: 'dot' + (row.running ? ' online' : '') }),
+                    el('span', { class: 'copy' },
+                      el('strong', { text: sessionTitle(row) }),
+                      el('span', { text: metaParts.join(' · ') }),
+                    ),
+                    el('span', { class: 'state' + (row.running ? ' running' : ''), text: row.running ? '运行中' : '指导' }),
+                    el('span', { class: 'chevron', 'aria-hidden': 'true' }),
+                  )
+                }),
+                filteredManaged.length > shownManaged.length
+                  ? button(`加载更多会话（剩余 ${filteredManaged.length - shownManaged.length} 个）`, () => { sessionLimit += SESSION_PAGE_STEP; render() }, { class: 'block' })
+                  : null,
+              ) : null,
+            )
+          : null,
+      ))
+    }
+
+    for (const sp of specialists) {
+      if (q && ![sp.name, sp.brief || '', sp.model || '', dev.name].join(' ').toLowerCase().includes(q)) continue
+      specialistCards.push(el('div', { class: 'row-between', style: 'gap:8px;align-items:center' },
+        el('button', {
+          type: 'button',
           class: 'session',
-          onClick: () => { vibrate(); void openSession(targetDeviceId, row) },
+          style: 'flex:1;margin:0',
+          disabled: openingAgentId === sp.id,
+          onClick: () => { vibrate(); void openRosterAgentChat(sp) },
         },
-        el('span', { class: 'dot' + (row.running ? ' online' : '') }),
-        el('span', { class: 'copy' },
-          el('strong', { text: sessionTitle(row) }),
-          el('span', { text: metaParts.join(' · ') }),
+          el('span', { class: 'dot' + (!dev.stale ? ' online' : '') }),
+          el('span', { class: 'copy' },
+            el('strong', { text: sp.name }),
+            el('span', { text: [dev.name, sp.model ? sp.model.split('/').pop() : '', sp.brief ? sp.brief.slice(0, 36) : '专职智能体'].filter(Boolean).join(' · ') }),
+          ),
+          el('span', { class: 'state' + (sp.status === 'running' ? ' running' : ''), text: openingAgentId === sp.id ? '连接中…' : (sp.status === 'running' ? '运行中' : '单聊') }),
         ),
-        el('span', { class: 'state' + (row.running ? ' running' : ''), text: row.running ? '运行中' : '空闲' }),
-        el('span', { class: 'chevron', 'aria-hidden': 'true' }),
-        )
-      }),
-    ))
+        button('记忆', () => {
+          memoryMember = sp
+          memoryLayer = 'private'
+          switchTab('memory')
+        }, { class: 'icon-button', 'aria-label': `查看 ${sp.name} 记忆` }),
+      ))
+    }
   }
-  if (page.hasMore) {
-    const remaining = page.filteredTotal - page.shown.length
-    sections.push(button(`加载更多（剩余 ${remaining} 个）`, () => { sessionLimit += SESSION_PAGE_STEP; render() }, { class: 'block' }))
-  }
+
   const subtitle = isAllDevices
     ? `全部主机（${state.devices.length} 台）`
     : (device?.name ?? '暂无运行主机')
+
   return [
     ...chatCenterHeader(subtitle),
     state.devices.length > 1 ? host : null,
-    el('div', { class: 'card' }, ...sections),
+    el('div', { class: 'card' }, search),
+    ...(primaryCards.length > 0 ? primaryCards : []),
+    specialistCards.length > 0
+      ? el('section', { class: 'card agent-group', 'aria-label': '专职智能体' },
+          el('h3', { class: 'agent-title', text: `专职智能体（${specialistCards.length}）· 点击随时单聊` }),
+          ...specialistCards,
+        )
+      : null,
+    primaryCards.length === 0 && specialistCards.length === 0
+      ? el('div', { class: 'card' }, el('p', { class: 'empty', text: state.statusText || (q ? '没有匹配的智能体或会话。' : '等待已连接主机上报智能体与会话…') }))
+      : null,
   ]
 }
 
@@ -2704,7 +2900,14 @@ function sessionView(): Child[] {
   const generation = sessionGeneration
   const cards = pendingInputs.cards(session)
   const sessionArtifactCount = collectSessionArtifacts(state.messages).length
+  const peerManaged = session.deviceId ? managedSessionsForDevice(session.deviceId).managedRows.filter(r => r.sessionId !== session.sessionId) : []
+  const openManagedPeersSheet = () => openComposerSheet('该设备名下工作会话', 'composer-model', close =>
+    peerManaged.map(row => composerOption(sessionTitle(row), agentLabel(row.agent) + ' · ' + formatTime(row.updatedAt), row.running ? '运行中' : '指导', () => {
+      close()
+      void openSession(session.deviceId, row)
+    })))
   const header = topbar(sessionTitle(session), agentLabel(session.agent) + ' · ' + (state.running ? '运行中' : '空闲'), [
+    peerManaged.length > 0 ? button(`名下(${peerManaged.length})`, openManagedPeersSheet, { class: 'icon-button' }) : null,
     sessionArtifactCount > 0 ? button(`文件(${sessionArtifactCount})`, openSessionArtifactsSheet, { class: 'icon-button' }) : null,
     button('控制', openControls, { class: 'icon-button' }),
   ], backButton('sessions'))
@@ -3575,19 +3778,29 @@ function maskMemoryNode(node: GalaxyNode): GalaxyNode {
   return { ...node, title: '记忆条目', text: '', cue: '', tags: [] }
 }
 
+let decidingProposalId = ''
+async function handleMobileProposalDecision(node: GalaxyNode, decision: 'approve' | 'reject'): Promise<void> {
+  const api = phoneApi()
+  if (!api || !node.deviceId || !node.sourceId || decidingProposalId) return
+  decidingProposalId = node.id
+  render()
+  const res = await api.decideMemoryProposal(node.deviceId, node.sourceId, decision)
+  decidingProposalId = ''
+  if (!res.ok) { toast(res.message, 'error'); render(); return }
+  toast(decision === 'approve' ? '已提交批准，节点同步后生效' : '已拒绝该全局记忆提案')
+  memoryEntries = memoryEntries.filter(item => item.id !== node.id)
+  render()
+}
+
 function memoryView(): Child[] {
   return [
-    topbar('记忆', '只读', [button('刷新', () => { void loadMemory() }, { class: 'icon-button' })], backButton('home')),
-    button('前往智能体的记忆星系', () => {
-      agentsSegment = 'memory'; memoryMember = null; memoryLayer = 'all'; memoryMode = 'galaxy'
-      state.view = 'agents'; render(); void loadMemory()
-    }),
+    topbar('记忆星系', '全局 · 智能体 · 工作区', [button('刷新', () => { void loadMemory() }, { class: 'icon-button' })]),
     ...memoryContent(),
   ]
 }
 
 function memoryContent(): Child[] {
-  const inAgents = state.view === 'agents'
+  const inAgents = state.view === 'memory' || state.view === 'agents'
   const member = inAgents ? memoryMember : null
   const nodes = memoryEntries.filter(node =>
     (!inAgents || memoryLayer === 'all' || memoryLayer === node.layer)
@@ -3619,6 +3832,12 @@ function memoryContent(): Child[] {
       ...(node.cue ? [el('p', { text: '触发场景：' + node.cue })] : []),
       ...(node.tags.length ? [el('p', { class: 'memory-meta', text: node.tags.map(tag => '#' + tag).join(' · ') })] : []),
       el('p', { class: 'memory-body', text: node.text || (configReadError ? '无法确认本机隐私设置，已隐藏正文。' : state.config?.privacyMode === 'metadata' ? '根据本机隐私设置隐藏正文。' : '快照未提供正文。') }),
+      ...(node.pending && node.sourceId && node.deviceId ? [
+        el('div', { class: 'row-between', style: 'gap:8px;margin-top:10px' },
+          button(decidingProposalId === node.id ? '提交中…' : '批准入全局库', () => { void handleMobileProposalDecision(node, 'approve') }, { class: 'primary', disabled: decidingProposalId === node.id }),
+          button('拒绝提案', () => { void handleMobileProposalDecision(node, 'reject') }, { disabled: decidingProposalId === node.id }),
+        ),
+      ] : []),
     )
   }
   const select = (id: string) => {
@@ -3653,11 +3872,30 @@ function memoryContent(): Child[] {
       chatSegments('记忆层级', [['all', '全部'], ['global', '全局'], ['workspace', '工作区'], ['private', '私有']], memoryLayer, layer => {
         if (layer !== memoryLayer) { memoryLayer = layer; render() }
       }),
+      roster.length > 0 ? (() => {
+        const sel = el('select', {
+          'aria-label': '按智能体筛选记忆',
+          onChange: () => {
+            if (!sel.value) { memoryMember = null }
+            else {
+              const picked = roster.find(r => r.deviceId + '|' + r.id === sel.value) ?? null
+              memoryMember = picked
+              if (picked && memoryLayer === 'global') memoryLayer = 'all'
+            }
+            render()
+          },
+        },
+          optionNode('', '全部智能体'),
+          ...roster.map(r => optionNode(r.deviceId + '|' + r.id, `${r.name}（${deviceName(r.deviceId)}）`)),
+        ) as HTMLSelectElement
+        sel.value = member ? member.deviceId + '|' + member.id : ''
+        return sel
+      })() : null,
       member ? el('div', { class: 'row-between memory-member-filter' },
         el('span', { text: `成员：${member.name}` }),
         button('清除筛选', () => { memoryMember = null; memoryLayer = 'all'; render(); rootNode().querySelector<HTMLElement>('.memory-filters button')?.focus() })) : null,
     ) : null,
-    el('p', { class: 'memory-meta', text: 'Hub 只读快照 · 手机端无法批准、编辑或删除记忆' }),
+    el('p', { class: 'memory-meta', text: '支持按全局、工作区、指定智能体检索记忆，并可直接审批待确认全局记忆提案' }),
     content,
     galaxy && nodes.length > visible.length ? el('p', { class: 'memory-meta', text: `星系显示 ${visible.length} / ${nodes.length} 条 · 切换列表查看全部` }) : null,
     inspector,
