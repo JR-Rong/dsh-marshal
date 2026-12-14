@@ -4,12 +4,12 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const readClient = name => readFileSync(new URL(`../client/${name}.js`, import.meta.url), 'utf8');
-const source = ['00-core-bootstrap', '15-sidebar-left', '30-ui-kit', '32-sse-client', '40-groups', '42-task-room-shared', '45-trace-and-markdown', '48-ticket-room-vnext', '50-tasks', '20-memory']
+const source = ['00-core-bootstrap', '15-sidebar-left', '30-ui-kit', '32-sse-client', '25-agent-chats', '40-groups', '42-task-room-shared', '45-trace-and-markdown', '48-ticket-room-vnext', '50-tasks', '20-memory']
     .map(name => readClient(`src/${name}`)).concat(readClient('setup')).join('\n');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const encoder = new TextEncoder();
 
-function harness(t, baseURI = 'dsh-app://app/', { session, route, React } = {}) {
+function harness(t, baseURI = 'dsh-app://app/', { session, route, React = { Component: class {} } } = {}) {
     const sessions = [], requests = [];
     const timers = new Map();
     let nextTimer = 0;
@@ -25,7 +25,7 @@ function harness(t, baseURI = 'dsh-app://app/', { session, route, React } = {}) 
         addEventListener: windowEvents.addEventListener.bind(windowEvents),
         removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
     };
-    const api = runInNewContext(source + '\n({ subscribeMarshalEvents, disposeAllMarshalSse, CrossGroupsPage, mvTicketConversation, MemoryPage, marshalSetup })', {
+    const api = runInNewContext(source + '\n({ subscribeMarshalEvents, disposeAllMarshalSse, streamDirectSessionFrames, CrossGroupsPage, mvTicketConversation, MemoryPage, marshalSetup })', {
         URL, URLSearchParams, AbortController, AbortSignal, DOMException, TextDecoder, document, window, React, h: React?.createElement,
         Math: Object.create(Math, { random: { value: () => 0.5 } }),
         setTimeout(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
@@ -272,6 +272,7 @@ function pageHooks() {
     let slots = [];
     let index, dirty, effects, tree;
     const React = {
+        Component: class {},
         Fragment: Symbol('Fragment'),
         createElement: (type, props, ...children) => ({ type, props, children }),
         useState(initial) {
@@ -682,6 +683,48 @@ test('full canvas merges all accessible scopes and closes editing controls', asy
     assert.equal(page.find(buttonNamed('取消')), undefined);
     assert.equal(page.find(el => el.props?.placeholder === 'empty = 本地'), undefined);
     page.unmount();
+});
+
+test('direct session SSE uses authenticated fetch with desktop headers, refreshes 403 token, and parses chunked frames', async t => {
+    const bundle = readFileSync(new URL('../client/src/25-agent-chats.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(bundle, /new EventSource\(/, 'desktop dsh-app:// scheme strips cookies and requires fetch headers');
+
+    const streamCalls = [];
+    const h = harness(t, 'dsh-app://app/', {
+        route(url, init) {
+            assert.equal(url.pathname, '/marshal/agents/direct-session/stream');
+            assert.equal(url.searchParams.get('sessionId'), 'session-chengxiang');
+            return new Promise(resolve => streamCalls.push({ init, resolve }));
+        },
+    });
+    const received = [];
+    const abort = new AbortController();
+    h.streamDirectSessionFrames('session-chengxiang', abort.signal, frame => received.push(frame));
+    await flush();
+    assert.equal(streamCalls.length, 1);
+    assert.equal(streamCalls[0].init.headers['x-marshal-desktop'], '1');
+    assert.equal(streamCalls[0].init.headers['x-marshal-session'], 'session-1');
+
+    // First attempt rejected with 403 -> should refresh memory session and reconnect immediately
+    streamCalls[0].resolve(new Response(JSON.stringify({ ok: false, code: 'unauthorized' }), { status: 403 }));
+    await flush();
+    await flush();
+    assert.equal(h.sessions.length, 2);
+    assert.equal(streamCalls.length, 2);
+    assert.equal(streamCalls[1].init.headers['x-marshal-session'], 'session-2');
+
+    let writer;
+    streamCalls[1].resolve(new Response(new ReadableStream({ start(c) { writer = c; } }), { status: 200 }));
+    await flush();
+    writer.enqueue(encoder.encode(': connected\n\nevent: frame\ndata: {"kind":"turn.started","payload":{"turnId":"1"}}\n'));
+    writer.enqueue(encoder.encode('\nevent: frame\ndata: {"kind":"message.delta","payload":{"itemId":"a:text:0","text":"微臣在！"}}\n\n'));
+    await flush();
+    assert.deepEqual(received.map(f => [f.kind, f.payload?.text ?? f.payload?.turnId]), [
+        ['turn.started', '1'],
+        ['message.delta', '微臣在！'],
+    ]);
+    abort.abort();
+    await flush();
 });
 
 test('galaxy drifts slowly, brakes on hover and drag, pauses, and releases its canvas resources', () => {

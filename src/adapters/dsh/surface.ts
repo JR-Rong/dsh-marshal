@@ -113,7 +113,8 @@ export function createDshSurface(controller: SessionControllerLike, options: Dsh
     // 原生异常原样上抛：没有“受理前”证据，适配器不能自行分类成 rejected。
     return await controller.prompt(
       { requestId, sessionId, content: [{ type: 'text', text: attachmentText(text, extras.files) },
-        ...(extras.files ?? []).filter(file => file.mime.startsWith('image/')).map(file => ({ type: 'image', mediaType: file.mime, name: file.name, data: readFileSync(file.path).toString('base64') }))] },
+        ...(extras.files ?? []).filter(file => file.mime.startsWith('image/')).map(file => ({ type: 'image', mediaType: file.mime, name: file.name, data: readFileSync(file.path).toString('base64') })),
+        ...(extras.images ?? []).map(img => ({ type: 'image', mediaType: img.mediaType, ...(img.name ? { name: img.name } : {}), data: img.data }))] },
       abort.signal,
     )
   }

@@ -1305,22 +1305,23 @@ async function sendPrompt(reuseKey?: string): Promise<void> {
   const session = state.session
   if (!api || !session || state.busy) return
   const generation = sessionGeneration
-  const text = draft.trim()
-  if (!text) return
+  const rawText = draft.trim()
   if (state.attachments.some((entry) => entry.status === 'uploading')) {
     toast('附件还在上传，请稍候', 'error')
     return
   }
-  const attachmentIds = state.attachments
-    .filter((entry) => entry.status === 'ready' && entry.attachmentId)
-    .map((entry) => entry.attachmentId as string)
+  const readyAttachments = state.attachments.filter((entry) => entry.status === 'ready' && entry.attachmentId)
+  const attachmentIds = readyAttachments.map((entry) => entry.attachmentId as string)
+  if (!rawText && attachmentIds.length === 0) return
+  const text = rawText || '请查看附件。'
+  const displayText = rawText || ('[附件] ' + readyAttachments.map((entry) => entry.name).join('、'))
   const options = {
     ...(state.modelChoice ? { model: state.modelChoice } : {}),
     ...(state.effortChoice ? { reasoning: state.effortChoice } : {}),
   }
   const args = buildPromptArgs(text, options, attachmentIds)
   const pending: Message = {
-    id: 'local-' + newIdempotencyKey(), role: 'user', text, open: false, at: Date.now(),
+    id: 'local-' + newIdempotencyKey(), role: 'user', text: displayText, open: false, at: Date.now(),
     retryKey: reuseKey || newIdempotencyKey(),
   }
   draft = ''
@@ -1334,7 +1335,7 @@ async function sendPrompt(reuseKey?: string): Promise<void> {
   // A remote echo (live or snapshot) confirms the send even if its RPC failed.
   if (!result.ok && entry) {
     entry.failed = true
-    if (!draft) draft = text
+    if (!draft && rawText) draft = rawText
     toast(result.message, 'error')
     render()
     return

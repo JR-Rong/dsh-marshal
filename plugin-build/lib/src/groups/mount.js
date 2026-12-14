@@ -29,6 +29,12 @@ import { createWorkspaceRosters } from './workspace-rosters.js';
 import { createTicketNumbers, withTicketPrefix } from './ticket-numbers.js';
 import { createSessionTitles, readProjcacheSession, readWorkspaceRegistry, summarizeFirstMessage } from './session-titles.js';
 import { createVoiceEngine } from './voice-engine.js';
+import { extFromMime, transcodeToWav16k } from '../im/audio-codec.js';
+import { renderMobileVoiceCallHtml } from '../im/call-page.js';
+import { createVoiceCallServer } from '../im/call-server.js';
+import { createMarshalImGateway } from '../im/gateway.js';
+import { startHubVoiceTunnel } from '../im/hub-voice-tunnel.js';
+import { hubHttpOrigin } from '../node/phone-sync.js';
 import { dashboardAddress } from '../sidebar.js';
 import { createDiscussionPort } from '../discussions/ports.js';
 import { createAgentsHttpClient, agentToolDefinitions } from './agent-tools.js';
@@ -411,7 +417,13 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         workspacePath, webOrigin, getAttachmentStore, resolveAttachments, surface: dshSurface, moveCardStatus,
         taskOverrides: injectedTaskOverrides, patchStore: injectedPatchStore, eventBus, eventStreams, collectPlainIncidents,
         workspaceRegistry, getWorkspaceRegistry, onDecoupleReady, agentsClient, getSpeechToText, getLlm, voiceEngine: injectedVoiceEngine,
+        dispatchVoiceTask, onImReady, imFetch, imWebSocket, wechatBaseUrl, wechatCdnBaseUrl, callServer: callServerOpt,
+        hubCa, isSystemPromptMounted,
     } = extras;
+    const resolvedHubBaseUrl = typeof config?.hubUrl === 'string' && config.hubUrl.trim()
+        ? (() => { try { return hubHttpOrigin(config.hubUrl.trim()); } catch { return ''; } })()
+        : '';
+    let imGateway = null;
     const currentWorkspaceRegistry = () => workspaceRegistry ?? (typeof getWorkspaceRegistry === 'function' ? getWorkspaceRegistry() : undefined);
     const writeMutation = (res, value, ...topics) => {
         write(res, 200, value);
@@ -434,11 +446,28 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         }
         return board.apply(requestId, action, actionInitiator);
     };
-    const authenticate = (req, write = false, { touch = true } = {}) =>
-        auth.authenticate(req, { write, origins: allowedOrigins(), touch });
-    const allowed = (access, target, ledger) => access.ok && auth.allows(access.session, {
-        agentId: target.agentId, workspaceId: target.workspaceId,
-    }, ledger);
+    const authenticate = (req, write = false, { touch = true } = {}) => {
+        const primary = auth.authenticate(req, { write, origins: allowedOrigins(), touch });
+        if (primary.ok) return primary;
+        const pathname = String(req?.url || '').split('?')[0];
+        if (imGateway && pathname.startsWith('/marshal/voice/')) {
+            const rawHeader = req?.headers?.['x-marshal-call-ticket'];
+            const ticket = (typeof rawHeader === 'string' && rawHeader.trim())
+                ? rawHeader.trim()
+                : new URL(req?.url || '/', 'http://marshal.local').searchParams.get('ticket') || '';
+            const verified = imGateway.verifyCallTicket(ticket);
+            if (verified) {
+                const agentId = String(verified.agentKey || '').split('/').pop() || '';
+                return { ok: true, callTicket: verified, callTicketAgentId: agentId, session: { owner: false } };
+            }
+        }
+        return primary;
+    };
+    const allowed = (access, target, ledger) => access.ok && (
+        access.callTicket
+            ? (!target.agentId || access.callTicketAgentId === target.agentId)
+            : auth.allows(access.session, { agentId: target.agentId, workspaceId: target.workspaceId }, ledger)
+    );
     const authorize = (req, res, target) => {
         const access = authenticate(req, true);
         if (allowed(access, target)) return true;
@@ -1114,7 +1143,13 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
     if (typeof onDecoupleReady === 'function') onDecoupleReady(() => decouplePseudoAgentWorkspaces());
     const directSessions = async (agent, ledger, preloaded) => {
         const { excluded, isDirect } = collectExcludedSessionIds(ledger);
-        const runs = agentRuns(agent, ledger).filter(run => isDirect(run) && run.status !== 'failed' && !excluded.has(run.sessionId));
+        const archivedIds = readWorkspaceRegistry()?.archived ?? new Set();
+        const runs = agentRuns(agent, ledger).filter(run => {
+            if (!isDirect(run) || run.status === 'failed' || excluded.has(run.sessionId) || archivedIds.has(run.sessionId)) return false;
+            const proj = readProjcacheSession(run.sessionId);
+            if (proj?.cwd && (isPseudoAgentWorkspace({ path: proj.cwd }) || !existsSync(proj.cwd))) return false;
+            return true;
+        });
         const live = (runs.length || agent.isPrimary) ? (preloaded ?? await listLiveSessions()) : { sessions: new Map(), complete: false };
         const { sessions, complete } = live;
         const roots = new Set(runs.filter(run => !complete || sessions.has(run.sessionId)).map(run => run.sessionId));
@@ -1205,10 +1240,19 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         // Also admit preserved legacy casual sessions owned by an allowed agent
         const wsReg = readWorkspaceRegistry();
         for (const ws of wsReg.workspaces) {
-            if (isPseudoAgentWorkspace(ws) && (ws.sessionIds ?? []).includes(sid)) {
+            if (isPseudoAgentWorkspace(ws) && (ws.sessionIds ?? []).includes(sid) && directory[0]) {
                 return { sessionId: sid, agent: directory[0], liveSession: live.sessions.get(sid) };
             }
         }
+        try {
+            const legacyFile = join(groupsRootDir ?? join(homedir(), '.dsh-marshal', 'groups'), 'legacy-agent-sessions.json');
+            const legacyRows = JSON.parse(readFileSync(legacyFile, 'utf8'))?.sessions ?? [];
+            const matched = legacyRows.find(item => item?.sessionId === sid);
+            if (matched) {
+                const owner = directory.find(a => a.agentId === matched.memberId || (a.teamId === matched.teamId && a.name === matched.agentName)) ?? directory[0];
+                if (owner) return { sessionId: sid, agent: owner, liveSession: live.sessions.get(sid) };
+            }
+        } catch { /* no legacy archive */ }
         throw taskError('workspace-forbidden', '当前账号无权访问该直连会话。');
     };
     const desktopRoutes = [
@@ -1227,11 +1271,13 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                 const anyRun = directRun ?? agentRuns(agent, ledger)[0];
                 const liveRow = directRun ? live.sessions.get(directRun.sessionId) : undefined;
                 const status = liveRow?.running ? 'running' : (liveRow?.status?.kind ?? liveRow?.status ?? anyRun?.status);
+                const voiceProfile = voice?.getAgentProfile?.(agent) ?? null;
                 return {
                     ...agent,
                     sessionId: directRun?.sessionId ?? anyRun?.sessionId,
                     directSessionId: directRun?.sessionId ?? null,
                     status,
+                    ...(voiceProfile ? { voiceProfile } : {}),
                     ...(agent.isPrimary ? { managedCount: managed.length, managedRunningCount } : {}),
                 };
             });
@@ -1324,7 +1370,13 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             const text = typeof body?.text === 'string' ? body.text : '';
             const attachments = normalizeAttachmentsPayload(body?.attachments) ?? [];
             const files = attachments.length ? await resolveAttachments(attachments) : [];
-            if (!text.trim() && files.length === 0) throw taskError('invalid-args', '消息内容不能为空。');
+            const images = Array.isArray(body?.images)
+                ? body.images
+                    .filter(img => img && typeof img.data === 'string' && img.data.length > 0 && typeof img.mediaType === 'string' && img.mediaType.startsWith('image/'))
+                    .slice(0, 8)
+                    .map(img => ({ mediaType: img.mediaType, data: img.data, ...(typeof img.name === 'string' && img.name ? { name: img.name } : {}) }))
+                : [];
+            if (!text.trim() && files.length === 0 && images.length === 0) throw taskError('invalid-args', '消息内容不能为空。');
             if (!dshSurface?.prompt) throw Object.assign(taskError('direct-session-unavailable', '宿主会话驱动不可用。'), { status: 503 });
             const requestId = typeof body?.requestId === 'string' && body.requestId ? body.requestId : randomUUID();
             await dshSurface.prompt({
@@ -1333,6 +1385,7 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                 requestId,
                 ...(body?.options && typeof body.options === 'object' ? { options: body.options } : {}),
                 ...(files.length ? { files: files.filter(f => f.path).map(f => ({ name: f.name, mime: f.mediaType || 'application/octet-stream', path: f.path })) } : {}),
+                ...(images.length ? { images } : {}),
             });
             eventBus.emit('agents.changed', { sessionId });
             write(res, 200, { ok: true, status: 'accepted', requestId });
@@ -1459,16 +1512,407 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         getLlm,
         readDefaultModel,
         memory,
+        ...(groupsRootDir ? { voiceDir: join(groupsRootDir, 'voice') } : {}),
     });
     const lookupMember = (agent, ledger) => (ledger.teams ?? [])
         .find(team => team?.id === agent.teamId)?.members
         ?.find(member => member?.id === agent.agentId);
+
+    const voiceEventListeners = new Map();
+    const voiceTaskStates = new Map();
+
+    const canDispatchVoiceSession = () => Boolean(
+        typeof dispatchVoiceTask === 'function'
+        || ((dshSurface?.prompt || typeof sessionController?.prompt === 'function') && (localDirectAdapter?.follow || localDirectAdapter?.history)),
+    );
+
+    const describeVoiceTool = rawName => {
+        const name = String(rawName || '').trim();
+        if (!name) return '后台工具';
+        if (name === 'mcp_dsh_run_code' || name === 'run_code') return '代码与系统检查';
+        if (name === 'bash' || name === 'run_command' || name.endsWith('_bash')) return '终端命令';
+        if (name === 'read' || name === 'read_file') return '读取文件';
+        if (name === 'edit' || name === 'write' || name === 'edit_file' || name === 'write_file') return '修改文件';
+        if (name === 'grep' || name === 'glob') return '检索目录与代码';
+        if (name.includes('marshal_task')) return '工单编排';
+        if (name.includes('memory')) return '记忆库检索';
+        if (name.includes('subagent')) return '调遣下属智能体';
+        return name.replace(/^mcp_dsh_/, '');
+    };
+
+    const publicVoiceTaskStatus = entry => entry ? ({
+        taskId: entry.taskId,
+        agentKey: entry.agentKey,
+        task: entry.task,
+        status: entry.status,
+        stepLabel: entry.stepLabel,
+        toolCount: entry.toolCount,
+        startedAt: entry.startedAt,
+        ...(entry.finishedAt ? { finishedAt: entry.finishedAt } : {}),
+    }) : null;
+
+    const formatActiveVoiceTaskSummary = targetKey => {
+        const cur = voiceTaskStates.get(targetKey);
+        if (!cur) return '';
+        if (cur.status === 'running') {
+            return `正在后台执行任务：「${cur.task}」，当前实时进度：${cur.stepLabel}（已调用工具 ${cur.toolCount} 步）。请据实告知用户正在执行该步骤，完成后会自动开口复命，切勿重复派单。`;
+        }
+        if (cur.finishedAt && Date.now() - cur.finishedAt < 180_000) {
+            const outcome = cur.status === 'failed' ? '执行异常' : '已完成';
+            const detail = (cur.rawResult || cur.spokenReport || '无额外输出').slice(0, 700);
+            return `最近一次后台任务（「${cur.task}」）${outcome}，真实执行结论：${detail}`;
+        }
+        return '';
+    };
+
+    const emitVoiceAgentEvent = (targetKey, event, payload) => {
+        const listeners = voiceEventListeners.get(targetKey);
+        if (listeners && listeners.size > 0) {
+            for (const send of [...listeners]) {
+                try { send(event, payload); } catch { /* ignore broken client */ }
+            }
+            return;
+        }
+        const cur = voiceTaskStates.get(targetKey);
+        if (cur && event.startsWith('callback-')) {
+            if (cur.pendingCallbacks.length < 32) {
+                cur.pendingCallbacks.push({ event, payload, at: Date.now() });
+            }
+        }
+    };
+
+    const unpinStaleAgentWorkspace = async (targetAgent, ledgerNow) => {
+        if (!agentsClient) return;
+        const team = (ledgerNow?.teams ?? []).find(t => t?.id === targetAgent?.teamId);
+        if (team?.workspaceId) {
+            const ws = listRegisteredWorkspaces().find(item => item.id === team.workspaceId);
+            if (!ws || isPseudoAgentWorkspace(ws)) {
+                await agentsClient.unpinWorkspace?.(team).catch(() => {});
+            }
+        }
+    };
+
+    const ensureAgentVoiceSessionId = async targetAgent => {
+        await decouplePseudoAgentWorkspaces(auth.loadLedger()).catch(() => {});
+        const ledgerNow = auth.loadLedger();
+        const before = await directSessions(targetAgent, ledgerNow);
+        const existingId = before.mainSession?.id || before.mainSession?.sessionId;
+        if (existingId) return existingId;
+        if (!agentsClient) throw Object.assign(new Error('智能体主会话服务未就绪'), { code: 'agents-unavailable' });
+        await unpinStaleAgentWorkspace(targetAgent, ledgerNow);
+        let run;
+        try {
+            run = await agentsClient.chatMember(targetAgent.teamId, targetAgent.agentId, AbortSignal.timeout(15_000), 'direct');
+        } catch {
+            run = await agentsClient.chatMember(targetAgent.teamId, targetAgent.agentId, AbortSignal.timeout(15_000));
+        }
+        if (!run?.sessionId) throw Object.assign(new Error('未能唤醒智能体主会话'), { code: 'session-create-failed' });
+        eventBus.emit('agents.changed', { agentKey: targetAgent.agentKey, sessionId: run.sessionId });
+        return run.sessionId;
+    };
+
+    const runResidentVoiceExecution = async (entry, targetAgent) => {
+        if (typeof dispatchVoiceTask === 'function') {
+            return await dispatchVoiceTask({
+                agent: targetAgent,
+                task: entry.task,
+                signal: entry.abort.signal,
+                onProgress(stepLabel, toolCount) {
+                    if (typeof stepLabel === 'string' && stepLabel) entry.stepLabel = stepLabel;
+                    if (typeof toolCount === 'number') entry.toolCount = toolCount;
+                    emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+                },
+            });
+        }
+        const sessionId = await ensureAgentVoiceSessionId(targetAgent);
+        entry.sessionId = sessionId;
+        entry.stepLabel = '主会话已唤醒，正在下发执行指令…';
+        emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+
+        const followAbort = new AbortController();
+        const onParentAbort = () => followAbort.abort();
+        entry.abort.signal.addEventListener('abort', onParentAbort, { once: true });
+        let timeoutTimer = setTimeout(() => followAbort.abort(), 180_000);
+        timeoutTimer.unref?.();
+
+        let fullTurnText = '';
+        let postToolText = '';
+        let sawTool = false;
+        let turnFailed = false;
+
+        const followDone = (async () => {
+            if (!localDirectAdapter?.follow) return;
+            for await (const frame of localDirectAdapter.follow(sessionId, followAbort.signal)) {
+                if (followAbort.signal.aborted) break;
+                const kind = frame?.kind;
+                const payload = frame?.payload ?? {};
+                if (kind === 'turn.started') {
+                    entry.stepLabel = '主会话正在分析任务…';
+                    emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+                } else if (kind === 'tool.started') {
+                    sawTool = true;
+                    postToolText = '';
+                    entry.toolCount += 1;
+                    entry.stepLabel = `正在执行：${describeVoiceTool(payload.tool)}（第 ${entry.toolCount} 步）`;
+                    emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+                } else if (kind === 'tool.completed') {
+                    postToolText = '';
+                    entry.stepLabel = `已完成第 ${entry.toolCount} 步检查，正在汇总结果…`;
+                    emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+                } else if (kind === 'message.delta' && typeof payload.text === 'string') {
+                    fullTurnText += payload.text;
+                    if (sawTool) postToolText += payload.text;
+                } else if (kind === 'turn.completed') {
+                    turnFailed = payload.state === 'failed';
+                    break;
+                }
+            }
+        })();
+
+        const execPrompt = [
+            '【语音通话实时派单】你正在与用户通电话，用户刚刚口头交代了以下需要立即真实核查或执行的任务：',
+            entry.task,
+            '请立即调用本机可用工具（如代码执行、终端命令、文件读取或工单工具）真实核实并完成，最后直接输出简明准确的核查结论（包含具体是否安装、版本号、是否有更新或执行结果），不要输出空泛套话。',
+        ].join('\n\n');
+
+        try {
+            if (dshSurface?.prompt) {
+                await dshSurface.prompt({ sessionId, text: execPrompt, requestId: 'voice-dispatch-' + entry.taskId });
+            } else {
+                const ok = await steerResidentSession(sessionId, execPrompt);
+                if (!ok) throw new Error('宿主会话驱动不可用');
+            }
+            await followDone;
+        } finally {
+            clearTimeout(timeoutTimer);
+            entry.abort.signal.removeEventListener('abort', onParentAbort);
+            followAbort.abort();
+        }
+
+        let bestText = (sawTool ? postToolText.trim() : '') || fullTurnText.trim();
+        if (!bestText && !turnFailed && localDirectAdapter?.history) {
+            try {
+                const page = await localDirectAdapter.history({ sessionId, limit: 50 }, AbortSignal.timeout(5_000));
+                const frames = page?.items ?? page?.frames ?? [];
+                let lastUserIdx = -1;
+                for (let i = frames.length - 1; i >= 0; i -= 1) {
+                    if (frames[i]?.kind === 'user.message') {
+                        lastUserIdx = i;
+                        break;
+                    }
+                }
+                const afterUser = lastUserIdx >= 0 ? frames.slice(lastUserIdx + 1) : [];
+                const assistantMsgs = afterUser.filter(f => f?.kind === 'message.completed' && typeof f.payload?.text === 'string' && f.payload.text.trim());
+                if (assistantMsgs.length > 0) {
+                    bestText = assistantMsgs[assistantMsgs.length - 1].payload.text.trim();
+                }
+            } catch { /* ignore history fallback error */ }
+        }
+        return { rawResult: bestText, failed: turnFailed };
+    };
+
+    const startVoiceBackgroundTask = ({ agent: targetAgent, member: targetMember, task, ttsCfg }) => {
+        const prev = voiceTaskStates.get(targetAgent.agentKey);
+        if (prev && prev.status === 'running') {
+            try { prev.abort.abort(); } catch { /* ignore */ }
+        }
+        const entry = {
+            taskId: randomUUID(),
+            agentKey: targetAgent.agentKey,
+            task: String(task || '').trim().slice(0, 1200),
+            status: 'running',
+            stepLabel: '已派发驻机主会话，正在启动…',
+            toolCount: 0,
+            startedAt: Date.now(),
+            finishedAt: 0,
+            rawResult: '',
+            spokenReport: '',
+            pendingCallbacks: [],
+            abort: new AbortController(),
+        };
+        voiceTaskStates.set(targetAgent.agentKey, entry);
+        const initialStatus = publicVoiceTaskStatus(entry);
+        emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', initialStatus);
+
+        void (async () => {
+            let rawResult = '';
+            let failed = false;
+            try {
+                const out = await runResidentVoiceExecution(entry, targetAgent);
+                rawResult = String(out?.rawResult ?? '').trim();
+                failed = Boolean(out?.failed);
+            } catch (err) {
+                if (entry.abort.signal.aborted) return;
+                failed = true;
+                rawResult = err instanceof Error ? err.message : String(err);
+            }
+            if (entry.abort.signal.aborted) return;
+            entry.rawResult = rawResult;
+            entry.status = failed ? 'failed' : 'completed';
+            entry.finishedAt = Date.now();
+            entry.stepLabel = '后台执行完毕，正在主动向您复命…';
+            emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+
+            const audioTasks = [];
+            let fullSpoken = '';
+            try {
+                if (typeof voice.distillExecutionReport === 'function') {
+                    for await (const item of voice.distillExecutionReport({
+                        agent: targetAgent,
+                        member: targetMember,
+                        task: entry.task,
+                        rawResult,
+                        failed,
+                        signal: entry.abort.signal,
+                    })) {
+                        if (entry.abort.signal.aborted) return;
+                        if (item.type === 'sentence' && item.text) {
+                            const idx = item.index;
+                            const text = item.text;
+                            emitVoiceAgentEvent(targetAgent.agentKey, 'callback-sentence', {
+                                taskId: entry.taskId,
+                                index: idx,
+                                text,
+                            });
+                            const ttsJob = voice.synthesizeTts({
+                                provider: ttsCfg?.provider,
+                                voice: ttsCfg?.voice,
+                                rate: ttsCfg?.rate,
+                                pitch: ttsCfg?.pitch,
+                                text,
+                                signal: entry.abort.signal,
+                            }).then(ttsRes => {
+                                if (entry.abort.signal.aborted) return;
+                                emitVoiceAgentEvent(targetAgent.agentKey, 'callback-audio', {
+                                    taskId: entry.taskId,
+                                    index: idx,
+                                    mime: ttsRes.mime,
+                                    provider: ttsRes.provider,
+                                    voice: ttsRes.voice,
+                                    ...(ttsRes.fallbackFrom ? { fallbackFrom: ttsRes.fallbackFrom } : {}),
+                                    audioBase64: ttsRes.audio.toString('base64'),
+                                });
+                            }).catch(ttsErr => {
+                                if (entry.abort.signal.aborted) return;
+                                emitVoiceAgentEvent(targetAgent.agentKey, 'callback-audio-error', {
+                                    taskId: entry.taskId,
+                                    index: idx,
+                                    message: ttsErr instanceof Error ? ttsErr.message : String(ttsErr),
+                                });
+                            });
+                            audioTasks.push(ttsJob);
+                        } else if (item.type === 'done' && item.text) {
+                            fullSpoken = item.text;
+                        }
+                    }
+                }
+                if (audioTasks.length > 0) await Promise.allSettled(audioTasks);
+            } catch { /* best-effort proactive callback */ }
+            if (entry.abort.signal.aborted) return;
+            entry.spokenReport = fullSpoken;
+            entry.stepLabel = failed ? '后台执行异常（已复命）' : '已完成复命';
+            emitVoiceAgentEvent(targetAgent.agentKey, 'callback-done', {
+                taskId: entry.taskId,
+                text: fullSpoken,
+                status: entry.status,
+            });
+            emitVoiceAgentEvent(targetAgent.agentKey, 'task-status', publicVoiceTaskStatus(entry));
+        })();
+
+        return initialStatus;
+    };
+
     const voiceRoutes = [
+        exact('GET', '/marshal/voice/events', async (req, res) => {
+            const access = authenticate(req, false);
+            if (!access.ok) { write(res, 403, { ok: false, code: access.code }); return; }
+            const ledger = auth.loadLedger();
+            let targetAgent;
+            try {
+                targetAgent = requireAgent(queryOf(req).get('agentKey'), access, ledger);
+            } catch (err) {
+                write(res, err?.status ?? 404, { ok: false, code: err?.code ?? 'not-found' });
+                return;
+            }
+            res.writeHead(200, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-cache, no-transform',
+                connection: 'keep-alive',
+                'x-accel-buffering': 'no',
+            });
+            res.write(': connected\n\n');
+            let closed = false;
+            const send = (event, payload) => {
+                if (closed || res.destroyed || res.writableEnded) return;
+                try {
+                    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+                } catch {
+                    stop();
+                }
+            };
+            let set = voiceEventListeners.get(targetAgent.agentKey);
+            if (!set) {
+                set = new Set();
+                voiceEventListeners.set(targetAgent.agentKey, set);
+            }
+            set.add(send);
+            const heartbeat = setInterval(() => {
+                if (!closed && !res.writableEnded) res.write(': ping\n\n');
+            }, 15_000);
+            heartbeat.unref?.();
+            const stop = () => {
+                if (closed) return;
+                closed = true;
+                clearInterval(heartbeat);
+                set.delete(send);
+                if (set.size === 0) voiceEventListeners.delete(targetAgent.agentKey);
+                eventStreams?.delete(stop);
+                try { if (!res.writableEnded) res.end(); } catch { /* ignore */ }
+            };
+            eventStreams?.add(stop);
+            req.on?.('close', stop);
+            res.on?.('close', stop);
+
+            const cur = voiceTaskStates.get(targetAgent.agentKey);
+            if (cur && (cur.status === 'running' || (cur.finishedAt && Date.now() - cur.finishedAt < 30_000))) {
+                send('task-status', publicVoiceTaskStatus(cur));
+                if (cur.pendingCallbacks.length > 0) {
+                    const queued = cur.pendingCallbacks.splice(0);
+                    for (const item of queued) {
+                        if (Date.now() - item.at < 60_000) send(item.event, item.payload);
+                    }
+                }
+            }
+        }, true),
         domain('GET', 'voice/capabilities', async (_req, res) => {
             write(res, 200, voice.capabilities());
         }),
-        domain('POST', 'voice/prepare', async (req, res, access) => {
+        domain('GET', 'voice/config', async (_req, res) => {
+            write(res, 200, { ok: true, ...(voice.getConfig?.() ?? { agentProfiles: {}, customTts: { enabled: false, voices: [] } }) });
+        }),
+        domain('POST', 'voice/agent-profile', async (req, res, access, ledger) => {
+            const body = await readBody(req);
+            const agent = requireAgent(body?.agentKey, access, ledger);
+            const saved = voice.setAgentProfile?.(agent.agentId || agent.agentKey, {
+                provider: body?.provider,
+                voice: body?.voice,
+                rate: body?.rate,
+                pitch: body?.pitch,
+                reset: body?.reset === true,
+            }) ?? null;
+            writeMutation(res, { ok: true, agentKey: agent.agentKey, agentId: agent.agentId, voiceProfile: saved }, 'agents.changed');
+        }),
+        domain('POST', 'voice/custom-config', async (req, res, access) => {
             if (!access.session.owner) {
+                write(res, 403, { ok: false, code: 'owner-only', message: '仅机主账号可配置自定义与克隆音色接口。' });
+                return;
+            }
+            const body = await readBody(req);
+            const customTts = voice.setCustomConfig?.(body ?? {}) ?? null;
+            writeMutation(res, { ok: true, customTts }, 'agents.changed');
+        }),
+        domain('POST', 'voice/prepare', async (req, res, access) => {
+            if (!access.session.owner && !access.callTicket) {
                 write(res, 403, { ok: false, code: 'owner-only', message: '仅机主账号可准备宿主机语音识别模型。' });
                 return;
             }
@@ -1482,6 +1926,25 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             });
             write(res, result.ok ? 200 : 503, result);
         }),
+        domain('POST', 'voice/warmup', async (req, res, access, ledger) => {
+            const body = await readBody(req).catch(() => ({}));
+            let agent;
+            let member;
+            if (typeof body?.agentKey === 'string' && body.agentKey.trim()) {
+                try {
+                    agent = requireAgent(body.agentKey, access, ledger);
+                    member = lookupMember(agent, ledger);
+                } catch { /* ignore unknown agent on best-effort warmup */ }
+            }
+            const provider = typeof body?.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
+            void voice.warmup?.({
+                agent,
+                member,
+                allowGlobalMemory: access.session.owner === true,
+                provider,
+            }).catch(() => {});
+            write(res, 200, { ok: true });
+        }),
         domain('POST', 'voice/transcribe', async (req, res) => {
             const body = await readBody(req, 6 * 1024 * 1024);
             const abort = new AbortController();
@@ -1489,9 +1952,23 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             const onResClose = () => { if (!res.writableEnded) abort.abort(); };
             req.on?.('aborted', onAbort);
             res.on?.('close', onResClose);
+            // Overlap TTS connection warmup with STT decoding so warm sockets are ready by the time LLM starts.
+            void voice.warmupTts?.(typeof body?.ttsProvider === 'string' ? body.ttsProvider : undefined).catch(() => {});
             try {
+                let effectiveAudioB64 = body?.audioBase64;
+                if (typeof effectiveAudioB64 === 'string' && effectiveAudioB64.length > 0) {
+                    const rawAudio = Buffer.from(effectiveAudioB64, 'base64');
+                    const isRiff16k = rawAudio.length > 44
+                        && rawAudio.subarray(0, 4).toString('ascii') === 'RIFF'
+                        && rawAudio.subarray(8, 12).toString('ascii') === 'WAVE'
+                        && rawAudio.readUInt32LE(24) === 16_000;
+                    if (!isRiff16k && rawAudio.length > 0) {
+                        const wavOut = await transcodeToWav16k(rawAudio, extFromMime(body?.mime || '', '.m4a'));
+                        if (wavOut?.wav) effectiveAudioB64 = wavOut.wav.toString('base64');
+                    }
+                }
                 const result = await voice.transcribe({
-                    audioBase64: body?.audioBase64,
+                    audioBase64: effectiveAudioB64,
                     language: body?.language,
                     providerId: body?.providerId,
                 }, abort.signal);
@@ -1518,6 +1995,19 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                     ticketContext = `工单：${ticket.title || ticket.id}（状态：${ticket.status || 'unknown'}）\n${String(ticket.description || '').slice(0, 500)}`;
                 } catch { /* ignore inaccessible or stale ticket context */ }
             }
+            const inlineTts = body?.inlineTts === true;
+            const rawProvider = typeof body?.ttsProvider === 'string' && body.ttsProvider.trim() ? body.ttsProvider.trim() : undefined;
+            const rawVoice = typeof body?.ttsVoice === 'string' && body.ttsVoice.trim() ? body.ttsVoice.trim() : undefined;
+            const rawRate = typeof body?.ttsRate === 'number' || typeof body?.ttsRate === 'string' ? body.ttsRate : undefined;
+            const rawPitch = typeof body?.ttsPitch === 'number' || typeof body?.ttsPitch === 'string' ? body.ttsPitch : undefined;
+            const resolvedVoiceCfg = voice.resolveVoiceParams?.(agent, {
+                provider: rawProvider, voice: rawVoice, rate: rawRate, pitch: rawPitch,
+            }) ?? { provider: rawProvider, voice: rawVoice, rate: rawRate, pitch: rawPitch };
+            const ttsProvider = resolvedVoiceCfg.provider;
+            const ttsVoice = resolvedVoiceCfg.voice;
+            const ttsRate = resolvedVoiceCfg.rate;
+            const ttsPitch = resolvedVoiceCfg.pitch;
+            const pendingAudio = [];
             const abort = new AbortController();
             let closed = false;
             const onAbort = () => {
@@ -1549,10 +2039,56 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                     history: body?.history,
                     ticketContext,
                     allowGlobalMemory: access.session.owner === true,
+                    canDispatchSession: canDispatchVoiceSession(),
+                    activeTaskSummary: formatActiveVoiceTaskSummary(agent.agentKey),
+                    ttsProvider,
                     signal: abort.signal,
                 })) {
                     if (closed || abort.signal.aborted) break;
+                    if (item.type === 'dispatch' && item.task) {
+                        const taskState = startVoiceBackgroundTask({
+                            agent,
+                            member,
+                            task: item.task,
+                            ttsCfg: { provider: ttsProvider, voice: ttsVoice, rate: ttsRate, pitch: ttsPitch },
+                        });
+                        sendEvent('task-status', taskState);
+                        continue;
+                    }
                     sendEvent(item.type, item);
+                    if (inlineTts && item.type === 'sentence' && item.text) {
+                        const idx = item.index;
+                        const sentenceText = item.text;
+                        const audioTask = voice.synthesizeTts({
+                            provider: ttsProvider,
+                            voice: ttsVoice,
+                            rate: ttsRate,
+                            pitch: ttsPitch,
+                            text: sentenceText,
+                            signal: abort.signal,
+                        }).then(ttsResult => {
+                            if (closed || abort.signal.aborted) return;
+                            sendEvent('audio', {
+                                index: idx,
+                                mime: ttsResult.mime,
+                                provider: ttsResult.provider,
+                                voice: ttsResult.voice,
+                                ...(ttsResult.fallbackFrom ? { fallbackFrom: ttsResult.fallbackFrom } : {}),
+                                audioBase64: ttsResult.audio.toString('base64'),
+                            });
+                        }).catch(err => {
+                            if (closed || abort.signal.aborted) return;
+                            sendEvent('audio-error', {
+                                index: idx,
+                                code: errorCode(err),
+                                message: err instanceof Error ? err.message : String(err),
+                            });
+                        });
+                        pendingAudio.push(audioTask);
+                    }
+                }
+                if (pendingAudio.length > 0 && !closed && !abort.signal.aborted) {
+                    await Promise.allSettled(pendingAudio);
                 }
             } catch (error) {
                 if (!abort.signal.aborted) {
@@ -1582,6 +2118,7 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                     text: body?.text,
                     voice: typeof body?.voice === 'string' ? body.voice : undefined,
                     rate: body?.rate,
+                    pitch: body?.pitch,
                     signal: abort.signal,
                 });
                 if (abort.signal.aborted || res.destroyed || res.writableEnded) return;
@@ -1630,10 +2167,187 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             }
         }),
     ];
+    const ensureImAgentSession = async (targetAgent, { forceNew = false } = {}) => {
+        if (!forceNew) return await ensureAgentVoiceSessionId(targetAgent);
+        if (!agentsClient) throw Object.assign(new Error('智能体主会话服务未就绪'), { code: 'agents-unavailable' });
+        await unpinStaleAgentWorkspace(targetAgent, auth.loadLedger());
+        let run;
+        try {
+            run = await agentsClient.chatMember(targetAgent.teamId, targetAgent.agentId, AbortSignal.timeout(15_000), 'direct');
+        } catch {
+            run = await agentsClient.chatMember(targetAgent.teamId, targetAgent.agentId, AbortSignal.timeout(15_000));
+        }
+        if (!run?.sessionId) throw Object.assign(new Error('未能新建智能体直连会话'), { code: 'session-create-failed' });
+        eventBus.emit('agents.changed', { agentKey: targetAgent.agentKey, sessionId: run.sessionId });
+        return run.sessionId;
+    };
+
+    imGateway = createMarshalImGateway({
+        rootDir: groupsRootDir,
+        listAgents: async () => {
+            await decouplePseudoAgentWorkspaces(auth.loadLedger()).catch(() => {});
+            let ledgerNow = auth.loadLedger();
+            let dir = agentDirectory(ledgerNow);
+            if (dir.length === 0 && agentsClient) {
+                const defaultName = config?.deviceName ? config.deviceName + ' · 主管' : '丞相';
+                await agentsClient.create({ name: defaultName, brief: '你是本机驻机主智能体，负责统筹与汇报本机各工作区进展、执行日常调度与回答机主问题。' }).catch(() => {});
+                ledgerNow = auth.loadLedger();
+                dir = agentDirectory(ledgerNow);
+            }
+            return dir;
+        },
+        lookupMember: targetAgent => lookupMember(targetAgent, auth.loadLedger()),
+        ensureAgentSession: ensureImAgentSession,
+        dshSurface,
+        sessionController,
+        localDirectAdapter,
+        voiceEngine: voice,
+        describeTool: describeVoiceTool,
+        webOrigin,
+        hubBaseUrl: resolvedHubBaseUrl,
+        deviceId: config?.deviceId || '',
+        isSystemPromptMounted,
+        eventBus,
+        ...(imFetch ? { fetchImpl: imFetch } : {}),
+        ...(imWebSocket ? { WebSocketImpl: imWebSocket } : {}),
+        ...(wechatBaseUrl ? { wechatBaseUrl } : {}),
+        ...(wechatCdnBaseUrl ? { wechatCdnBaseUrl } : {}),
+    });
+    onImReady?.(imGateway);
+
+    const imRoutes = [
+        exact('GET', '/marshal/voice/call', async (req, res) => {
+            const q = queryOf(req);
+            const rawTicket = q.get('ticket') || '';
+            const access = authenticate(req, false);
+            if (!access.ok) {
+                res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+                res.end('通话链接无效或已过期，请在微信或飞书中重新发送 /call 获取最新通话链接。');
+                return;
+            }
+            const ledger = auth.loadLedger();
+            const dir = agentDirectory(ledger);
+            const wantedKey = q.get('agentKey') || access.callTicket?.agentKey || '';
+            const target = (wantedKey ? resolveAgentKey(parseAgentKey(wantedKey), dir) : null) || dir.find(a => a.isPrimary) || dir[0];
+            const resolvedAgentKey = target?.agentKey || wantedKey;
+            const effectiveTicket = rawTicket || (target ? imGateway.mintCallTicket(target.agentKey).ticket : '');
+            const callUrls = imGateway.resolveCallUrls ? imGateway.resolveCallUrls(resolvedAgentKey, effectiveTicket) : {};
+            const html = renderMobileVoiceCallHtml({
+                agentName: target?.name || '丞相',
+                agentKey: resolvedAgentKey,
+                ticket: effectiveTicket,
+                deviceId: config?.deviceId || '',
+                roleLabel: target?.isPrimary ? '驻机主智能体' : '专职智能体',
+                httpsCallUrl: callUrls.httpsCallUrl || '',
+                localCallUrl: callUrls.localCallUrl || '',
+                localPingUrl: callUrls.localPingUrl || '',
+                caCertUrl: callUrls.caCertUrl || '',
+            });
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(html);
+        }, true),
+        domain('GET', 'im/state', async (_req, res) => {
+            write(res, 200, await imGateway.getPublicState());
+        }),
+        domain('POST', 'im/config', async (req, res) => {
+            const body = await readBody(req);
+            imGateway.updateConfig(body || {});
+            write(res, 200, await imGateway.getPublicState());
+        }),
+        domain('POST', 'im/wechat/qr-start', async (_req, res) => {
+            const login = await imGateway.startWechatQr();
+            write(res, 200, { ok: true, login });
+        }),
+        domain('POST', 'im/wechat/qr-cancel', async (_req, res) => {
+            imGateway.cancelWechatQr();
+            write(res, 200, { ok: true });
+        }),
+        domain('POST', 'im/wechat/verify-code', async (req, res) => {
+            const body = await readBody(req);
+            const accepted = imGateway.submitWechatVerifyCode(body?.code);
+            write(res, 200, { ok: accepted });
+        }),
+        domain('POST', 'im/wechat/unbind', async (_req, res) => {
+            imGateway.unbindWechat();
+            write(res, 200, await imGateway.getPublicState());
+        }),
+        domain('POST', 'im/feishu/qr-start', async (req, res) => {
+            const body = await readBody(req).catch(() => ({}));
+            const provision = await imGateway.startFeishuQr({
+                domain: body?.domain === 'lark' ? 'lark' : 'feishu',
+                agentKey: typeof body?.agentKey === 'string' ? body.agentKey : '',
+            });
+            write(res, 200, { ok: true, provision });
+        }),
+        domain('POST', 'im/feishu/qr-cancel', async (_req, res) => {
+            imGateway.cancelFeishuQr();
+            write(res, 200, { ok: true });
+        }),
+        domain('POST', 'im/feishu/bot-save', async (req, res) => {
+            const body = await readBody(req);
+            const botId = imGateway.saveFeishuBot(body || {});
+            write(res, 200, { ...(await imGateway.getPublicState()), savedBotId: botId });
+        }),
+        domain('POST', 'im/feishu/bot-delete', async (req, res) => {
+            const body = await readBody(req);
+            imGateway.deleteFeishuBot(String(body?.id || ''));
+            write(res, 200, await imGateway.getPublicState());
+        }),
+        domain('POST', 'im/test-send', async (req, res) => {
+            const body = await readBody(req);
+            const out = await imGateway.proactiveSend({
+                channel: body?.channel || 'auto',
+                botId: body?.botId || '',
+                to: body?.to || '',
+                text: body?.text || '启禀机主：调度官微信/飞书直连通道已就绪！您现在可以直接发文字、图片、文件、语音，或发送 /call 开启实时语音通话。',
+                voice: body?.voice === true,
+                includeCallLink: body?.includeCallLink === true,
+            });
+            write(res, 200, out);
+        }),
+        domain('POST', 'im/call-link', async (req, res, access, ledger) => {
+            const body = await readBody(req).catch(() => ({}));
+            const dir = agentDirectory(ledger);
+            const agent = body?.agentKey ? requireAgent(body.agentKey, access, ledger, dir) : (dir.find(a => a.isPrimary) || dir[0]);
+            if (!agent) throw taskError('not-found', '智能体不存在。');
+            write(res, 200, { ok: true, ...imGateway.mintCallTicket(agent.agentKey) });
+        }),
+    ];
+    const needsHubVoiceTunnel = Boolean(resolvedHubBaseUrl && config?.token && config?.deviceId);
+    if (callServerOpt || needsHubVoiceTunnel) {
+        const srvCfg = typeof callServerOpt === 'object' ? callServerOpt : (callServerOpt ? {} : { host: '127.0.0.1', httpPort: 0, enableHttps: false });
+        const tlsDir = srvCfg.tlsDir ?? (groupsRootDir ? join(groupsRootDir, 'im', 'tls') : null);
+        const callGatewayInstance = imGateway;
+        void createVoiceCallServer({
+            routes: [...voiceRoutes, imRoutes[0]],
+            verifyCallTicket: t => callGatewayInstance.verifyCallTicket(t),
+            tlsDir,
+            ...(typeof srvCfg.httpPort === 'number' ? { httpPort: srvCfg.httpPort } : {}),
+            ...(typeof srvCfg.httpsPort === 'number' ? { httpsPort: srvCfg.httpsPort } : {}),
+            ...(typeof srvCfg.host === 'string' ? { host: srvCfg.host } : {}),
+            ...(typeof srvCfg.enableHttps === 'boolean' ? { enableHttps: srvCfg.enableHttps } : {}),
+        }).then(srv => {
+            callGatewayInstance.attachCallServer(srv);
+            if (needsHubVoiceTunnel) {
+                const tunnel = startHubVoiceTunnel({
+                    hubUrl: config.hubUrl,
+                    token: config.token,
+                    deviceId: config.deviceId,
+                    ...(hubCa ? { ca: hubCa } : {}),
+                    getLocalPort: () => srv.getEndpoints()?.httpPort || 0,
+                    ...(imWebSocket ? { WebSocketImpl: imWebSocket } : {}),
+                    onStateChange: () => eventBus?.emit?.('im.changed', {}),
+                });
+                if (tunnel) callGatewayInstance.attachHubVoiceTunnel(tunnel);
+            }
+        }).catch(() => {});
+    }
+
     return [
         ...roomRoutes.routes,
         ...desktopRoutes,
         ...voiceRoutes,
+        ...imRoutes,
         exact('GET', '/marshal/health', async (req, res) => {
             const ledger = readAgentsLedger();
             write(res, 200, buildHealthBody(req, {
@@ -3441,7 +4155,52 @@ export function mountGroups(ctx, config, options = {}) {
     const residentSyncTimer = setInterval(reconcileResidentSessions, 15_000);
     residentSyncTimer.unref?.();
     queueMicrotask(reconcileResidentSessions);
+    let activeImGateway;
+    let imSystemPromptMounted = false;
+    const extractAssembleSessionId = assembleCtx => {
+        const agent = assembleCtx && typeof assembleCtx === 'object' ? assembleCtx.agent : undefined;
+        if (!agent || typeof agent !== 'object') return '';
+        if (typeof agent.id === 'string' && agent.id) return agent.id;
+        if (typeof agent.sessionId === 'string' && agent.sessionId) return agent.sessionId;
+        const sess = agent.session;
+        if (sess && typeof sess === 'object') {
+            if (typeof sess.id === 'string' && sess.id) return sess.id;
+            if (typeof sess.sessionId === 'string' && sess.sessionId) return sess.sessionId;
+        }
+        return '';
+    };
+    try {
+        ctx.inject(['systemPrompt'], (scoped) => {
+            scoped.effect(() => {
+                const readImTurnContext = assembleCtx => {
+                    const sid = extractAssembleSessionId(assembleCtx);
+                    return (sid && activeImGateway?.getSessionPromptContext?.(sid)) || '';
+                };
+                const disposePrompt = typeof scoped.systemPrompt?.context === 'function'
+                    ? scoped.systemPrompt.context({
+                        name: 'marshal:im-turn-context',
+                        order: 130,
+                        required: true,
+                        interpolate: false,
+                        text: readImTurnContext,
+                    })
+                    : scoped.systemPrompt?.section?.({
+                        name: 'marshal:im-turn-context',
+                        order: 6,
+                        interpolate: false,
+                        text: readImTurnContext,
+                    });
+                imSystemPromptMounted = Boolean(disposePrompt);
+                return () => {
+                    imSystemPromptMounted = false;
+                    disposePrompt?.();
+                };
+            }, 'marshal: im turn context');
+        });
+    } catch { /* host without systemPrompt degrades gracefully to inline prompt header */ }
     if (typeof ctx.effect === 'function') ctx.effect(() => () => {
+        activeImGateway?.dispose();
+        activeImGateway = undefined;
         closeEventStreams();
         if (options.eventBus == null) eventBus.dispose();
         clearInterval(residentSyncTimer);
@@ -3452,7 +4211,7 @@ export function mountGroups(ctx, config, options = {}) {
     }, 'marshal: groups prompt lifetime');
     ctx.inject(['tools'], (scoped) => {
         scoped.effect(() => {
-            const disposers = agentToolDefinitions({ agents, service, tasks: tasksController })
+            const disposers = agentToolDefinitions({ agents, service, tasks: tasksController, getIm: () => activeImGateway })
                 .map((definition) => scoped.tools.register(definition));
             return () => {
                 for (const dispose of disposers) dispose();
@@ -3506,8 +4265,19 @@ export function mountGroups(ctx, config, options = {}) {
                 agentsClient: agents,
                 getSpeechToText: () => { try { return ctx.get?.('speechToText') ?? ctx.speechToText; } catch { return undefined; } },
                 getLlm: () => { try { return ctx.get?.('llm') ?? ctx.llm; } catch { return llm; } },
+                dispatchVoiceTask: options.dispatchVoiceTask,
+                onImReady: gw => { activeImGateway = gw; },
+                imFetch: options.imFetch,
+                imWebSocket: options.imWebSocket,
+                wechatBaseUrl: options.wechatBaseUrl,
+                wechatCdnBaseUrl: options.wechatCdnBaseUrl,
+                callServer: options.callServer,
+                hubCa,
+                isSystemPromptMounted: () => imSystemPromptMounted,
             }).map((route) => scoped.webServer.register(route));
             return () => {
+                activeImGateway?.dispose();
+                activeImGateway = undefined;
                 runStartupDecouple = undefined;
                 closeEventStreams();
                 for (const dispose of disposers) dispose();

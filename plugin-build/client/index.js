@@ -103,15 +103,26 @@ function marshalNative() {
         session: new Proxy({
           async prompt(request) {
             if (closed || pending || !allowed) return errorResult(unavailable || '会话不可用或正在发送');
-            if (!Array.isArray(request.content) || request.content.some(part => part.type !== 'text')) return errorResult('此会话目前支持文本输入');
+            if (!Array.isArray(request.content) || request.content.length === 0) return errorResult('消息内容不能为空');
+            if (request.content.some(part => part.type !== 'text' && part.type !== 'image')) return errorResult('远端跨设备桥接暂仅支持文本与图片，文件附件请在本机直连会话中发送');
+            if (request.content.some(part => part.type === 'image' && (typeof part.data !== 'string' || !part.data || typeof part.mediaType !== 'string' || !part.mediaType.startsWith('image/')))) {
+              return errorResult('图片附件数据不完整或格式不支持');
+            }
             pending = true;
             try {
-              const text = request.content.map(part => part.text).join('\n');
+              const text = request.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+              const images = request.content
+                .filter(part => part.type === 'image' && typeof part.data === 'string' && typeof part.mediaType === 'string')
+                .map(part => ({ mediaType: part.mediaType, data: part.data, ...(part.name ? { name: part.name } : {}) }));
               const insertion = frames.length;
-              const result = await invoke('prompt', { text, requestId: request.requestId });
+              const payloadArgs = images.length > 0
+                ? { text, images, requestId: request.requestId }
+                : { text, requestId: request.requestId };
+              const result = await invoke('prompt', payloadArgs);
               if (closed) return errorResult('会话已切换，请回原会话核对发送结果');
               if (!result?.ok || !['accepted', 'confirmed'].includes(result.status)) return errorResult(result?.code || '发送结果未确认，请查看调度官状态后再操作');
-              const frame = { kind: 'user.message', ts: Date.now(), payload: { itemId: request.requestId, rpcId: request.requestId, text } };
+              const echoText = [text, ...images.map(img => '[图片' + (img.name ? ': ' + img.name : '') + ']')].filter(Boolean).join('\n');
+              const frame = { kind: 'user.message', ts: Date.now(), payload: { itemId: request.requestId, rpcId: request.requestId, text: echoText } };
               frames.splice(insertion, 0, frame); onLocal(frame);
               publish();
               return { ok: true, value: { accepted: true } };
@@ -281,9 +292,14 @@ window.__ModuleLoader__.load({
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
       url.pathname += '/desktop'; return { url: url.href, accountLogin: data.accountLogin === true };
     }
-    function NativeBody({ renderFactorySlot }) {
-      return h('div', { className: 'marshal-native-conversation', style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, position: 'relative' } },
-        h('style', null, '.marshal-native-conversation button[aria-haspopup],.marshal-native-conversation button[aria-label^="访问模式"],.marshal-native-conversation button[aria-label^="计划模式"],.marshal-native-conversation button[aria-label*="分支"],.marshal-native-conversation button[aria-label="好的回答"],.marshal-native-conversation button[aria-label="有问题的回答"] { display:none }'),
+    function NativeBody({ renderFactorySlot, nativeSession, sessionId }) {
+      const isDirectNative = nativeSession === true
+        || (typeof sessionId === 'string' && sessionId.length > 0 && !sessionId.startsWith('marshal-view:'));
+      return h('div', {
+        className: 'marshal-native-conversation' + (isDirectNative ? ' marshal-native-conversation--direct' : ' marshal-native-conversation--bridge'),
+        style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, position: 'relative' },
+      },
+        !isDirectNative && h('style', null, '.marshal-native-conversation--bridge button[aria-haspopup]:not([aria-haspopup="listbox"]),.marshal-native-conversation--bridge button[aria-label^="访问模式"],.marshal-native-conversation--bridge button[aria-label^="计划模式"],.marshal-native-conversation--bridge button[aria-label*="分支"],.marshal-native-conversation--bridge button[aria-label="好的回答"],.marshal-native-conversation--bridge button[aria-label="有问题的回答"] { display:none }'),
         renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false }));
     }
 
@@ -409,6 +425,14 @@ window.__ModuleLoader__.load({
 .mv-voice-ptt{width:100%;justify-content:center;font-weight:var(--mv-weight)}
 .mv-voice-ptt[aria-pressed="true"]{background:var(--dsw-alias-marshal-tint);border-color:var(--dsw-alias-marshal-accent);color:var(--dsw-alias-marshal-accent)}
 .mv-voice-banner{padding:var(--mv-xs) var(--mv-sm);border-radius:var(--mv-sm);background:var(--dsw-alias-marshal-layer);border:1px solid var(--dsw-alias-marshal-border);display:flex;align-items:center;justify-content:space-between;gap:var(--mv-sm);font-size:var(--mv-font-small)}
+.mv-voice-task-bar{display:grid;gap:2px;padding:var(--mv-xs) var(--mv-sm);border-radius:var(--mv-sm);background:var(--dsw-alias-marshal-layer);border:1px solid var(--dsw-alias-marshal-border);border-inline-start:3px solid var(--dsw-alias-marshal-accent);font-size:var(--mv-font-small)}
+.mv-voice-task-bar[data-status="completed"]{border-inline-start-color:var(--dsw-alias-marshal-success)}
+.mv-voice-task-bar[data-status="failed"]{border-inline-start-color:var(--dsw-alias-marshal-danger)}
+.mv-voice-task-dot{flex:none;width:8px;height:8px;border-radius:var(--mv-pill);background:var(--dsw-alias-marshal-accent)}
+.mv-voice-task-bar[data-status="running"] .mv-voice-task-dot{animation:mv-breath var(--mv-breath) ease-in-out infinite}
+.mv-voice-task-bar[data-status="completed"] .mv-voice-task-dot{background:var(--dsw-alias-marshal-success)}
+.mv-voice-task-bar[data-status="failed"] .mv-voice-task-dot{background:var(--dsw-alias-marshal-danger)}
+.mv-voice-task-desc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mv-field,.mv-transcript{box-sizing:border-box;width:100%;padding:var(--mv-sm);border-radius:var(--mv-radius);border:1px solid var(--dsw-alias-marshal-border);background:var(--dsw-alias-marshal-layer);color:inherit;font:inherit}
 .mv-field{resize:vertical}.mv-transcript{max-height:calc(5 * var(--mv-xl));overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
 .mv-actions{flex-wrap:wrap}.mv-drawer{max-width:var(--mv-float-width);height:100%}.mv-dialog{max-width:var(--mv-float-width)}
@@ -1732,6 +1756,59 @@ window.__ModuleLoader__.load({
     };
     const mvVoiceNow = () => performance.now();
 
+    /** Prepend a sub-audible warm-up cushion (default 240ms) so macOS CoreAudio / Bluetooth / AEC never clips the first syllable. */
+    function mvPrependLeadInBuffer(ctx, srcBuffer, leadSec = 0.24) {
+      if (!ctx || !srcBuffer || typeof ctx.createBuffer !== 'function' || !(leadSec > 0)) return srcBuffer;
+      try {
+        const channels = Math.max(1, srcBuffer.numberOfChannels || 1);
+        const rate = srcBuffer.sampleRate || ctx.sampleRate || 24000;
+        const leadFrames = Math.max(1, Math.round(rate * leadSec));
+        const totalFrames = leadFrames + srcBuffer.length;
+        const padded = ctx.createBuffer(channels, totalFrames, rate);
+        for (let ch = 0; ch < channels; ch += 1) {
+          const dst = padded.getChannelData(ch);
+          for (let i = 0; i < leadFrames; i += 1) {
+            dst[i] = 0.00014 * Math.sin((2 * Math.PI * 30 * i) / rate);
+          }
+          dst.set(srcBuffer.getChannelData(ch), leadFrames);
+        }
+        return padded;
+      } catch {
+        return srcBuffer;
+      }
+    }
+
+    function mvStripTrailingPunct(raw) {
+      return String(raw || '').trim().replace(/[。，、！？；：,.!?;:…~～\s]+$/g, '').trim();
+    }
+
+    /** Detect mid-sentence pause fragments (e.g. '我让你查的是。', '帮我查一下本地的') so VAD waits to merge the rest of the sentence. */
+    function mvIsIncompleteUtterance(raw) {
+      const clean = mvStripTrailingPunct(raw);
+      if (!clean) return false;
+      if (/^(?:好|好的|行|可以|是的|对|对的|没错|嗯|明白|收到|不用|算了|没有|装了|有的|在吗|你好|喂|继续|停|停下|打住|谢谢)$/u.test(clean)) {
+        return false;
+      }
+      if (/(?:的是|查的是|说的是|指的是|问的是|看的是|找的是|叫做|名叫|本地的|本机的|关于|对于|但是|不过|因为|所以|如果|要是|还有|以及|或者|[的地得着把被给向往跟和与])$/u.test(clean)) {
+        return true;
+      }
+      if (clean.length <= 8 && /^(?:我?(?:想|要|准备|打算)?(?:问|查|看|找|说)(?:一下|看看)?|(?:帮我|请你|麻烦)?(?:看看|查查|查一下|看一下|找一下|搜一下)|那个|这个|就是(?:说)?|比如(?:说)?)$/u.test(clean)) {
+        return true;
+      }
+      return false;
+    }
+
+    function mvBase64ToBlob(b64, mime = 'audio/mpeg') {
+      try {
+        const bin = globalThis.atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new globalThis.Blob([bytes], { type: mime });
+      } catch {
+        return null;
+      }
+    }
+
     function mvBytesToBase64(bytes) {
       let binary = '';
       const step = 0x8000;
@@ -2008,7 +2085,11 @@ window.__ModuleLoader__.load({
           store.set({
             status: 'connecting', agent, targetTicketId, ticketNo, expanded: true, muted: false,
             notes: '', transcript: [], phase: adapter.local ? 'notes' : 'listening',
-            mode: 'vad', pttActive: false, level: 0, ttsProvider: 'edge', ttsVoice: '',
+            mode: 'vad', pttActive: false, level: 0,
+            ttsProvider: agent?.voiceProfile?.provider || 'edge',
+            ttsVoice: agent?.voiceProfile?.voice || '',
+            ttsRate: agent?.voiceProfile?.rate ?? 1,
+            ttsPitch: agent?.voiceProfile?.pitch ?? 0,
             sttNeedsPrepare: false, preparingStt: false, fallbackLocal: adapter.local === true,
           });
           if (session !== call) return;
@@ -2066,12 +2147,29 @@ window.__ModuleLoader__.load({
           patch({ pttActive: next });
           adapter.setPttActive?.(next);
         },
-        setTts(providerId, voice) {
-          if (get().status !== 'active' || !providerId) return;
-          const changedProvider = providerId !== get().ttsProvider;
-          const nextVoice = voice !== undefined ? voice : (changedProvider ? '' : undefined);
-          patch({ ttsProvider: providerId, ...(nextVoice !== undefined ? { ttsVoice: nextVoice } : {}) });
-          adapter.setTts?.({ provider: providerId, voice: nextVoice });
+        setTts(providerOrPatch, voiceArg, extra) {
+          if (get().status !== 'active') return;
+          const cur = get();
+          const input = (providerOrPatch && typeof providerOrPatch === 'object')
+            ? providerOrPatch
+            : { provider: providerOrPatch, voice: voiceArg, ...(extra || {}) };
+          const providerId = input.provider || cur.ttsProvider;
+          if (!providerId) return;
+          const changedProvider = providerId !== cur.ttsProvider;
+          const nextVoice = input.voice !== undefined ? input.voice : (changedProvider ? '' : undefined);
+          const nextRate = input.rate !== undefined ? Number(input.rate) || 1 : cur.ttsRate;
+          const nextPitch = input.pitch !== undefined ? Number(input.pitch) || 0 : cur.ttsPitch;
+          patch({
+            ttsProvider: providerId,
+            ...(nextVoice !== undefined ? { ttsVoice: nextVoice } : {}),
+            ttsRate: nextRate,
+            ttsPitch: nextPitch,
+          });
+          adapter.setTts?.({ provider: providerId, voice: nextVoice, rate: nextRate, pitch: nextPitch, persist: Boolean(input.persist) });
+        },
+        previewVoice(sampleText) {
+          if (get().status !== 'active') return;
+          void adapter.previewVoice?.(sampleText);
         },
         interrupt() {
           if (get().status !== 'active') return;
@@ -2139,17 +2237,26 @@ window.__ModuleLoader__.load({
       let localFallback = false;
       let ttsProvider = 'edge';
       let ttsVoice = '';
+      let ttsRate = 1;
+      let ttsPitch = 0;
+      let userPinnedTts = false;
       let history = [];
       let stream = null;
       let audioCtx = null;
       let sourceNode = null;
       let processorNode = null;
       let sinkGain = null;
+      let keepAliveOsc = null;
+      let keepAliveGain = null;
       let sampleRate = 16000;
+      let sttAbort = null;
       let turnAbort = null;
       let ttsAbort = null;
       let callAbort = null;
       let prepareTimer = null;
+      let continuationTimer = null;
+      let pendingUtterancePrefix = '';
+      let pendingHoldCount = 0;
       let disposed = false;
       let activeAudio = null;
       let stopActiveAudio = null;
@@ -2158,7 +2265,7 @@ window.__ModuleLoader__.load({
       let ttsInflight = 0;
       const MAX_TTS_INFLIGHT = 2;
       let drainingSeq = 0;
-      let playbackSeq = 0;
+      let playbackSeq = 1;
       let utteranceSeq = 0;
       let connectSeq = 0;
 
@@ -2171,7 +2278,9 @@ window.__ModuleLoader__.load({
       let silenceMs = 0;
       let bargeMs = 0;
       let lastLevelEmit = 0;
-      const PRE_ROLL_MAX = 4;
+      const PRE_ROLL_MAX = 5;
+      const callbackBundles = new Map();
+      let deferredCallbacks = [];
 
       const getFetch = () => env.fetch ?? fetch;
       const liveFetchJson = async (path, body, signal) => {
@@ -2215,18 +2324,29 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const clearPendingContinuation = () => {
+        if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
+        pendingUtterancePrefix = '';
+        pendingHoldCount = 0;
+      };
+
       const cancelTurn = () => {
+        if (sttAbort) { try { sttAbort.abort(); } catch {} sttAbort = null; }
         if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
         if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        clearPendingContinuation();
         stopAudioPlayback();
       };
 
       const releaseCapture = () => {
+        clearPendingContinuation();
         if (prepareTimer) { clearTimeout(prepareTimer); prepareTimer = null; }
         if (processorNode) {
           try { processorNode.onaudioprocess = null; processorNode.disconnect(); } catch {}
           processorNode = null;
         }
+        if (keepAliveOsc) { try { keepAliveOsc.stop?.(); keepAliveOsc.disconnect?.(); } catch {} keepAliveOsc = null; }
+        if (keepAliveGain) { try { keepAliveGain.disconnect?.(); } catch {} keepAliveGain = null; }
         if (sourceNode) { try { sourceNode.disconnect(); } catch {} sourceNode = null; }
         if (sinkGain) { try { sinkGain.disconnect(); } catch {} sinkGain = null; }
         if (stream) {
@@ -2244,8 +2364,51 @@ window.__ModuleLoader__.load({
         pttRecording = false;
       };
 
-      const playBlob = (blob, seq) => new Promise(resolve => {
-        if (disposed || seq !== playbackSeq) { resolve(); return; }
+      const predecodeAudioBlob = blob => {
+        if (!blob) return Promise.resolve(null);
+        if (audioCtx && typeof audioCtx.decodeAudioData === 'function' && typeof audioCtx.createBufferSource === 'function' && typeof blob.arrayBuffer === 'function') {
+          return blob.arrayBuffer()
+            .then(ab => audioCtx.decodeAudioData(ab.slice(0)))
+            .then(audioBuffer => ({ blob, audioBuffer }))
+            .catch(() => blob);
+        }
+        return Promise.resolve(blob);
+      };
+
+      const playBlob = (item, seq, opts = {}) => new Promise(resolve => {
+        if (disposed || seq !== playbackSeq || !item) { resolve(); return; }
+        if (item.audioBuffer && audioCtx && typeof audioCtx.createBufferSource === 'function') {
+          let done = false;
+          let source = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (stopActiveAudio === abortBufferPlayback) stopActiveAudio = null;
+            resolve();
+          };
+          const abortBufferPlayback = () => {
+            try { source?.stop?.(); } catch {}
+            try { source?.disconnect?.(); } catch {}
+            finish();
+          };
+          try {
+            if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+              void audioCtx.resume().catch(() => {});
+            }
+            const targetBuffer = opts.leadIn
+              ? mvPrependLeadInBuffer(audioCtx, item.audioBuffer, 0.24)
+              : item.audioBuffer;
+            source = audioCtx.createBufferSource();
+            source.buffer = targetBuffer;
+            source.onended = finish;
+            source.connect(audioCtx.destination);
+            stopActiveAudio = abortBufferPlayback;
+            const startAt = typeof audioCtx.currentTime === 'number' ? audioCtx.currentTime + 0.02 : 0;
+            source.start(startAt);
+          } catch { finish(); }
+          return;
+        }
+        const blob = item.blob || item;
         const AudioCtor = getAudioCtor();
         const urlApi = getUrlApi();
         if (!AudioCtor || typeof urlApi?.createObjectURL !== 'function') { resolve(); return; }
@@ -2279,14 +2442,17 @@ window.__ModuleLoader__.load({
       const drainPlayQueue = async seq => {
         if (drainingSeq === seq) return;
         drainingSeq = seq;
+        let burstStarted = phase === 'speaking';
         try {
           while (!disposed && seq === playbackSeq && playQueue.length > 0) {
             const job = playQueue.shift();
             const blob = await job;
             if (disposed || seq !== playbackSeq) break;
             if (blob) {
+              const needLeadIn = !burstStarted;
+              burstStarted = true;
               setPhase('speaking');
-              await playBlob(blob, seq);
+              await playBlob(blob, seq, { leadIn: needLeadIn });
             }
           }
         } finally {
@@ -2310,12 +2476,14 @@ window.__ModuleLoader__.load({
               const response = await mvVoiceAuthFetch('marshal/voice/tts', {
                 provider: ttsProvider,
                 voice: ttsVoice || undefined,
+                ...(ttsRate !== 1 ? { rate: ttsRate } : {}),
+                ...(ttsPitch !== 0 ? { pitch: ttsPitch } : {}),
                 text: item.sentence,
               }, item.signal, getFetch());
               if (!response.ok || item.signal.aborted || item.seq !== playbackSeq) return null;
               const fallback = response.headers?.get?.('x-marshal-tts-fallback');
               if (fallback) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
-              return await response.blob();
+              return await predecodeAudioBlob(await response.blob());
             } catch {
               return null;
             }
@@ -2338,51 +2506,292 @@ window.__ModuleLoader__.load({
         void drainPlayQueue(seq);
       };
 
+      const getCallbackBundle = taskId => {
+        const key = String(taskId || 'default');
+        let bundle = callbackBundles.get(key);
+        if (!bundle) {
+          bundle = {
+            taskId: key,
+            slots: new Map(),
+            textParts: new Map(),
+            sawServerAudio: false,
+            deferred: false,
+            fullText: '',
+            done: false,
+          };
+          callbackBundles.set(key, bundle);
+        }
+        return bundle;
+      };
+
+      const ensureCallbackSlot = (bundle, idx) => {
+        let slot = bundle.slots.get(idx);
+        if (!slot) {
+          let resolve;
+          const promise = new Promise(r => { resolve = r; });
+          slot = { promise, resolve, settled: false, enqueued: false, text: '' };
+          bundle.slots.set(idx, slot);
+        }
+        return slot;
+      };
+
+      const orderedBundleText = bundle => [...bundle.textParts.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(entry => entry[1])
+        .join('');
+
+      const isUserSpeakingOrMidSentence = () => Boolean(inSpeech || pttRecording || sttAbort || turnAbort || pendingUtterancePrefix);
+
+      const flushDeferredCallbacks = () => {
+        if (disposed || localFallback || isUserSpeakingOrMidSentence()) return;
+        while (deferredCallbacks.length > 0) {
+          const bundle = deferredCallbacks.shift();
+          const text = (bundle.fullText || orderedBundleText(bundle)).trim();
+          if (text) {
+            emitUpdateTranscript('agent-cb-' + bundle.taskId, text, activeAgent?.name || '智能体');
+            history = [...history.slice(-10), { role: 'assistant', text }];
+          }
+          const curSeq = playbackSeq;
+          const orderedSlots = [...bundle.slots.entries()].sort((a, b) => a[0] - b[0]);
+          for (const [, slot] of orderedSlots) {
+            if (!slot.enqueued) {
+              slot.enqueued = true;
+              playQueue.push(slot.promise);
+            }
+          }
+          if (orderedSlots.length > 0) void drainPlayQueue(curSeq);
+        }
+      };
+
+      const startVoiceEventsLoop = (agentKey, loopSignal) => {
+        if (!agentKey || !loopSignal) return;
+        const delays = [800, 2000, 4000];
+        let retry = 0;
+        void (async () => {
+          while (!disposed && !loopSignal.aborted) {
+            try {
+              const res = await mvVoiceAuthFetch(
+                'marshal/voice/events?' + new URLSearchParams({ agentKey }),
+                undefined,
+                loopSignal,
+                getFetch(),
+              );
+              if (loopSignal.aborted || disposed) return;
+              if (res.ok && res.body) {
+                retry = 0;
+                for await (const { event, data } of mvReadSseEvents(res, loopSignal)) {
+                  if (loopSignal.aborted || disposed) return;
+                  if (event === 'task-status' && data && typeof data === 'object') {
+                    emitState({ bgTask: data });
+                  } else if (event === 'callback-sentence' && typeof data?.text === 'string') {
+                    const bundle = getCallbackBundle(data.taskId);
+                    const idx = typeof data.index === 'number' ? data.index : bundle.textParts.size;
+                    bundle.textParts.set(idx, data.text);
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    slot.text = data.text;
+                    const userBusy = isUserSpeakingOrMidSentence();
+                    if (userBusy || bundle.deferred) {
+                      bundle.deferred = true;
+                    } else {
+                      const preview = orderedBundleText(bundle);
+                      if (preview) emitUpdateTranscript('agent-cb-' + bundle.taskId, preview, activeAgent?.name || '智能体');
+                      if (!slot.enqueued) {
+                        slot.enqueued = true;
+                        playQueue.push(slot.promise);
+                        void drainPlayQueue(playbackSeq);
+                      }
+                    }
+                  } else if (event === 'callback-audio') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.sawServerAudio = true;
+                    if (data?.fallbackFrom) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
+                    const idx = typeof data?.index === 'number' ? data.index : 0;
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    if (!slot.settled) {
+                      slot.settled = true;
+                      const rawBlob = typeof data?.audioBase64 === 'string' && data.audioBase64
+                        ? mvBase64ToBlob(data.audioBase64, data.mime || 'audio/mpeg')
+                        : null;
+                      slot.resolve(predecodeAudioBlob(rawBlob));
+                    }
+                    if (!bundle.deferred && !isUserSpeakingOrMidSentence() && !slot.enqueued) {
+                      slot.enqueued = true;
+                      playQueue.push(slot.promise);
+                      void drainPlayQueue(playbackSeq);
+                    }
+                  } else if (event === 'callback-audio-error') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.sawServerAudio = true;
+                    const idx = typeof data?.index === 'number' ? data.index : 0;
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+                  } else if (event === 'callback-done') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.done = true;
+                    bundle.fullText = (typeof data?.text === 'string' && data.text.trim())
+                      ? data.text.trim()
+                      : orderedBundleText(bundle).trim();
+                    for (const slot of bundle.slots.values()) {
+                      if (!slot.settled) {
+                        slot.settled = true;
+                        if (!bundle.sawServerAudio && slot.text && callAbort && !callAbort.signal.aborted) {
+                          pendingTts.push({ sentence: slot.text, seq: playbackSeq, signal: callAbort.signal, resolve: slot.resolve });
+                          pumpTtsQueue();
+                        } else {
+                          slot.resolve(null);
+                        }
+                      }
+                    }
+                    if (bundle.deferred) {
+                      deferredCallbacks.push(bundle);
+                      flushDeferredCallbacks();
+                    } else if (bundle.fullText) {
+                      emitUpdateTranscript('agent-cb-' + bundle.taskId, bundle.fullText, activeAgent?.name || '智能体');
+                      history = [...history.slice(-10), { role: 'assistant', text: bundle.fullText }];
+                    }
+                  }
+                }
+              } else if (res.status === 403 || res.status === 404) {
+                return;
+              }
+            } catch {
+              if (loopSignal.aborted || disposed) return;
+            }
+            if (loopSignal.aborted || disposed) return;
+            const wait = delays[Math.min(retry++, delays.length - 1)];
+            await new Promise(resolve => {
+              const t = setTimeout(resolve, wait);
+              loopSignal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+          }
+        })();
+      };
+
       const processUtterance = async wavBytes => {
         if (disposed || localFallback || !wavBytes || wavBytes.length <= 44) return;
+        if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
+        if (sttAbort) { try { sttAbort.abort(); } catch {} sttAbort = null; }
+        if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
+        if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        stopAudioPlayback();
         const myUtterance = ++utteranceSeq;
-        cancelTurn();
-        const mySeq = playbackSeq;
-        const ctrl = new AbortController();
-        const myTtsAbort = new AbortController();
-        turnAbort = ctrl;
-        ttsAbort = myTtsAbort;
-        setPhase('transcribing');
-        emitState({ message: '' });
+        const sttCtrl = new AbortController();
+        sttAbort = sttCtrl;
+        if (!inSpeech) setPhase('transcribing');
         let recognized = '';
         try {
           const sttRes = await liveFetchJson('marshal/voice/transcribe', {
             audioBase64: mvBytesToBase64(wavBytes),
             language: 'auto',
-          }, ctrl.signal);
+            ttsProvider,
+          }, sttCtrl.signal);
           recognized = typeof sttRes?.text === 'string' ? sttRes.text.trim() : '';
         } catch (error) {
-          if (ctrl.signal.aborted || disposed) return;
+          if (sttAbort === sttCtrl) sttAbort = null;
+          if (sttCtrl.signal.aborted || disposed) return;
           if (error?.code === 'stt-not-ready') {
             emitState({ sttNeedsPrepare: true, message: 'SenseVoice 模型尚未就绪，请先点击「准备本地语音识别模型」。' });
           } else {
             emitState({ message: error?.message || '语音识别失败，请重试。' });
           }
-          if (turnAbort === ctrl) turnAbort = null;
           setPhase(mode === 'ptt' ? 'ptt' : 'listening');
           return;
         }
-        if (ctrl.signal.aborted || disposed || myUtterance !== utteranceSeq) return;
+        if (sttAbort === sttCtrl) sttAbort = null;
+        if (sttCtrl.signal.aborted || disposed || myUtterance !== utteranceSeq) return;
         if (!recognized) {
-          if (turnAbort === ctrl) turnAbort = null;
+          if (pendingUtterancePrefix && !inSpeech && mode === 'vad') {
+            continuationTimer = setTimeout(() => {
+              continuationTimer = null;
+              if (disposed || inSpeech || pttRecording) return;
+              const flushed = pendingUtterancePrefix;
+              pendingUtterancePrefix = '';
+              pendingHoldCount = 0;
+              if (flushed) void submitVoiceTurnText(flushed, ++utteranceSeq);
+            }, 500);
+          } else {
+            flushDeferredCallbacks();
+          }
           setPhase(mode === 'ptt' ? 'ptt' : 'listening');
           return;
         }
 
+        const combined = pendingUtterancePrefix
+          ? (mvStripTrailingPunct(pendingUtterancePrefix) + ' ' + recognized).trim()
+          : recognized;
+
+        if (mode === 'vad' && inSpeech) {
+          pendingUtterancePrefix = mvStripTrailingPunct(combined);
+          setPhase('listening');
+          emitState({ message: '正在听您继续说完…' });
+          return;
+        }
+
+        if (mode === 'vad' && pendingHoldCount < 2 && mvIsIncompleteUtterance(combined)) {
+          pendingUtterancePrefix = mvStripTrailingPunct(combined);
+          pendingHoldCount += 1;
+          setPhase('listening');
+          emitState({ message: '等待您说完：「' + pendingUtterancePrefix.slice(-18) + '…」' });
+          continuationTimer = setTimeout(() => {
+            continuationTimer = null;
+            if (disposed || inSpeech || pttRecording) return;
+            const flushed = pendingUtterancePrefix;
+            pendingUtterancePrefix = '';
+            pendingHoldCount = 0;
+            if (flushed) void submitVoiceTurnText(flushed, ++utteranceSeq);
+          }, 1150);
+          return;
+        }
+
+        pendingUtterancePrefix = '';
+        pendingHoldCount = 0;
+        await submitVoiceTurnText(combined, myUtterance);
+      };
+      const submitVoiceTurnText = async (recognized, myUtterance) => {
+        if (disposed || localFallback || !recognized) return;
+        if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
+        if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        stopAudioPlayback();
+        const mySeq = playbackSeq;
+        const ctrl = new AbortController();
+        const myTtsAbort = new AbortController();
+        turnAbort = ctrl;
+        ttsAbort = myTtsAbort;
+        emitState({ message: '' });
         emitTranscript({ speaker: '我', text: recognized });
         setPhase('thinking');
         const replyLineId = 'agent-turn-' + myUtterance;
         let replyText = '';
+        const inlineSlots = new Map();
+        let nextSentenceIdx = 0;
+        let sawServerAudio = false;
+        const ensureInlineSlot = idx => {
+          let slot = inlineSlots.get(idx);
+          if (!slot) {
+            let resolve;
+            const promise = new Promise(r => { resolve = r; });
+            slot = { promise, resolve, settled: false, enqueued: false, text: '' };
+            inlineSlots.set(idx, slot);
+          }
+          return slot;
+        };
+        const abortSlots = () => {
+          for (const slot of inlineSlots.values()) {
+            if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+          }
+        };
+        myTtsAbort.signal.addEventListener('abort', abortSlots, { once: true });
+
         try {
           const response = await mvVoiceAuthFetch('marshal/voice/turn', {
             agentKey: activeAgent.agentKey,
             text: recognized,
             history: history.slice(-12),
+            inlineTts: true,
+            ttsProvider,
+            ...(ttsVoice ? { ttsVoice } : {}),
+            ...(ttsRate !== 1 ? { ttsRate } : {}),
+            ...(ttsPitch !== 0 ? { ttsPitch } : {}),
             ...(activeTicketId ? { targetTicketId: activeTicketId } : {}),
           }, ctrl.signal, getFetch());
           if (!response.ok) {
@@ -2395,7 +2804,39 @@ window.__ModuleLoader__.load({
               replyText += data.text;
               emitUpdateTranscript(replyLineId, replyText, activeAgent.name);
             } else if (event === 'sentence' && typeof data?.text === 'string') {
-              enqueueTtsSentence(data.text, mySeq, myTtsAbort.signal);
+              const idx = typeof data.index === 'number' ? data.index : nextSentenceIdx++;
+              if (idx >= nextSentenceIdx) nextSentenceIdx = idx + 1;
+              const slot = ensureInlineSlot(idx);
+              slot.text = data.text;
+              if (!slot.enqueued) {
+                slot.enqueued = true;
+                playQueue.push(slot.promise);
+                void drainPlayQueue(mySeq);
+              }
+            } else if (event === 'audio') {
+              sawServerAudio = true;
+              if (data?.fallbackFrom) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
+              const idx = typeof data?.index === 'number' ? data.index : 0;
+              const slot = ensureInlineSlot(idx);
+              if (!slot.settled) {
+                slot.settled = true;
+                const rawBlob = typeof data?.audioBase64 === 'string' && data.audioBase64
+                  ? mvBase64ToBlob(data.audioBase64, data.mime || 'audio/mpeg')
+                  : null;
+                slot.resolve(predecodeAudioBlob(rawBlob));
+              }
+              if (!slot.enqueued) {
+                slot.enqueued = true;
+                playQueue.push(slot.promise);
+                void drainPlayQueue(mySeq);
+              }
+            } else if (event === 'audio-error') {
+              sawServerAudio = true;
+              const idx = typeof data?.index === 'number' ? data.index : 0;
+              const slot = ensureInlineSlot(idx);
+              if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+            } else if (event === 'task-status' && data && typeof data === 'object') {
+              emitState({ bgTask: data });
             } else if (event === 'error') {
               emitState({ message: data?.message || '语音对话异常，请重试。' });
             }
@@ -2408,7 +2849,19 @@ window.__ModuleLoader__.load({
             emitState({ message: error?.message || '对话流中断，请重试。' });
           }
         } finally {
+          for (const slot of inlineSlots.values()) {
+            if (!slot.settled) {
+              slot.settled = true;
+              if (!sawServerAudio && !ctrl.signal.aborted && !disposed && mySeq === playbackSeq && slot.text) {
+                pendingTts.push({ sentence: slot.text, seq: mySeq, signal: myTtsAbort.signal, resolve: slot.resolve });
+                pumpTtsQueue();
+              } else {
+                slot.resolve(null);
+              }
+            }
+          }
           if (turnAbort === ctrl) turnAbort = null;
+          flushDeferredCallbacks();
           if (!disposed && drainingSeq !== mySeq && playQueue.length === 0 && mySeq === playbackSeq) {
             setPhase(localFallback ? 'notes' : (mode === 'ptt' ? 'ptt' : 'listening'));
           }
@@ -2467,9 +2920,10 @@ window.__ModuleLoader__.load({
           }
           return;
         }
-        if (phase === 'transcribing') return;
-        if (rms >= threshold) {
+        const activeSpeechThreshold = inSpeech ? 0.014 : threshold;
+        if (rms >= activeSpeechThreshold) {
           if (!inSpeech) {
+            if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
             inSpeech = true;
             speechChunks = preRoll.slice();
             preRoll = [];
@@ -2490,7 +2944,7 @@ window.__ModuleLoader__.load({
           speechChunks.push(copy);
           silenceMs += frameMs;
           captureMs += frameMs;
-          if (silenceMs >= 700 || captureMs >= 28_000) {
+          if (silenceMs >= 720 || captureMs >= 28_000) {
             const wav = speechMs >= 240 ? mvEncodePcm16Wav(speechChunks, sampleRate) : null;
             inSpeech = false; speechChunks = []; speechMs = 0; captureMs = 0; silenceMs = 0;
             if (wav) void processUtterance(wav);
@@ -2509,7 +2963,16 @@ window.__ModuleLoader__.load({
           const providers = caps?.tts?.providers ?? [];
           const defaultTts = caps?.tts?.defaultProvider || 'edge';
           const defaultVoice = caps?.tts?.defaultVoice || '';
-          const resolvedProvider = providers.some(p => p.id === ttsProvider) ? ttsProvider : defaultTts;
+          const savedProfile = !userPinnedTts
+            ? (activeAgent?.voiceProfile || caps?.agentProfiles?.[activeAgent?.agentId] || caps?.agentProfiles?.[activeAgent?.agentKey])
+            : null;
+          if (savedProfile) {
+            if (savedProfile.provider && providers.some(p => p.id === savedProfile.provider && p.ready)) ttsProvider = savedProfile.provider;
+            if (savedProfile.voice) ttsVoice = savedProfile.voice;
+            if (savedProfile.rate !== undefined) ttsRate = Number(savedProfile.rate) || 1;
+            if (savedProfile.pitch !== undefined) ttsPitch = Number(savedProfile.pitch) || 0;
+          }
+          const resolvedProvider = providers.some(p => p.id === ttsProvider && p.ready) ? ttsProvider : defaultTts;
           if (resolvedProvider !== ttsProvider) {
             ttsProvider = resolvedProvider;
             ttsVoice = resolvedProvider === defaultTts ? defaultVoice : '';
@@ -2522,6 +2985,8 @@ window.__ModuleLoader__.load({
             preparingStt: mvIsSttPreparing(stt),
             ttsProvider: resolvedProvider,
             ttsVoice,
+            ttsRate,
+            ttsPitch,
           });
           return caps;
         } catch {
@@ -2563,7 +3028,15 @@ window.__ModuleLoader__.load({
           mode = 'vad';
           pttRecording = false;
           localFallback = false;
+          userPinnedTts = false;
+          ttsProvider = agent?.voiceProfile?.provider || 'edge';
+          ttsVoice = agent?.voiceProfile?.voice || '';
+          ttsRate = agent?.voiceProfile?.rate ?? 1;
+          ttsPitch = agent?.voiceProfile?.pitch ?? 0;
           history = [];
+          callbackBundles.clear();
+          deferredCallbacks = [];
+          emitState({ bgTask: null });
           const caps = await refreshCapabilities(signal);
           signal.throwIfAborted();
           if (myConnect !== connectSeq || disposed) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -2581,6 +3054,15 @@ window.__ModuleLoader__.load({
             localFallback = true;
             emitState({ fallbackLocal: true, phase: 'notes', message: '当前环境不支持麦克风采集，已切换本地笔记模式。' });
             return;
+          }
+          if (caps?.warmupSupported) {
+            void liveFetchJson('marshal/voice/warmup', {
+              agentKey: agent?.agentKey,
+              provider: ttsProvider,
+            }, callAbort.signal).catch(() => {});
+          }
+          if (caps?.voiceEventsSupported && agent?.agentKey) {
+            startVoiceEventsLoop(agent.agentKey, callAbort.signal);
           }
           let micStream = null;
           let localCtx = null;
@@ -2613,8 +3095,27 @@ window.__ModuleLoader__.load({
             localSource.connect(localProcessor);
             localProcessor.connect(localSink);
             localSink.connect(localCtx.destination);
+            let localOsc = null;
+            let localOscGain = null;
+            if (typeof localCtx.createOscillator === 'function' && typeof localCtx.createGain === 'function') {
+              try {
+                localOsc = localCtx.createOscillator();
+                localOscGain = localCtx.createGain();
+                localOsc.type = 'sine';
+                if (localOsc.frequency) localOsc.frequency.value = 24;
+                localOscGain.gain.value = 0.00004;
+                localOsc.connect(localOscGain);
+                localOscGain.connect(localCtx.destination);
+                localOsc.start?.(0);
+              } catch {
+                localOsc = null;
+                localOscGain = null;
+              }
+            }
             if (typeof localCtx.resume === 'function') { try { await localCtx.resume(); } catch {} }
             if (signal.aborted || disposed || myConnect !== connectSeq) {
+              try { localOsc?.stop?.(); localOsc?.disconnect?.(); } catch {}
+              try { localOscGain?.disconnect?.(); } catch {}
               try { localProcessor.onaudioprocess = null; localProcessor.disconnect(); } catch {}
               try { localSource.disconnect(); } catch {}
               try { localSink.disconnect(); } catch {}
@@ -2628,6 +3129,8 @@ window.__ModuleLoader__.load({
             sourceNode = localSource;
             processorNode = localProcessor;
             sinkGain = localSink;
+            keepAliveOsc = localOsc;
+            keepAliveGain = localOscGain;
             micStream = null;
             localCtx = null;
             setPhase('listening');
@@ -2648,6 +3151,7 @@ window.__ModuleLoader__.load({
             }
           }
           if (muted) {
+            clearPendingContinuation();
             const wasPttRecording = pttRecording;
             inSpeech = false; speechChunks = []; preRoll = [];
             speechMs = 0; captureMs = 0; silenceMs = 0; bargeMs = 0; pttRecording = false;
@@ -2656,6 +3160,7 @@ window.__ModuleLoader__.load({
           }
         },
         setMode(nextMode) {
+          clearPendingContinuation();
           mode = nextMode;
           inSpeech = false; speechChunks = []; speechMs = 0; captureMs = 0; silenceMs = 0; pttRecording = false;
           if (phase !== 'speaking' && phase !== 'thinking' && phase !== 'transcribing') {
@@ -2682,11 +3187,50 @@ window.__ModuleLoader__.load({
             else setPhase('ptt');
           }
         },
-        setTts({ provider, voice }) {
+        setTts({ provider, voice, rate, pitch, persist }) {
+          userPinnedTts = true;
           const changed = Boolean(provider && provider !== ttsProvider);
           if (provider) ttsProvider = provider;
           if (voice !== undefined) ttsVoice = voice;
           else if (changed) ttsVoice = '';
+          if (rate !== undefined) ttsRate = Number(rate) || 1;
+          if (pitch !== undefined) ttsPitch = Number(pitch) || 0;
+          if (persist && activeAgent?.agentKey && callAbort && !callAbort.signal.aborted) {
+            void liveFetchJson('marshal/voice/agent-profile', {
+              agentKey: activeAgent.agentKey,
+              provider: ttsProvider,
+              voice: ttsVoice,
+              rate: ttsRate,
+              pitch: ttsPitch,
+            }, callAbort.signal).catch(() => {});
+          }
+        },
+        async previewVoice(sampleText) {
+          if (disposed || !callAbort || callAbort.signal.aborted) return;
+          const mySeq = ++playbackSeq;
+          stopAudioPlayback();
+          playQueue = [];
+          const previewLine = sampleText || ('你好，我是' + (activeAgent?.name || '智能体') + '，当前音色已就绪。');
+          try {
+            const response = await mvVoiceAuthFetch('marshal/voice/tts', {
+              provider: ttsProvider,
+              voice: ttsVoice || undefined,
+              ...(ttsRate !== 1 ? { rate: ttsRate } : {}),
+              ...(ttsPitch !== 0 ? { pitch: ttsPitch } : {}),
+              text: previewLine,
+            }, callAbort.signal, getFetch());
+            if (!response.ok || disposed || mySeq !== playbackSeq) return;
+            const decoded = await predecodeAudioBlob(await response.blob());
+            if (decoded && !disposed && mySeq === playbackSeq) {
+              setPhase('speaking');
+              await playBlob(decoded, mySeq, { leadIn: true });
+              if (!disposed && mySeq === playbackSeq && !turnAbort) {
+                setPhase(localFallback ? 'notes' : (mode === 'ptt' ? 'ptt' : 'listening'));
+              }
+            }
+          } catch {
+            emitState({ message: '音色试听失败，请检查当前语音引擎配置。' });
+          }
         },
         interrupt() {
           cancelTurn();
@@ -2752,6 +3296,8 @@ window.__ModuleLoader__.load({
           cancelTurn();
           releaseCapture();
           history = [];
+          callbackBundles.clear();
+          deferredCallbacks = [];
         },
       });
     }
@@ -2836,7 +3382,7 @@ window.__ModuleLoader__.load({
         h(MvButton, { icon: call.expanded ? 'down' : 'phone', label: label, className: 'mv-capsule',
           'aria-expanded': call.expanded, 'aria-controls': call.expanded ? 'marshal-voice-detail' : undefined,
           onClick: () => voice.setExpanded(!call.expanded) },
-          (phaseLabel || label) + ' · ' + call.agent.name, h(MvVoiceTimer, { call })),
+          (phaseLabel || label) + (call.bgTask?.status === 'running' ? ' · 办差中' : '') + ' · ' + call.agent.name, h(MvVoiceTimer, { call })),
         call.expanded && (summary ? h(MarshalVoiceSummaryCard, { voice, call, guidanceRuntime })
           : h('section', { id: 'marshal-voice-detail', className: 'mv-voice-panel mv-stack', role: 'region', 'aria-label': '语音小会话' },
             h('div', { className: 'mv-line' },
@@ -2845,6 +3391,17 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'mv-muted', role: 'status' }, phaseLabel ? label + ' · ' + phaseLabel : label))),
             !isLocal && call.status === 'active' && h('div', { className: 'mv-voice-meter', 'aria-hidden': true },
               h('div', { className: 'mv-voice-meter-fill', style: { width: Math.round((call.level || 0) * 100) + '%' } })),
+            !isLocal && call.bgTask && call.bgTask.task && h('div', {
+              className: 'mv-voice-task-bar',
+              'data-status': call.bgTask.status || 'running',
+              role: 'status',
+              'aria-live': 'polite',
+            },
+              h('div', { className: 'mv-line' },
+                h('span', { className: 'mv-voice-task-dot', 'aria-hidden': true }),
+                h('strong', null, call.bgTask.status === 'running' ? '后台办差中' : call.bgTask.status === 'failed' ? '后台执行异常' : '后台办差已完成'),
+                h('span', { className: 'mv-muted' }, call.bgTask.stepLabel || '')),
+              h('div', { className: 'mv-muted mv-voice-task-desc' }, '任务：' + call.bgTask.task)),
             !isLocal && call.sttNeedsPrepare && h('div', { className: 'mv-voice-banner' },
               h('span', null, call.preparingStt
                 ? ('正在准备 SenseVoice 语音识别模型' + (sttProgress !== null ? '（' + sttProgress + '%）' : '') + '…')
@@ -2856,15 +3413,54 @@ window.__ModuleLoader__.load({
                 onClick: () => voice.setMode('vad') }),
               h(MvButton, { className: 'mv-chip', label: '按住说话', 'aria-pressed': call.mode === 'ptt',
                 onClick: () => voice.setMode('ptt') }),
-              ttsProviders.filter(item => item.id === 'edge' || item.id === 'local' || item.id === 'system').map(item =>
+              ttsProviders.filter(item => item.id === 'edge' || item.id === 'local' || item.id === 'custom' || item.id === 'system').map(item =>
                 h(MvButton, {
                   key: item.id, className: 'mv-chip',
-                  label: item.id === 'edge' ? 'T1 神经语音' : item.id === 'local' ? 'T2 本地离线' : '系统离线',
+                  label: item.id === 'edge' ? 'T1 神经语音' : item.id === 'local' ? 'T2 本地离线' : item.id === 'custom' ? 'T3 克隆接口' : '系统离线',
                   title: item.ready ? item.label : (item.installHint || item.reason || '未就绪'),
                   disabled: !item.ready,
                   'aria-pressed': call.ttsProvider === item.id,
-                  onClick: () => voice.setTts(item.id),
+                  onClick: () => {
+                    const firstVoice = item.voices?.[0]?.id || '';
+                    voice.setTts({ provider: item.id, voice: firstVoice, persist: Boolean(call.capabilities?.warmupSupported) });
+                  },
                 }))),
+            !isLocal && call.status === 'active' && (() => {
+              const activeProv = ttsProviders.find(p => p.id === call.ttsProvider);
+              const voices = activeProv?.voices ?? [];
+              if (!voices.length) return null;
+              return h('div', { className: 'mv-voice-controls', role: 'group', 'aria-label': '音色与韵律' },
+                h('select', {
+                  'aria-label': '通话音色',
+                  className: 'mv-field',
+                  style: { width: 'auto', minWidth: 148, padding: '4px 8px', fontSize: 12 },
+                  value: call.ttsVoice || voices[0]?.id || '',
+                  onChange: event => voice.setTts({ provider: call.ttsProvider, voice: event.target.value, persist: true }),
+                }, ...voices.map(v => h('option', { key: v.id, value: v.id }, v.label || v.id))),
+                h('select', {
+                  'aria-label': '通话语速',
+                  className: 'mv-field',
+                  style: { width: 'auto', padding: '4px 6px', fontSize: 12 },
+                  value: String(call.ttsRate ?? 1),
+                  onChange: event => voice.setTts({ rate: Number(event.target.value), persist: true }),
+                },
+                  h('option', { value: '0.85' }, '0.85x 沉稳'),
+                  h('option', { value: '1' }, '1.0x 标准'),
+                  h('option', { value: '1.12' }, '1.12x 干练'),
+                  h('option', { value: '1.25' }, '1.25x 快速')),
+                call.ttsProvider !== 'system' && call.ttsProvider !== 'local' && h('select', {
+                  'aria-label': '通话音调',
+                  className: 'mv-field',
+                  style: { width: 'auto', padding: '4px 6px', fontSize: 12 },
+                  value: String(call.ttsPitch ?? 0),
+                  onChange: event => voice.setTts({ pitch: Number(event.target.value), persist: true }),
+                },
+                  h('option', { value: '-10' }, '低沉 -10Hz'),
+                  h('option', { value: '-5' }, '浑厚 -5Hz'),
+                  h('option', { value: '0' }, '原声 0Hz'),
+                  h('option', { value: '5' }, '清亮 +5Hz')),
+                h(MvButton, { className: 'mv-chip', label: '试听', onClick: () => voice.previewVoice() }));
+            })(),
             !isLocal && call.status === 'active' && call.mode === 'ptt' && h(MvButton, {
               icon: 'mic', className: 'mv-voice-ptt',
               label: call.pttActive ? '松开发送' : '按住说话（或按住空格）',
@@ -3515,10 +4111,108 @@ window.__ModuleLoader__.load({
             h(MvButton, { type: 'submit', icon: 'send', className: 'mv-guidance-action', label: busy ? '正在同步…' : '确认同步指导',
               disabled: busy || cannotSubmit }))));
     }
+    function parseDirectSseFrame(raw, onFrame) {
+      let event = 'message';
+      const dataLines = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || line.startsWith(':')) continue;
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') dataLines.push(value);
+      }
+      if (event !== 'frame' || !dataLines.length) return;
+      try { onFrame(JSON.parse(dataLines.join('\n'))); } catch { /* ignore malformed frame */ }
+    }
+
+    function streamDirectSessionFrames(sessionId, signal, onFrame, onReconnected) {
+      const delays = [1000, 2000, 5000];
+      let retry = 0;
+      let timer;
+      let refreshedOnce = false;
+      let rejectedProof;
+      let everConnected = false;
+
+      const clearTimer = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+      signal.addEventListener('abort', clearTimer, { once: true });
+
+      const loop = async () => {
+        while (!signal.aborted) {
+          let openedAt;
+          try {
+            const proof = rejectedProof !== undefined
+              ? await ensureMemorySession(rejectedProof, signal)
+              : (nativeMemory ? await ensureMemorySession(undefined, signal) : (memoryProof() ?? await ensureMemorySession(undefined, signal)));
+            rejectedProof = undefined;
+            if (signal.aborted) return;
+            const url = new URL('marshal/agents/direct-session/stream?' + new URLSearchParams({ sessionId }), document.baseURI);
+            const response = await fetch(url, {
+              headers: {
+                accept: 'text/event-stream',
+                ...(typeof proof === 'string' ? { 'x-marshal-csrf': proof } : proof),
+              },
+              credentials: 'same-origin',
+              signal,
+            });
+            if (signal.aborted) { void response.body?.cancel().catch(() => {}); return; }
+            if (!response.ok) {
+              void response.body?.cancel().catch(() => {});
+              if (marshalAuthDenied(response.status) && !refreshedOnce) {
+                refreshedOnce = true;
+                rejectedProof = proof;
+                if (nativeMemory && desktopMemorySession === proof) desktopMemorySession = undefined;
+                continue;
+              }
+              if (marshalAuthDenied(response.status)) return;
+            } else if (response.body) {
+              refreshedOnce = false;
+              openedAt = Date.now();
+              if (everConnected) onReconnected?.();
+              everConnected = true;
+              const reader = response.body.getReader();
+              const decoder = new TextDecoder();
+              let buffer = '';
+              try {
+                while (!signal.aborted) {
+                  const { value, done } = await reader.read();
+                  if (done || signal.aborted) break;
+                  buffer += decoder.decode(value, { stream: true });
+                  const chunks = buffer.split(/\r?\n\r?\n/);
+                  buffer = chunks.pop();
+                  for (const chunk of chunks) {
+                    if (signal.aborted) break;
+                    parseDirectSseFrame(chunk, onFrame);
+                  }
+                  if (buffer.length > 1_048_576) break;
+                }
+              } finally {
+                void reader.cancel().catch(() => {});
+                reader.releaseLock();
+              }
+            }
+          } catch (err) {
+            if (signal.aborted || marshalAuthDenied(err?.status)) return;
+          }
+          if (signal.aborted) return;
+          if (openedAt !== undefined && Date.now() - openedAt >= 30_000) retry = 0;
+          const wait = delays[Math.min(retry++, delays.length - 1)];
+          await new Promise(resolve => {
+            timer = setTimeout(() => { timer = undefined; resolve(); }, wait);
+            signal.addEventListener('abort', resolve, { once: true });
+          });
+        }
+      };
+
+      void loop();
+    }
+
     function MarshalAgentEmbeddedPane({ agent, initialSessionId = '', marshalContext, SessionProvider, renderSlot,
       openSession, onStartVoice, onOpenMemory, onShowHistory, historyItems = [] }) {
       const [sessionInfo, setSessionInfo] = React.useState(null);
       const [binding, setBinding] = React.useState(null);
+      const [isNativeDirect, setIsNativeDirect] = React.useState(false);
       const [loading, setLoading] = React.useState(true);
       const [error, setError] = React.useState('');
       const [catalog, setCatalog] = React.useState(null);
@@ -3543,6 +4237,9 @@ window.__ModuleLoader__.load({
             ...(opts.forceNew ? { forceNew: true } : {}),
           }, true);
           const chosenId = opts.overrideSessionId || opened?.mainSession?.id || opened?.mainSession?.sessionId;
+          if (opened?.created && typeof marshalContext?.sessions?.refresh === 'function') {
+            void Promise.resolve(marshalContext.sessions.refresh()).catch(() => {});
+          }
           setSessionInfo({
             sessionId: chosenId,
             isPrimary: Boolean(opened?.agent?.isPrimary ?? agent?.isPrimary),
@@ -3563,32 +4260,68 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const sid = sessionInfo?.sessionId;
         if (!sid || typeof marshalContext?.sessions?.retainAgentScope !== 'function') return undefined;
+        // Bind directly to the real local DSH session when available so native
+        // file/image upload (+ menu, drag-drop, clipboard paste), attachment
+        // rendering, slash commands, and composer model controls all work.
+        let directRef = null;
+        try {
+          const candidate = marshalContext.sessions.retainAgentScope(sid);
+          if (typeof candidate?.binding?.session?.open === 'function') {
+            directRef = candidate;
+          } else {
+            candidate?.release?.();
+          }
+        } catch { /* fall back to synthetic bridge */ }
+        if (directRef) {
+          setIsNativeDirect(true);
+          setBinding(directRef);
+          void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          return () => {
+            try { directRef.release?.(); } catch {}
+            setBinding(null);
+            setIsNativeDirect(false);
+          };
+        }
+        setIsNativeDirect(false);
         let disposed = false;
-        let es;
+        let historyFrames = [];
+        let liveFrames = [];
+        let turnOpen = false;
+        let promptEpoch = 0;
+        let promptPending = false;
         const abort = new AbortController();
         const target = { deviceId: 'local', agent: 'dsh', sessionId: sid };
         let bridge;
         try {
           bridge = createSessionBridge(marshalContext, target, async (op, args) => {
             if (op === 'prompt') {
-              const sel = selectionRef.current;
-              const options = (sel.model || sel.reasoning) ? {
-                ...(sel.model ? { model: sel.model } : {}),
-                ...(sel.reasoning ? { reasoning: sel.reasoning } : {}),
-              } : undefined;
-              const res = await fetchJson('marshal/agents/direct-session/prompt', {
-                sessionId: sid,
-                text: args.text,
-                requestId: args.requestId,
-                ...(options ? { options } : {}),
-              }, true);
-              return { ok: Boolean(res?.ok), status: res?.status || 'accepted' };
+              promptEpoch += 1;
+              promptPending = true;
+              try {
+                const sel = selectionRef.current;
+                const options = (sel.model || sel.reasoning) ? {
+                  ...(sel.model ? { model: sel.model } : {}),
+                  ...(sel.reasoning ? { reasoning: sel.reasoning } : {}),
+                } : undefined;
+                const res = await fetchJson('marshal/agents/direct-session/prompt', {
+                  sessionId: sid,
+                  text: args.text,
+                  requestId: args.requestId,
+                  ...(Array.isArray(args.images) && args.images.length ? { images: args.images } : {}),
+                  ...(options ? { options } : {}),
+                }, true);
+                return { ok: Boolean(res?.ok), status: res?.status || 'accepted' };
+              } finally {
+                promptPending = false;
+              }
             }
             if (op === 'interrupt') {
               const res = await fetchJson('marshal/agents/direct-session/interrupt', { sessionId: sid }, true);
               return { ok: Boolean(res?.ok) };
             }
             return { ok: false, code: 'unsupported' };
+          }, frame => {
+            liveFrames.push(frame);
           });
         } catch (err) {
           setError(err?.message || '初始化原生聊天桥失败');
@@ -3598,12 +4331,23 @@ window.__ModuleLoader__.load({
         setBinding(bridge.reference);
         bridge.availability(true, '');
 
-        void fetchJson('marshal/agents/direct-session/history?' + new URLSearchParams({ sessionId: sid, limit: '100' }), undefined, true, abort.signal)
-          .then(data => {
-            if (disposed) return;
-            bridge.replace(Array.isArray(data?.frames) ? data.frames : []);
-            bridge.running(Boolean(data?.running));
-          }).catch(() => {});
+        const syncHistory = async ({ reconcile = false } = {}) => {
+          const epochAtStart = promptEpoch;
+          try {
+            const data = await fetchJson('marshal/agents/direct-session/history?' + new URLSearchParams({ sessionId: sid, limit: '100' }), undefined, true, abort.signal);
+            if (disposed || abort.signal.aborted) return;
+            historyFrames = Array.isArray(data?.frames) ? data.frames : [];
+            if (reconcile && epochAtStart === promptEpoch && !promptPending && !turnOpen && !data?.running) {
+              liveFrames = [];
+              bridge.replace(historyFrames);
+            } else {
+              bridge.replace([...historyFrames, ...liveFrames]);
+            }
+            bridge.running(Boolean(data?.running || turnOpen));
+          } catch { /* keep live stream view */ }
+        };
+
+        void syncHistory();
 
         void fetchJson('marshal/agents/direct-session/controls?' + new URLSearchParams({ sessionId: sid }), undefined, true, abort.signal)
           .then(ctrl => {
@@ -3612,25 +4356,26 @@ window.__ModuleLoader__.load({
             if (ctrl.current) setSelection({ model: ctrl.current.model || '', reasoning: ctrl.current.reasoning || '' });
           }).catch(() => {});
 
-        if (typeof EventSource === 'function') {
-          try {
-            es = new EventSource(new URL('marshal/agents/direct-session/stream?' + new URLSearchParams({ sessionId: sid }), document.baseURI).href, { withCredentials: true });
-            es.addEventListener('frame', ev => {
-              if (disposed) return;
-              try {
-                const frame = JSON.parse(ev.data);
-                bridge.append(frame);
-                if (frame?.kind === 'turn.started') bridge.running(true);
-                if (frame?.kind === 'turn.completed') bridge.running(false);
-              } catch { /* ignore malformed frame */ }
-            });
-          } catch { /* EventSource optional in test env */ }
-        }
+        streamDirectSessionFrames(sid, abort.signal, frame => {
+          if (disposed) return;
+          liveFrames.push(frame);
+          bridge.append(frame);
+          if (frame?.kind === 'turn.started') {
+            turnOpen = true;
+            bridge.running(true);
+          }
+          if (frame?.kind === 'turn.completed') {
+            turnOpen = false;
+            bridge.running(false);
+            void syncHistory({ reconcile: true });
+          }
+        }, () => {
+          if (!disposed) void syncHistory({ reconcile: true });
+        });
 
         return () => {
           disposed = true;
           abort.abort();
-          try { es?.close(); } catch {}
           bridge.dispose();
           if (bridgeRef.current === bridge) bridgeRef.current = null;
           setBinding(null);
@@ -3669,7 +4414,7 @@ window.__ModuleLoader__.load({
               h('div', { style: { fontSize: 11, color: dswTheme.faint } },
                 isPrimary ? ('独立记忆 · 自动统管本机 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定任何代码工作区'))),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            catalog?.models?.length > 0 && h('select', {
+            !isNativeDirect && catalog?.models?.length > 0 && h('select', {
               'aria-label': '对话模型',
               value: selection.model,
               style: { ...uiInput, width: 'auto', maxWidth: 210, padding: '4px 8px', fontSize: 12 },
@@ -3677,7 +4422,7 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: '' }, '默认模型' + (catalog.current?.model ? ' (' + catalog.current.model.split('/').pop() + ')' : '')),
               ...catalog.models.map(m => h('option', { key: m.id, value: m.id }, m.label))),
-            selectedModel?.efforts?.length > 0 && h('select', {
+            !isNativeDirect && selectedModel?.efforts?.length > 0 && h('select', {
               'aria-label': '推理强度',
               value: selection.reasoning,
               style: { ...uiInput, width: 'auto', padding: '4px 8px', fontSize: 12 },
@@ -3700,7 +4445,7 @@ window.__ModuleLoader__.load({
             loading && !binding
               ? h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '正在连接 ' + (agent?.name || '智能体') + '…')
               : binding && SessionProvider && renderSlot
-                ? h(SessionProvider, { session: binding, key: binding.sessionId }, renderSlot('marshal.native.body', { canSend: true, reason: '' }))
+                ? h(SessionProvider, { session: binding, key: (sessionInfo?.sessionId || '') + ':' + (binding.sessionId || '') }, renderSlot('marshal.native.body', { canSend: true, reason: '', nativeSession: isNativeDirect }))
                 : h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '当前宿主环境未挂载嵌入式对话组件')),
           drawerOpen && h('aside', { 'aria-label': '名下会话与切换', style: { width: 290, flexShrink: 0, borderLeft: '1px solid ' + dswTheme.border, padding: 12, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 } },
             isPrimary && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
@@ -3771,8 +4516,10 @@ window.__ModuleLoader__.load({
       }, [initialAgentId]);
 
       const agents = library?.agents ?? [];
-      const selectedAgent = selectedAgentId !== 'all'
-        ? (agents.find(a => a.id === selectedAgentId) ?? (initialAgent && (initialAgent.agentId === selectedAgentId || initialAgent.id === selectedAgentId) ? initialAgent : undefined))
+      const foundAgent = selectedAgentId !== 'all' ? agents.find(a => a.id === selectedAgentId) : undefined;
+      const fallbackAgent = selectedAgentId !== 'all' && initialAgent && (initialAgent.agentId === selectedAgentId || initialAgent.id === selectedAgentId) ? initialAgent : undefined;
+      const selectedAgent = (foundAgent || fallbackAgent)
+        ? { ...fallbackAgent, ...foundAgent, isPrimary: Boolean(foundAgent?.isPrimary || fallbackAgent?.isPrimary) }
         : undefined;
       const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && typeof marshalContext?.sessions?.retainAgentScope === 'function');
       const countForAgent = agent => sessions.filter(s => s.memberId === agent.id || (s.teamId === agent.squadId && s.agentName === agent.name)).length;
@@ -3849,7 +4596,7 @@ window.__ModuleLoader__.load({
             h('span', { style: { fontSize: 11, opacity: .65 } }, String(countForAgent(agent)))))),
         canEmbedOfficial && mode === 'chat'
           ? h(MarshalAgentEmbeddedPane, {
-              key: selectedAgent.id + ':' + (pickedSessionId || 'main'),
+              key: (selectedAgent.id ?? selectedAgent.agentId ?? selectedAgent.agentKey) + ':' + (pickedSessionId || 'main'),
               agent: selectedAgent,
               initialSessionId: pickedSessionId,
               marshalContext,
@@ -8007,6 +8754,327 @@ window.__ModuleLoader__.load({
             }));
         }));
     }
+    function MarshalImChannelsCard({ agents = [] }) {
+      const [imState, setImState] = React.useState(null);
+      const [busy, setBusy] = React.useState(false);
+      const [notice, setNotice] = React.useState('');
+      const [error, setError] = React.useState('');
+      const [verifyCode, setVerifyCode] = React.useState('');
+      const [publicUrlDraft, setPublicUrlDraft] = React.useState('');
+      const publicUrlTouchedRef = React.useRef(false);
+      const [feishuQrAgentKey, setFeishuQrAgentKey] = React.useState('');
+      const [feishuQrDomain, setFeishuQrDomain] = React.useState('feishu');
+      const [manualOpen, setManualOpen] = React.useState(false);
+      const [botDraft, setBotDraft] = React.useState({
+        name: '', domain: 'feishu', appId: '', appSecret: '', agentKey: '', voiceReplyMode: 'auto', groupRequireMention: true,
+      });
+
+      const loadImState = async signal => {
+        try {
+          const res = await fetchJson('marshal/im/state', undefined, true, signal);
+          if (!signal?.aborted && res) {
+            setImState(res);
+            if (!publicUrlTouchedRef.current) setPublicUrlDraft(res.publicBaseUrl || '');
+          }
+        } catch (err) {
+          if (!signal?.aborted) setError(err?.message || '读取微信/飞书通道状态失败');
+        }
+      };
+
+      React.useEffect(() => {
+        const refresh = createVisibleMarshalRefresh(signal => loadImState(signal));
+        const off = subscribeMarshalEvents(['ready', 'im.changed', 'agents.changed'], refresh.request, { initial: true, debounceMs: 80 });
+        return () => { off(); refresh.dispose(); };
+      }, []);
+
+      const runImAction = async (fn, okText = '') => {
+        setBusy(true); setError(''); if (okText) setNotice('');
+        try {
+          await fn();
+          if (okText) setNotice(okText);
+          await loadImState();
+        } catch (err) {
+          setError(err?.message || String(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const rosterOptions = (imState?.agents?.length ? imState.agents : agents.map(a => ({
+        agentKey: a.agentKey || (a.teamId + '/' + a.agentId),
+        name: a.name || a.agentId,
+        isPrimary: Boolean(a.isPrimary),
+      })));
+      const wx = imState?.wechat || {};
+      const fs = imState?.feishu || { bots: [], provision: {} };
+      const wxLogin = wx.login || {};
+      const fsProv = fs.provision || {};
+      const svgSrc = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+
+      const stateLabel = st => st === 'online' ? '● 在线直连中'
+        : st === 'connecting' ? '● 正在连接…'
+        : st === 'reconnecting' ? '● 断线重连中…'
+        : st === 'paused' ? '● 凭证已过期（请重新扫码）'
+        : st === 'error' ? '● 连接异常'
+        : '○ 未连接';
+
+      return h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '微信与飞书直连通道' },
+        h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+          h('div', null,
+            h('strong', null, '微信 & 飞书原生多智能体通道（100% 直连本机丞相与众尚书本尊 · 免公网 IP）'),
+            h('div', { className: 'mv-muted', style: { fontSize: 12, marginTop: 2 } },
+              '支持双向文字、图片、文件、原生语音气泡（SenseVoice 听语音 + 各智能体专属音色回语音），发送 /call 或说“打个电话”一键拉起实时免提通话。')),
+          h(MvButton, { label: '刷新状态', disabled: busy, onClick: () => void loadImState() })),
+
+        error && h('div', { className: 'mv-danger', role: 'alert' }, error),
+        notice && h('div', { className: 'mv-muted', role: 'status' }, notice),
+
+        /* 1. WeChat Official iLink Card */
+        h('div', { className: 'mv-agent-card mv-stack', 'aria-label': '微信官方通道' },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('strong', null, '1. 个人微信通道（腾讯官方 iLink 扫码网关）'),
+              h('span', { className: wx.state === 'online' ? 'mv-online' : 'mv-muted' }, wx.bound ? (stateLabel(wx.state) + ' · 默认直连：' + (wx.defaultAgentName || '丞相')) : '○ 未扫码绑定')),
+            h('div', { className: 'mv-actions' },
+              !wx.bound && h(MvButton, {
+                label: wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' ? '刷新微信二维码' : '微信扫码绑定丞相',
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {}, true)),
+              }),
+              (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
+                label: '取消扫码',
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
+              }),
+              wx.bound && h(MvButton, {
+                label: '发微信测试消息',
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'wechat', includeCallLink: true }, true), '已向您的微信发送测试问候与实时通话专线（若尚未在微信发过首条消息，请先在微信向机器人发一句“你好”激活窗口）'),
+              }),
+              wx.bound && h(MvButton, {
+                label: '重新扫码',
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {}, true)),
+              }),
+              wx.bound && h(MvButton, {
+                label: '解绑微信',
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/unbind', {}, true), '已解绑微信通道'),
+              }))),
+
+          wx.error && h('div', { className: 'mv-danger' }, wx.error),
+
+          (wxLogin.qrSvg || wxLogin.message) && wxLogin.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
+            wxLogin.message && h('div', { className: 'mv-muted' }, wxLogin.message),
+            wxLogin.qrSvg && h('img', {
+              alt: '微信绑定二维码',
+              src: svgSrc(wxLogin.qrSvg),
+              style: { width: 184, height: 184, background: '#fff', padding: 8, borderRadius: 10 },
+            }),
+            wxLogin.phase === 'verifycode' && h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '微信配对验证码',
+                value: verifyCode,
+                placeholder: '输入手机微信显示的验证码',
+                style: { ...uiInput, width: 200 },
+                onChange: e => setVerifyCode(e.target.value),
+              }),
+              h(MvButton, {
+                label: '提交验证码',
+                disabled: busy || !verifyCode.trim(),
+                onClick: () => void runImAction(async () => {
+                  await fetchJson('marshal/im/wechat/verify-code', { code: verifyCode.trim() }, true);
+                  setVerifyCode('');
+                }, '验证码已提交'),
+              }))),
+
+          h('div', { className: 'mv-actions' },
+            h('label', { className: 'mv-line' },
+              h('span', { className: 'mv-muted' }, '默认直连智能体：'),
+              h('select', {
+                'aria-label': '微信默认智能体',
+                value: wx.defaultAgentKey || '',
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => void runImAction(() => fetchJson('marshal/im/config', { wechat: { defaultAgentKey: e.target.value } }, true), '已更新微信默认直连智能体'),
+              },
+                ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, a.name + (a.isPrimary ? '（驻机主智能体）' : ''))))),
+            h('label', { className: 'mv-line' },
+              h('span', { className: 'mv-muted' }, '语音条回复：'),
+              h('select', {
+                'aria-label': '微信语音回复模式',
+                value: wx.voiceReplyMode || 'auto',
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => void runImAction(() => fetchJson('marshal/im/config', { wechat: { voiceReplyMode: e.target.value } }, true), '已更新微信语音回复模式'),
+              },
+                h('option', { value: 'auto' }, '智能跟随（发语音或要求语音即回专属音色语音）'),
+                h('option', { value: 'always' }, '始终附带专属音色语音音频'),
+                h('option', { value: 'off' }, '仅回复文字'))),
+            h('span', { className: 'mv-muted', style: { fontSize: 12 } }, '微信内可发 /agents 看名册、@尚书名 点名，或发 /call 打电话'))),
+
+        /* 2. Feishu / Lark Multi-Bot Card */
+        h('div', { className: 'mv-agent-card mv-stack', 'aria-label': '飞书官方通道' },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', null,
+              h('strong', null, '2. 飞书 / Lark 通道（官方 WebSocket 长连接 · 支持多机器人分别绑定丞相与六部尚书）'),
+              h('div', { className: 'mv-muted', style: { fontSize: 12 } },
+                '可一键用飞书扫码自动创建机器人，或填入已有自建应用 App ID / Secret；为多位尚书各绑一个机器人后拉进同一飞书群即可 @谁谁回。')),
+            h('div', { className: 'mv-actions' },
+              h(MvButton, {
+                label: manualOpen ? '收起手动配置' : '手动添加已有飞书应用',
+                onClick: () => setManualOpen(v => !v),
+              }))),
+
+          h('div', { className: 'mv-actions' },
+            h('select', {
+              'aria-label': '飞书扫码绑定智能体',
+              value: feishuQrAgentKey,
+              style: { ...uiInput, width: 'auto' },
+              onChange: e => setFeishuQrAgentKey(e.target.value),
+            },
+              h('option', { value: '' }, '绑定至：主智能体（丞相）'),
+              ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '绑定至：' + a.name + (a.isPrimary ? '（主）' : '')))),
+            h('select', {
+              'aria-label': '飞书扫码平台',
+              value: feishuQrDomain,
+              style: { ...uiInput, width: 'auto' },
+              onChange: e => setFeishuQrDomain(e.target.value),
+            },
+              h('option', { value: 'feishu' }, '飞书 (feishu.cn)'),
+              h('option', { value: 'lark' }, 'Lark 国际版 (larksuite.com)')),
+            h(MvButton, {
+              label: fsProv.phase === 'waiting' ? '重新生成飞书二维码' : '飞书扫码一键创建机器人',
+              disabled: busy,
+              onClick: () => void runImAction(() => fetchJson('marshal/im/feishu/qr-start', { domain: feishuQrDomain, agentKey: feishuQrAgentKey }, true)),
+            }),
+            fsProv.phase === 'waiting' && h(MvButton, {
+              label: '取消飞书扫码',
+              disabled: busy,
+              onClick: () => void runImAction(() => fetchJson('marshal/im/feishu/qr-cancel', {}, true)),
+            })),
+
+          (fsProv.qrSvg || fsProv.message) && fsProv.phase && fsProv.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
+            fsProv.message && h('div', { className: 'mv-muted' }, fsProv.message),
+            fsProv.qrSvg && h('img', {
+              alt: '飞书一键创建机器人二维码',
+              src: svgSrc(fsProv.qrSvg),
+              style: { width: 184, height: 184, background: '#fff', padding: 8, borderRadius: 10 },
+            })),
+
+          manualOpen && h('div', { className: 'mv-stack', style: { padding: 10, borderRadius: 8, border: '1px solid ' + dswTheme.border } },
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '飞书机器人名称',
+                value: botDraft.name,
+                placeholder: '备注名称（如：调度官 · 丞相）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setBotDraft(p => ({ ...p, name: e.target.value })),
+              }),
+              h('select', {
+                'aria-label': '飞书手动平台',
+                value: botDraft.domain,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setBotDraft(p => ({ ...p, domain: e.target.value })),
+              },
+                h('option', { value: 'feishu' }, '飞书 (feishu.cn)'),
+                h('option', { value: 'lark' }, 'Lark (larksuite.com)')),
+              h('select', {
+                'aria-label': '飞书手动绑定智能体',
+                value: botDraft.agentKey,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setBotDraft(p => ({ ...p, agentKey: e.target.value })),
+              },
+                h('option', { value: '' }, '默认主智能体（丞相）'),
+                ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, a.name)))),
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '飞书 App ID',
+                value: botDraft.appId,
+                placeholder: '飞书应用 App ID（如 cli_a6...）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setBotDraft(p => ({ ...p, appId: e.target.value })),
+              }),
+              h('input', {
+                type: 'password',
+                'aria-label': '飞书 App Secret',
+                value: botDraft.appSecret,
+                placeholder: '飞书应用 App Secret',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setBotDraft(p => ({ ...p, appSecret: e.target.value })),
+              }),
+              h('select', {
+                'aria-label': '飞书语音回复模式',
+                value: botDraft.voiceReplyMode,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setBotDraft(p => ({ ...p, voiceReplyMode: e.target.value })),
+              },
+                h('option', { value: 'auto' }, '发语音即回 Opus 语音气泡'),
+                h('option', { value: 'always' }, '始终附带 Opus 语音气泡'),
+                h('option', { value: 'off' }, '仅文字卡片')),
+              h(MvButton, {
+                label: '保存并连接飞书机器人',
+                disabled: busy || !botDraft.appId.trim() || !botDraft.appSecret.trim(),
+                onClick: () => void runImAction(async () => {
+                  await fetchJson('marshal/im/feishu/bot-save', botDraft, true);
+                  setBotDraft({ name: '', domain: 'feishu', appId: '', appSecret: '', agentKey: '', voiceReplyMode: 'auto', groupRequireMention: true });
+                  setManualOpen(false);
+                }, '飞书机器人已保存并启动 WebSocket 长连接'),
+              }))),
+
+          fs.bots?.length > 0
+            ? h('div', { className: 'mv-stack' },
+                ...fs.bots.map(bot => h('div', {
+                  key: bot.id,
+                  style: { padding: '8px 12px', borderRadius: 8, border: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
+                },
+                  h('div', { className: 'mv-stack', style: { gap: 2 } },
+                    h('div', { className: 'mv-line' },
+                      h('strong', null, bot.name),
+                      h('span', { className: 'mv-muted' }, '(' + bot.appId + ')'),
+                      h('span', null, stateLabel(bot.state)),
+                      h('span', { className: 'mv-muted' }, '· 直连：' + bot.agentName)),
+                    bot.error && h('div', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+                  h('div', { className: 'mv-actions' },
+                    h('select', {
+                      'aria-label': '修改飞书机器人绑定-' + bot.id,
+                      value: bot.agentKey,
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => void runImAction(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, agentKey: e.target.value, voiceReplyMode: bot.voiceReplyMode, domain: bot.domain, name: bot.name }, true), '已更新该飞书机器人绑定的智能体'),
+                    },
+                      ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '直连：' + a.name))),
+                    h(MvButton, {
+                      label: '发测试卡片',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'feishu', botId: bot.id, includeCallLink: true }, true), '已发送飞书测试卡片与实时通话按钮'),
+                    }),
+                    h(MvButton, {
+                      label: '移除',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/feishu/bot-delete', { id: bot.id }, true), '已移除该飞书机器人'),
+                    })))))
+            : h('div', { className: 'mv-muted', style: { fontSize: 12 } }, '尚未配置飞书机器人。点击上方「飞书扫码一键创建机器人」即可免填密钥自动完成创建与长连接接入。')),
+
+        /* 3. Voice Call Reachable URL Config */
+        h('div', { className: 'mv-actions' },
+          h('span', { className: 'mv-muted', style: { fontSize: 12 } },
+            '微信/飞书一键实时语音通话专线（当前默认基址：' + (imState?.resolvedCallBaseUrl || '')
+            + (imState?.hubBaseUrl ? (imState.hubVoiceTunnelConnected ? ' · 公网 Hub 隧道已连通' : ' · 公网 Hub 隧道连接中') : '')
+            + '）：'),
+          h('input', {
+            'aria-label': '实时通话公网基址',
+            value: publicUrlDraft,
+            placeholder: imState?.hubBaseUrl ? ('留空默认走公网 HTTPS Hub：' + imState.hubBaseUrl) : '选填：公网 HTTPS 地址（留空自动回退本地网关）',
+            style: { ...uiInput, flex: 1, minWidth: 240 },
+            onChange: e => { publicUrlTouchedRef.current = true; setPublicUrlDraft(e.target.value); },
+          }),
+          h(MvButton, {
+            label: '保存通话地址',
+            disabled: busy,
+            onClick: () => void runImAction(async () => {
+              await fetchJson('marshal/im/config', { publicBaseUrl: publicUrlDraft.trim() }, true);
+              publicUrlTouchedRef.current = false;
+            }, '已更新实时语音通话基址'),
+          })));
+    }
     const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed'];
     async function mvHubAgentDirectory(signal) {
       const overview = await MV_HUB_OVERVIEW(signal);
@@ -8040,6 +9108,103 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState(null);
       const [creating, setCreating] = React.useState(false);
       const [newAgent, setNewAgent] = React.useState({ name: '', brief: '', model: '', permission: 'workspace-write' });
+      const [voiceHubOpen, setVoiceHubOpen] = React.useState(false);
+      const [imHubOpen, setImHubOpen] = React.useState(false);
+      const [voiceCaps, setVoiceCaps] = React.useState(null);
+      const [customDraft, setCustomDraft] = React.useState({
+        enabled: false, protocol: 'openai-speech', endpoint: '', apiKey: '', clearApiKey: false,
+        hasApiKey: false, apiKeyPreview: '', model: '', defaultVoice: '', voices: [],
+      });
+      const [editingVoiceKey, setEditingVoiceKey] = React.useState('');
+      const [agentVoiceDraft, setAgentVoiceDraft] = React.useState({ provider: 'edge', voice: '', rate: '1', pitch: '0' });
+      const [voiceNotice, setVoiceNotice] = React.useState('');
+      const [previewBusy, setPreviewBusy] = React.useState(false);
+      const previewAudioRef = React.useRef(null);
+      const stopVoicePreview = () => {
+        if (!previewAudioRef.current) return;
+        try {
+          previewAudioRef.current.source?.stop?.();
+          previewAudioRef.current.source?.disconnect?.();
+          previewAudioRef.current.ctx?.close?.();
+          previewAudioRef.current.audio?.pause?.();
+          if (previewAudioRef.current.url && typeof URL?.revokeObjectURL === 'function') URL.revokeObjectURL(previewAudioRef.current.url);
+        } catch {}
+        previewAudioRef.current = null;
+      };
+      React.useEffect(() => () => stopVoicePreview(), []);
+      const loadVoiceMeta = async signal => {
+        const [caps, cfg] = await Promise.all([
+          fetchJson('marshal/voice/capabilities', undefined, true, signal),
+          fetchJson('marshal/voice/config', undefined, true, signal),
+        ]);
+        if (signal?.aborted) return;
+        setVoiceCaps(caps);
+        const ct = cfg?.customTts ?? {};
+        setCustomDraft({
+          enabled: Boolean(ct.enabled),
+          protocol: ct.protocol === 'marshal-json' ? 'marshal-json' : 'openai-speech',
+          endpoint: ct.endpoint || '',
+          apiKey: '',
+          clearApiKey: false,
+          hasApiKey: Boolean(ct.hasApiKey),
+          apiKeyPreview: ct.apiKeyPreview || '',
+          model: ct.model || '',
+          defaultVoice: ct.defaultVoice || '',
+          voices: Array.isArray(ct.voices) ? ct.voices.map(v => ({ id: v.id || '', label: v.label || '', refAudio: v.refAudio || '' })) : [],
+        });
+      };
+      const playVoicePreview = async ({ provider, voice, rate, pitch, agentKey, sampleName }) => {
+        stopVoicePreview();
+        setPreviewBusy(true);
+        setVoiceNotice('正在合成试听音频…');
+        try {
+          const res = await mvVoiceAuthFetch('marshal/voice/tts', {
+            text: '皇上万福金安，我是' + (sampleName || '您的专属幕僚') + '，随时听候差遣。',
+            ...(agentKey ? { agentKey } : {}),
+            ...(provider ? { provider } : {}),
+            ...(voice ? { voice } : {}),
+            rate: Number(rate) || 1,
+            pitch: Number(pitch) || 0,
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => null);
+            throw new Error(errJson?.message || ('HTTP ' + res.status));
+          }
+          const blob = await res.blob();
+          const AudioCtxCtor = typeof window !== 'undefined' ? (window.AudioContext || window.webkitAudioContext) : null;
+          if (AudioCtxCtor && typeof blob.arrayBuffer === 'function') {
+            const ctx = new AudioCtxCtor();
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') await ctx.resume().catch(() => {});
+            const decoded = await ctx.decodeAudioData((await blob.arrayBuffer()).slice(0));
+            const padded = typeof mvPrependLeadInBuffer === 'function' ? mvPrependLeadInBuffer(ctx, decoded, 0.24) : decoded;
+            const source = ctx.createBufferSource();
+            source.buffer = padded;
+            source.connect(ctx.destination);
+            previewAudioRef.current = { ctx, source };
+            source.onended = () => {
+              try { void ctx.close?.(); } catch {}
+              if (previewAudioRef.current?.source === source) previewAudioRef.current = null;
+            };
+            source.start((ctx.currentTime || 0) + 0.02);
+          } else if (typeof URL?.createObjectURL === 'function' && typeof globalThis.Audio === 'function') {
+            const url = URL.createObjectURL(blob);
+            const audio = new globalThis.Audio(url);
+            previewAudioRef.current = { audio, url };
+            const cleanup = () => {
+              try { URL.revokeObjectURL(url); } catch {}
+              if (previewAudioRef.current?.url === url) previewAudioRef.current = null;
+            };
+            audio.onended = cleanup;
+            audio.onerror = cleanup;
+            await audio.play();
+          }
+          setVoiceNotice('正在播放试听音色');
+        } catch (err) {
+          setVoiceNotice('试听失败：' + (err?.message || String(err)));
+        } finally {
+          setPreviewBusy(false);
+        }
+      };
       const overview = data.directory?.overview;
       const workspaces = (data.workspaces?.workspaces ?? data.library?.workspaces ?? []).filter(row => !isPseudoAgentWorkspace(row));
       const workspace = workspaceId || (workspaces.length === 1 ? workspaces[0].id : '');
@@ -8082,7 +9247,158 @@ window.__ModuleLoader__.load({
           h(MvButton, { icon: 'plus', label: creating ? '收起新建' : '新建智能体', onClick: () => { setSub('pool'); setCreating(v => !v); } }),
           h(MvButton, { icon: 'chat', label: '发起群聊', onClick: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'groups' })); } }),
           onOpenChats && h(MvButton, { label: '单聊与历史', onClick: onOpenChats }),
+          h(MvButton, {
+            label: voiceHubOpen ? '收起音色接口' : '音色与克隆接口',
+            'aria-expanded': voiceHubOpen,
+            onClick: () => {
+              const next = !voiceHubOpen;
+              setVoiceHubOpen(next);
+              setVoiceNotice('');
+              if (next) action.run(signal => loadVoiceMeta(signal));
+            },
+          }),
+          h(MvButton, {
+            label: imHubOpen ? '收起微信/飞书' : '微信与飞书',
+            'aria-expanded': imHubOpen,
+            onClick: () => setImHubOpen(v => !v),
+          }),
           h(MvButton, { label: '设备节点', 'aria-expanded': drawer, onClick: () => setDrawer(true) })),
+        imHubOpen && h(MarshalImChannelsCard, { agents }),
+        voiceHubOpen && (() => {
+          const localVoiceProvider = (voiceCaps?.tts?.providers ?? []).find(p => p.id === 'local');
+          return h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '音色与克隆接口' },
+            h('strong', null, 'T3 自定义与声音克隆接口（兼容 CosyVoice / Fish Audio / SiliconFlow / GPT-SoVITS）'),
+            h('div', { className: 'mv-actions' },
+              h('label', { className: 'mv-line' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: customDraft.enabled,
+                  onChange: e => setCustomDraft(prev => ({ ...prev, enabled: e.target.checked })),
+                }),
+                '启用 T3 自定义 / 克隆音色接口'),
+              h('select', {
+                'aria-label': 'T3 接口协议',
+                value: customDraft.protocol,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setCustomDraft(prev => ({ ...prev, protocol: e.target.value })),
+              },
+                h('option', { value: 'openai-speech' }, 'OpenAI 兼容 (/v1/audio/speech · CosyVoice / SiliconFlow / Fish Audio)'),
+                h('option', { value: 'marshal-json' }, 'Marshal JSON Webhook (POST {text, voice, rate, pitch, refAudio})'))),
+            h('input', {
+              'aria-label': 'T3 接口地址',
+              value: customDraft.endpoint,
+              placeholder: '接口 URL（如 http://127.0.0.1:9880/v1/audio/speech 或云端推理端点）',
+              style: uiInput,
+              onChange: e => setCustomDraft(prev => ({ ...prev, endpoint: e.target.value })),
+            }),
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                type: 'password',
+                'aria-label': 'T3 接口密钥',
+                value: customDraft.apiKey,
+                placeholder: customDraft.hasApiKey ? ('已配置密钥 (' + customDraft.apiKeyPreview + ')，留空保持不变') : 'API Key（本地服务可留空）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setCustomDraft(prev => ({ ...prev, apiKey: e.target.value, clearApiKey: false })),
+              }),
+              customDraft.hasApiKey && h('label', { className: 'mv-line' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: customDraft.clearApiKey,
+                  onChange: e => setCustomDraft(prev => ({ ...prev, clearApiKey: e.target.checked, apiKey: '' })),
+                }),
+                '清空已存密钥')),
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': 'T3 模型名称',
+                value: customDraft.model,
+                placeholder: '模型名称（如 FunAudioLLM/CosyVoice2-0.5B，可留空）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setCustomDraft(prev => ({ ...prev, model: e.target.value })),
+              }),
+              h('input', {
+                'aria-label': 'T3 默认音色',
+                value: customDraft.defaultVoice,
+                placeholder: '默认克隆音色 ID / Speaker',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setCustomDraft(prev => ({ ...prev, defaultVoice: e.target.value })),
+              })),
+            h('div', { className: 'mv-stack' },
+              h('span', { className: 'mv-muted' }, '预设克隆音色条目（配置后可在任意智能体卡片或通话中直接选用）：'),
+              customDraft.voices.map((item, idx) => h('div', { key: idx, className: 'mv-actions' },
+                h('input', {
+                  'aria-label': '克隆音色ID-' + idx,
+                  value: item.id,
+                  placeholder: '音色 ID（必填）',
+                  style: { ...uiInput, flex: 1 },
+                  onChange: e => setCustomDraft(prev => ({
+                    ...prev,
+                    voices: prev.voices.map((row, i) => (i === idx ? { ...row, id: e.target.value } : row)),
+                  })),
+                }),
+                h('input', {
+                  'aria-label': '克隆音色名称-' + idx,
+                  value: item.label,
+                  placeholder: '显示名称（如：丞相复刻音色）',
+                  style: { ...uiInput, flex: 1 },
+                  onChange: e => setCustomDraft(prev => ({
+                    ...prev,
+                    voices: prev.voices.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row)),
+                  })),
+                }),
+                h('input', {
+                  'aria-label': '克隆参考音频-' + idx,
+                  value: item.refAudio || '',
+                  placeholder: '参考音频路径或 URL（可选）',
+                  style: { ...uiInput, flex: 1 },
+                  onChange: e => setCustomDraft(prev => ({
+                    ...prev,
+                    voices: prev.voices.map((row, i) => (i === idx ? { ...row, refAudio: e.target.value } : row)),
+                  })),
+                }),
+                h(MvButton, {
+                  label: '移除',
+                  onClick: () => setCustomDraft(prev => ({ ...prev, voices: prev.voices.filter((_, i) => i !== idx) })),
+                }))),
+              h('div', { className: 'mv-actions' },
+                h(MvButton, {
+                  label: '添加克隆音色',
+                  onClick: () => setCustomDraft(prev => ({ ...prev, voices: [...prev.voices, { id: '', label: '', refAudio: '' }] })),
+                }),
+                h(MvButton, {
+                  label: action.busy ? '保存中…' : '保存 T3 接口',
+                  disabled: action.busy,
+                  onClick: () => action.run(async signal => {
+                    await fetchJson('marshal/voice/custom-config', {
+                      enabled: customDraft.enabled || Boolean(customDraft.endpoint.trim()),
+                      protocol: customDraft.protocol,
+                      endpoint: customDraft.endpoint.trim(),
+                      ...(customDraft.clearApiKey ? { clearApiKey: true } : (customDraft.apiKey.trim() ? { apiKey: customDraft.apiKey.trim() } : {})),
+                      model: customDraft.model.trim(),
+                      defaultVoice: customDraft.defaultVoice.trim(),
+                      voices: customDraft.voices.filter(v => v.id.trim()),
+                    }, true, signal);
+                    await loadVoiceMeta(signal);
+                    if (!signal.aborted) setVoiceNotice('已保存 T3 自定义 / 克隆音色接口配置');
+                  }),
+                }),
+                h(MvButton, {
+                  label: previewBusy ? '合成中…' : '试听 T3 接口',
+                  disabled: previewBusy || (!customDraft.endpoint.trim() && !(voiceCaps?.tts?.providers ?? []).some(p => p.id === 'custom' && p.ready)),
+                  onClick: () => playVoicePreview({
+                    provider: 'custom',
+                    voice: customDraft.defaultVoice.trim() || customDraft.voices.find(v => v.id.trim())?.id || '',
+                    rate: '1',
+                    pitch: '0',
+                    sampleName: '自定义克隆音色',
+                  }),
+                }))),
+            h('div', { className: 'mv-stack' },
+              h('strong', null, 'T2 本地离线神经模型包（sherpa-onnx / piper）'),
+              h('span', { className: 'mv-muted' }, localVoiceProvider?.ready
+                ? ('已就绪：引擎 ' + (localVoiceProvider.engine || 'onnx') + '，已发现 ' + (localVoiceProvider.voices?.length || 0) + ' 款离线模型（目录：' + (localVoiceProvider.modelDir || '~/.dsh-marshal/voice/models') + '）')
+                : ('未检测到本地模型：可将解压后的模型包文件夹或 .onnx + tokens.txt 放入 ' + (localVoiceProvider?.modelDir || '~/.dsh-marshal/voice/models')))),
+            voiceNotice && h('p', { role: 'status', className: 'mv-muted' }, voiceNotice));
+        })(),
         creating && h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '新建智能体' },
           h('strong', null, '新建独立智能体（无需绑定代码工作区，自带专属长期记忆）'),
           h('input', { value: newAgent.name, placeholder: '智能体名称（例如：架构师、独立审查员）', style: uiInput,
@@ -8140,16 +9456,136 @@ window.__ModuleLoader__.load({
             [...teams].map(([id, team]) => h('section', { key: id, 'aria-label': team.name },
               h('h3', { className: 'mv-voice-title' }, team.name), team.members.map(agent => {
                 const counts = data.directory?.counts?.[agent.agentKey];
+                const vp = agent.voiceProfile;
+                const vpTag = vp ? ('音色：' + (vp.voice || vp.provider || '默认')
+                  + (vp.rate && vp.rate !== 1 ? ' · ' + vp.rate + 'x' : '')
+                  + (vp.pitch ? ' · ' + (vp.pitch > 0 ? '+' + vp.pitch : vp.pitch) + 'Hz' : '')) : '';
+                const voiceEditing = editingVoiceKey === agent.agentKey;
+                const activeProviderObj = (voiceCaps?.tts?.providers ?? []).find(p => p.id === agentVoiceDraft.provider);
+                const activeVoices = activeProviderObj?.voices ?? [];
                 return h('article', { className: 'mv-agent-card', key: agent.agentKey },
                   h('strong', null, agent.name || agent.agentId),
                   h('div', { className: 'mv-actions' }, h('span', { className: 'mv-model' }, agent.model || '默认模型'),
                     h('span', { className: 'mv-model' }, TASK_PERMISSION_LABELS[agent.permission] || agent.permission || '默认权限'),
+                    vpTag && h('span', { className: 'mv-model' }, vpTag),
                     h('span', { className: 'mv-muted' }, '1:1 任务：' + (counts ? counts.done + ' / ' + counts.total + ' 已完成' : '未获取'))),
                   h('div', { className: 'mv-actions' },
                     h(MvButton, { label: '1:1 原生对话', disabled: !mvOpenDirect, onClick: () => mvOpenDirect(agent) }),
                     h(MvButton, { icon: 'phone', label: '语音通话', iconOnly: true, disabled: !onStartVoice, onClick: () => onStartVoice(agent) }),
+                    h(MvButton, {
+                      label: voiceEditing ? '收起音色' : '配置音色',
+                      'aria-expanded': voiceEditing,
+                      onClick: () => {
+                        if (voiceEditing) { setEditingVoiceKey(''); return; }
+                        setEditingVoiceKey(agent.agentKey);
+                        setVoiceNotice('');
+                        setAgentVoiceDraft({
+                          provider: vp?.provider || 'edge',
+                          voice: vp?.voice || '',
+                          rate: String(vp?.rate ?? 1),
+                          pitch: String(vp?.pitch ?? 0),
+                        });
+                        if (!voiceCaps) action.run(signal => loadVoiceMeta(signal));
+                      },
+                    }),
                     h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId) }),
-                    agent.sessionId && openSession && h(MvButton, { label: '最近执行会话', onClick: () => openSession(agent.sessionId) })));
+                    agent.sessionId && openSession && h(MvButton, { label: '最近执行会话', onClick: () => openSession(agent.sessionId) })),
+                  voiceEditing && h('div', { className: 'mv-stack', 'aria-label': '角色专属音色设置' },
+                    h('div', { className: 'mv-actions' },
+                      h('select', {
+                        'aria-label': '角色语音引擎',
+                        value: agentVoiceDraft.provider,
+                        style: { ...uiInput, width: 'auto' },
+                        onChange: e => {
+                          const nextProv = e.target.value;
+                          const provItem = (voiceCaps?.tts?.providers ?? []).find(p => p.id === nextProv);
+                          const firstVoice = provItem?.voices?.[0]?.id || '';
+                          setAgentVoiceDraft(prev => ({ ...prev, provider: nextProv, voice: firstVoice }));
+                        },
+                      },
+                        h('option', { value: 'edge' }, '内置神经音色（T1）'),
+                        h('option', { value: 'custom' }, '自定义 / 克隆接口（T3）'),
+                        h('option', { value: 'local' }, '本地离线模型（T2）'),
+                        h('option', { value: 'system' }, '系统兜底语音（T0）')),
+                      activeVoices.length > 0 && h('select', {
+                        'aria-label': '角色专属音色',
+                        value: agentVoiceDraft.voice,
+                        style: { ...uiInput, width: 'auto', minWidth: 180 },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, voice: e.target.value })),
+                      },
+                        h('option', { value: '' }, '默认音色'),
+                        activeVoices.map(v => h('option', { key: v.id, value: v.id }, v.label || v.id))),
+                      (agentVoiceDraft.provider === 'custom' || activeVoices.length === 0) && h('input', {
+                        'aria-label': '自定义音色标识',
+                        value: agentVoiceDraft.voice,
+                        placeholder: agentVoiceDraft.provider === 'custom' ? '输入克隆音色 ID（留空用默认）' : '音色标识（可留空）',
+                        style: { ...uiInput, width: 200 },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, voice: e.target.value })),
+                      }),
+                      h('select', {
+                        'aria-label': '角色语速',
+                        value: agentVoiceDraft.rate,
+                        style: { ...uiInput, width: 'auto' },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, rate: e.target.value })),
+                      },
+                        h('option', { value: '0.85' }, '语速 0.85x'),
+                        h('option', { value: '1' }, '语速 1.0x'),
+                        h('option', { value: '1.12' }, '语速 1.12x'),
+                        h('option', { value: '1.25' }, '语速 1.25x')),
+                      h('select', {
+                        'aria-label': '角色音调',
+                        value: agentVoiceDraft.pitch,
+                        style: { ...uiInput, width: 'auto' },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, pitch: e.target.value })),
+                      },
+                        h('option', { value: '-10' }, '低沉 -10Hz'),
+                        h('option', { value: '-5' }, '偏低 -5Hz'),
+                        h('option', { value: '0' }, '标准 0Hz'),
+                        h('option', { value: '5' }, '清亮 +5Hz'),
+                        h('option', { value: '10' }, '高亢 +10Hz'))),
+                    h('div', { className: 'mv-actions' },
+                      h(MvButton, {
+                        label: previewBusy ? '合成中…' : '试听',
+                        disabled: previewBusy,
+                        onClick: () => playVoicePreview({
+                          provider: agentVoiceDraft.provider,
+                          voice: agentVoiceDraft.voice,
+                          rate: agentVoiceDraft.rate,
+                          pitch: agentVoiceDraft.pitch,
+                          agentKey: agent.agentKey,
+                          sampleName: agent.name || agent.agentId,
+                        }),
+                      }),
+                      h(MvButton, {
+                        label: action.busy ? '保存中…' : '保存角色音色',
+                        disabled: action.busy,
+                        onClick: () => action.run(async signal => {
+                          await fetchJson('marshal/voice/agent-profile', {
+                            agentKey: agent.agentKey,
+                            provider: agentVoiceDraft.provider,
+                            voice: agentVoiceDraft.voice.trim(),
+                            rate: Number(agentVoiceDraft.rate) || 1,
+                            pitch: Number(agentVoiceDraft.pitch) || 0,
+                          }, true, signal);
+                          if (!signal.aborted) {
+                            setVoiceNotice('已保存 ' + (agent.name || agent.agentId) + ' 的专属音色');
+                            refresh();
+                          }
+                        }),
+                      }),
+                      vp && h(MvButton, {
+                        label: '恢复默认',
+                        disabled: action.busy,
+                        onClick: () => action.run(async signal => {
+                          await fetchJson('marshal/voice/agent-profile', { agentKey: agent.agentKey, reset: true }, true, signal);
+                          if (!signal.aborted) {
+                            setAgentVoiceDraft({ provider: 'edge', voice: '', rate: '1', pitch: '0' });
+                            setVoiceNotice('已恢复默认音色');
+                            refresh();
+                          }
+                        }),
+                      }),
+                      voiceNotice && h('span', { role: 'status', className: 'mv-muted' }, voiceNotice))));
               })))),
         h(DeviceStatusDrawer, { open: drawer, onClose: () => setDrawer(false), status: { ...deviceStatus, deviceId: localId, devices: [...devices.values()] },
           onRefresh: refresh, onOpenRemote: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'remote' })); } }));

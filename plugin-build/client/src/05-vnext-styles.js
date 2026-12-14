@@ -120,6 +120,14 @@
 .mv-voice-ptt{width:100%;justify-content:center;font-weight:var(--mv-weight)}
 .mv-voice-ptt[aria-pressed="true"]{background:var(--dsw-alias-marshal-tint);border-color:var(--dsw-alias-marshal-accent);color:var(--dsw-alias-marshal-accent)}
 .mv-voice-banner{padding:var(--mv-xs) var(--mv-sm);border-radius:var(--mv-sm);background:var(--dsw-alias-marshal-layer);border:1px solid var(--dsw-alias-marshal-border);display:flex;align-items:center;justify-content:space-between;gap:var(--mv-sm);font-size:var(--mv-font-small)}
+.mv-voice-task-bar{display:grid;gap:2px;padding:var(--mv-xs) var(--mv-sm);border-radius:var(--mv-sm);background:var(--dsw-alias-marshal-layer);border:1px solid var(--dsw-alias-marshal-border);border-inline-start:3px solid var(--dsw-alias-marshal-accent);font-size:var(--mv-font-small)}
+.mv-voice-task-bar[data-status="completed"]{border-inline-start-color:var(--dsw-alias-marshal-success)}
+.mv-voice-task-bar[data-status="failed"]{border-inline-start-color:var(--dsw-alias-marshal-danger)}
+.mv-voice-task-dot{flex:none;width:8px;height:8px;border-radius:var(--mv-pill);background:var(--dsw-alias-marshal-accent)}
+.mv-voice-task-bar[data-status="running"] .mv-voice-task-dot{animation:mv-breath var(--mv-breath) ease-in-out infinite}
+.mv-voice-task-bar[data-status="completed"] .mv-voice-task-dot{background:var(--dsw-alias-marshal-success)}
+.mv-voice-task-bar[data-status="failed"] .mv-voice-task-dot{background:var(--dsw-alias-marshal-danger)}
+.mv-voice-task-desc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mv-field,.mv-transcript{box-sizing:border-box;width:100%;padding:var(--mv-sm);border-radius:var(--mv-radius);border:1px solid var(--dsw-alias-marshal-border);background:var(--dsw-alias-marshal-layer);color:inherit;font:inherit}
 .mv-field{resize:vertical}.mv-transcript{max-height:calc(5 * var(--mv-xl));overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
 .mv-actions{flex-wrap:wrap}.mv-drawer{max-width:var(--mv-float-width);height:100%}.mv-dialog{max-width:var(--mv-float-width)}

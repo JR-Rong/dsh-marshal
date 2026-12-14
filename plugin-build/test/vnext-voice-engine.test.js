@@ -3,14 +3,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { escapeSsml, generateSecMsGecV2, normalizeEdgeRate, normalizeEdgeVoice, synthesizeEdgeTts } from '../lib/src/groups/edge-tts.js';
+import { EDGE_ZH_VOICES, createEdgeWsPool, escapeSsml, generateSecMsGecV2, normalizeEdgePitch, normalizeEdgeRate, normalizeEdgeVoice, synthesizeEdgeTts } from '../lib/src/groups/edge-tts.js';
 import {
+    createCustomHttpTtsProvider,
     createEdgeTtsProvider,
     createLocalNeuralTtsProvider,
     createSentenceSplitter,
     createSystemTtsProvider,
     createTtsRegistry,
+    createVoiceConfigStore,
     createVoiceEngine,
+    extractVoiceDispatch,
     stripForSpeech,
     validateWavBuffer,
 } from '../lib/src/groups/voice-engine.js';
@@ -43,7 +46,7 @@ function makeWav(sampleCount = 160) {
     return buf;
 }
 
-function voiceFixture({ speechToText, llm, memory, tasks = [] } = {}) {
+function voiceFixture({ speechToText, llm, memory, dispatchVoiceTask, tasks = [] } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'marshal-voice-'));
     const savedHome = process.env.DSH_HOME;
     process.env.DSH_HOME = root;
@@ -96,6 +99,7 @@ function voiceFixture({ speechToText, llm, memory, tasks = [] } = {}) {
             recallFor: async () => [{ title: '皇上偏好', content: '优先给结论，不废话。' }],
             listScope: async () => [],
         },
+        dispatchVoiceTask,
     });
     const request = async (method, url, body, headers = {}, remoteAddress = '127.0.0.1') => {
         const req = Object.assign(new EventEmitter(), {
@@ -109,6 +113,7 @@ function voiceFixture({ speechToText, llm, memory, tasks = [] } = {}) {
         });
         const chunks = [];
         const res = Object.assign(new EventEmitter(), {
+            chunks,
             headers: {},
             status: 0,
             destroyed: false,
@@ -238,7 +243,12 @@ test('all 6 /marshal/voice/* routes reject unauthorized requests with 403', asyn
     try {
         for (const [method, path] of [
             ['GET', '/marshal/voice/capabilities'],
+            ['GET', '/marshal/voice/events'],
+            ['GET', '/marshal/voice/config'],
+            ['POST', '/marshal/voice/agent-profile'],
+            ['POST', '/marshal/voice/custom-config'],
             ['POST', '/marshal/voice/prepare'],
+            ['POST', '/marshal/voice/warmup'],
             ['POST', '/marshal/voice/transcribe'],
             ['POST', '/marshal/voice/turn'],
             ['POST', '/marshal/voice/tts'],
@@ -603,4 +613,485 @@ test('voice engine honors DSH SenseVoice standby/downloading phases, multi-turn 
     const skewOk = await synthesizeEdgeTts({ text: '时钟纠偏测试', WebSocketImpl: SkewRetryWs });
     assert.equal(attempts, 2);
     assert.equal(skewOk.audio.toString(), 'FULLMP3');
+});
+
+test('low-latency voice pipeline: Edge WS pool reuse, reasoningEffort off, fast first-clause split, and parallel inline SSE audio', async () => {
+    // 1. Edge WS pool pre-warms sockets and reuses open connections across multiple turns without reconnecting
+    let createdSockets = 0;
+    class ReusableMockWs extends EventEmitter {
+        constructor() {
+            super();
+            createdSockets += 1;
+            this.id = createdSockets;
+            this.readyState = 1;
+            this.sent = [];
+            queueMicrotask(() => this.emit('open'));
+        }
+        send(payload) {
+            this.sent.push(String(payload));
+            if (String(payload).includes('Path:ssml')) {
+                queueMicrotask(() => {
+                    this.emit('message', Buffer.concat([Buffer.from('Path:audio\r\n'), Buffer.from('WARM_' + this.id)]), true);
+                    this.emit('message', 'Path:turn.end\r\n', false);
+                });
+            }
+        }
+        close() { this.readyState = 3; }
+        terminate() { this.readyState = 3; }
+    }
+    const pool = createEdgeWsPool({ WebSocketImpl: ReusableMockWs, maxIdle: 2, idleMs: 5000 });
+    await pool.warmup(2);
+    assert.equal(pool.idleCount, 2);
+    assert.equal(createdSockets, 2);
+
+    const r1 = await pool.synthesize({ text: '第一句测试', voice: 'zh-CN-XiaoxiaoNeural', rate: '+0%' });
+    const r2 = await pool.synthesize({ text: '第二句复用', voice: 'zh-CN-XiaoxiaoNeural', rate: '+0%' });
+    const r3 = await pool.synthesize({ text: '第三句继续复用', voice: 'zh-CN-XiaoxiaoNeural', rate: '+0%' });
+    assert.equal(createdSockets, 2, 'warm pooled sockets are reused with zero extra handshakes');
+    assert.match(r1.audio.toString(), /^WARM_/);
+    assert.match(r2.audio.toString(), /^WARM_/);
+    assert.match(r3.audio.toString(), /^WARM_/);
+    pool.dispose();
+    assert.equal(pool.idleCount, 0);
+
+    // 2. Fast first-clause splitter cuts first long comma clause early, then uses full stops for subsequent sentences
+    const ultraFast = createSentenceSplitter({ minChars: 6, maxChars: 110, fastFirstClause: true, firstClauseMinChars: 4, firstSentenceMinChars: 2 });
+    assert.deepEqual(ultraFast.push('臣领旨。'), ['臣领旨。'], 'short 4-char opening acknowledgement splits immediately');
+    const fastSplitter = createSentenceSplitter({ minChars: 6, maxChars: 140, fastFirstClause: true, firstClauseMinChars: 10 });
+    assert.deepEqual(fastSplitter.push('臣丞相叩见皇上万福金安，'), ['臣丞相叩见皇上万福金安，']);
+    assert.deepEqual(fastSplitter.push('不知皇上今日有何差遣，'), []);
+    assert.deepEqual(fastSplitter.push('微臣即刻去办。'), ['不知皇上今日有何差遣，微臣即刻去办。']);
+
+    // 3. prepareCall prefers reasoningEffort: 'off' (falls back if rejected) and /marshal/voice/turn overlaps TTS with LLM streaming
+    const prepareCalls = [];
+    let releaseSecondChunk;
+    const secondChunkGate = new Promise(resolve => { releaseSecondChunk = resolve; });
+    let firstTtsStartedBeforeSecondChunk = false;
+    let secondChunkEmitted = false;
+
+    const llm = {
+        async prepareCall(cfg) {
+            prepareCalls.push(cfg);
+            return {
+                config: cfg,
+                async *stream() {
+                    yield { type: 'text-delta', text: '臣丞相叩见皇上万福金安，' };
+                    await secondChunkGate;
+                    secondChunkEmitted = true;
+                    yield { type: 'text-delta', text: '微臣即刻拆解分派。' };
+                    yield { type: 'finish', reason: { kind: 'stop' } };
+                },
+            };
+        },
+    };
+    const app = voiceFixture({
+        speechToText: {
+            state: () => ({ providers: [{ id: 'sensevoice-local', runtime: { phase: 'ready' } }] }),
+            resolve: req => req,
+            async transcribe() { return { text: '测试并发流', language: 'zh' }; },
+        },
+        llm,
+    });
+    // Monkey-patch system fallback or Edge in fixture via custom tts route check:
+    // Actually voiceFixture mounts default TTS; let's verify inlineTts via a custom engine + mount or check prepareCalls & warmup!
+    try {
+        const headers = await app.signIn();
+        const warmRes = await app.request('POST', '/marshal/voice/warmup', { agentKey }, headers);
+        assert.equal(warmRes.status, 200);
+        // Wait a tick for background warmup prepareCall
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(prepareCalls[0]?.reasoningEffort, 'off', 'voice calls disable LLM thinking/reasoning by default');
+        releaseSecondChunk();
+    } finally {
+        app.close();
+    }
+
+    // Verify true overlap between LLM streaming and TTS synthesis
+    const overlapEvents = [];
+    const customTts = createTtsRegistry({
+        extraProviders: [{
+            id: 'fast-mock',
+            status: () => ({ id: 'fast-mock', ready: true }),
+            listVoices: () => [],
+            async synthesize({ text }) {
+                if (!secondChunkEmitted) firstTtsStartedBeforeSecondChunk = true;
+                overlapEvents.push('tts:' + text);
+                return { mime: 'audio/wav', audio: Buffer.from('PCM:' + text), provider: 'fast-mock', voice: 'v' };
+            },
+        }],
+    });
+    secondChunkEmitted = false;
+    let gate2Resolve;
+    const gate2 = new Promise(r => { gate2Resolve = r; });
+    const engine2 = createVoiceEngine({
+        llm: {
+            async prepareCall(cfg) {
+                return {
+                    config: cfg,
+                    async *stream() {
+                        yield { type: 'text-delta', text: '臣丞相叩见皇上万福金安，' };
+                        await gate2;
+                        secondChunkEmitted = true;
+                        yield { type: 'text-delta', text: '微臣即刻去办。' };
+                        yield { type: 'finish', reason: { kind: 'stop' } };
+                    },
+                };
+            },
+        },
+        readDefaultModel: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
+        ttsRegistry: customTts,
+    });
+    const pendingTts = [];
+    for await (const item of engine2.streamVoiceTurn({
+        agent: { name: '丞相', agentId: 'a1' },
+        member: { name: '丞相', model: 'deepseek-account/deepseek-flash' },
+        text: '快回话',
+    })) {
+        if (item.type === 'sentence') {
+            const p = engine2.synthesizeTts({ provider: 'fast-mock', text: item.text }).then(() => {
+                if (item.index === 0) gate2Resolve();
+            });
+            pendingTts.push(p);
+        }
+    }
+    await Promise.all(pendingTts);
+    assert.equal(firstTtsStartedBeforeSecondChunk, true, 'first clause TTS starts in parallel while LLM is still streaming');
+    assert.deepEqual(overlapEvents, ['tts:臣丞相叩见皇上万福金安，', 'tts:微臣即刻去办。']);
+});
+
+test('voice timbre customization: 12 built-in neural voices + pitch, per-Agent profile persistence, T3 custom/clone HTTP protocols, and T2 subdirectory model packs', async () => {
+    // 1. T1 Built-in Neural Voices + SSML pitch/rate normalization
+    assert.equal(EDGE_ZH_VOICES.length, 12);
+    assert.ok(EDGE_ZH_VOICES.some(v => v.id === 'zh-CN-YunjianNeural'));
+    assert.ok(EDGE_ZH_VOICES.some(v => v.id === 'zh-HK-WanLungNeural'));
+    assert.equal(normalizeEdgePitch(-8), '-8Hz');
+    assert.equal(normalizeEdgePitch(6), '+6Hz');
+    assert.equal(normalizeEdgePitch('+10%'), '+10%');
+    assert.equal(normalizeEdgePitch('bad-pitch'), '+0Hz');
+
+    let capturedSsml = '';
+    class PitchInspectWs extends EventEmitter {
+        constructor() {
+            super();
+            this.readyState = 1;
+            queueMicrotask(() => this.emit('open'));
+        }
+        send(payload) {
+            const text = String(payload);
+            if (text.includes('Path:ssml')) {
+                capturedSsml = text;
+                queueMicrotask(() => {
+                    this.emit('message', Buffer.concat([Buffer.from('Path:audio\r\n'), Buffer.from('PITCH_MP3')]), true);
+                    this.emit('message', 'Path:turn.end\r\n', false);
+                });
+            }
+        }
+        close() { this.readyState = 3; }
+        terminate() { this.readyState = 3; }
+    }
+    const edgeOut = await synthesizeEdgeTts({
+        text: '测试沉稳音调',
+        voice: 'zh-CN-YunjianNeural',
+        rate: 1.15,
+        pitch: -8,
+        WebSocketImpl: PitchInspectWs,
+        pool: false,
+    });
+    assert.equal(edgeOut.voice, 'zh-CN-YunjianNeural');
+    assert.match(capturedSsml, /pitch='-8Hz'/);
+    assert.match(capturedSsml, /rate='\+15%'/);
+
+    // 2. T3 Custom / Cloned HTTP TTS provider: openai-speech & marshal-json protocols
+    const voiceDir = mkdtempSync(join(tmpdir(), 'marshal-voice-cfg-'));
+    try {
+        const store = createVoiceConfigStore({ voiceDir });
+        const publicAfterSave = store.setCustomConfig({
+            enabled: true,
+            protocol: 'openai-speech',
+            endpoint: 'http://127.0.0.1:19880/v1/audio/speech',
+            apiKey: 'sk-clone-secret-9988',
+            model: 'FunAudioLLM/CosyVoice2-0.5B',
+            defaultVoice: 'chancellor-v1',
+            voices: [{ id: 'chancellor-v1', label: '丞相克隆音色', refAudio: '/tmp/chancellor-ref.wav' }],
+        });
+        assert.equal(publicAfterSave.hasApiKey, true);
+        assert.equal('apiKey' in publicAfterSave, false, 'public config must never expose raw apiKey');
+        assert.equal(publicAfterSave.apiKeyPreview, 'sk-…9988');
+
+        const httpCalls = [];
+        const customOpenAi = createCustomHttpTtsProvider({
+            getConfig: () => store.getRawCustomConfig(),
+            async fetchImpl(url, init) {
+                httpCalls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+                return new Response(Buffer.from('CLONE_MP3_BYTES'), {
+                    status: 200,
+                    headers: { 'content-type': 'audio/mpeg' },
+                });
+            },
+        });
+        const resOpenAi = await customOpenAi.synthesize({ text: '奉天承运', voice: 'chancellor-v1', rate: 1.12, pitch: -5 });
+        assert.equal(resOpenAi.provider, 'custom');
+        assert.equal(resOpenAi.mime, 'audio/mpeg');
+        assert.equal(resOpenAi.audio.toString(), 'CLONE_MP3_BYTES');
+        assert.equal(httpCalls[0].headers.authorization, 'Bearer sk-clone-secret-9988');
+        assert.equal(httpCalls[0].body.model, 'FunAudioLLM/CosyVoice2-0.5B');
+        assert.equal(httpCalls[0].body.voice, 'chancellor-v1');
+        assert.equal(httpCalls[0].body.speed, 1.12);
+        assert.equal(httpCalls[0].body.reference_audio, '/tmp/chancellor-ref.wav');
+
+        store.setCustomConfig({ protocol: 'marshal-json', endpoint: 'http://127.0.0.1:19880/tts-webhook' });
+        const customWebhook = createCustomHttpTtsProvider({
+            getConfig: () => store.getRawCustomConfig(),
+            async fetchImpl(url, init) {
+                httpCalls.push({ url: String(url), body: JSON.parse(init.body) });
+                return Response.json({ audioBase64: makeWav(32).toString('base64'), mime: 'audio/wav', voice: 'chancellor-v1' });
+            },
+        });
+        const resWebhook = await customWebhook.synthesize({ text: '微臣领旨', voice: 'chancellor-v1', rate: 1.05, pitch: -6 });
+        assert.equal(resWebhook.mime, 'audio/wav');
+        assert.equal(httpCalls[1].body.pitch, -6);
+        assert.equal(httpCalls[1].body.refAudio, '/tmp/chancellor-ref.wav');
+    } finally {
+        rmSync(voiceDir, { recursive: true, force: true });
+    }
+
+    // 3. T2 Local Offline Neural TTS: 1-level subdirectory model pack discovery + speed length-scale
+    const modelRoot = mkdtempSync(join(tmpdir(), 'marshal-t2-pack-'));
+    try {
+        const packDir = join(modelRoot, 'vits-zh-aishell3');
+        mkdirSync(packDir, { recursive: true });
+        const onnxFile = join(packDir, 'model.onnx');
+        const tokensFile = join(packDir, 'tokens.txt');
+        const lexiconFile = join(packDir, 'lexicon.txt');
+        writeFileSync(onnxFile, 'FAKE_ONNX');
+        writeFileSync(tokensFile, 'a 1\n');
+        writeFileSync(lexiconFile, '好 h ao3\n');
+        let spawnedArgs = null;
+        const localProvider = createLocalNeuralTtsProvider({
+            modelDir: modelRoot,
+            detect: dir => {
+                // Exercise pack-aware synthesize + listVoices with realistic pack structure
+                return {
+                    kind: 'sherpa-onnx',
+                    bin: '/usr/local/bin/sherpa-onnx-offline-tts',
+                    model: onnxFile,
+                    tokens: tokensFile,
+                    models: [onnxFile],
+                    packs: [{
+                        id: 'vits-zh-aishell3/model',
+                        label: '本地模型 · vits-zh-aishell3 (model)',
+                        file: onnxFile,
+                        tokens: tokensFile,
+                        lexicon: lexiconFile,
+                    }],
+                };
+            },
+            async execFileImpl(_bin, args) {
+                spawnedArgs = args;
+                const outArg = args.find(a => a.startsWith('--output-filename='));
+                writeFileSync(outArg.split('=')[1], makeWav(24));
+            },
+        });
+        const voices = localProvider.listVoices();
+        assert.equal(voices[0]?.id, 'vits-zh-aishell3/model');
+        const localRes = await localProvider.synthesize({ text: '离线模型包测试', voice: 'vits-zh-aishell3/model', rate: 1.25 });
+        assert.equal(localRes.provider, 'local');
+        assert.ok(spawnedArgs.includes(`--vits-model=${onnxFile}`));
+        assert.ok(spawnedArgs.includes(`--vits-tokens=${tokensFile}`));
+        assert.ok(spawnedArgs.includes(`--vits-lexicon=${lexiconFile}`));
+        assert.ok(spawnedArgs.includes('--vits-length-scale=0.8'));
+    } finally {
+        rmSync(modelRoot, { recursive: true, force: true });
+    }
+
+    // 4. Mount routes: per-Agent voice profile persistence, overview projection, and custom-config endpoints
+    const app = voiceFixture();
+    try {
+        const headers = await app.signIn();
+        const saveProfile = await app.request('POST', '/marshal/voice/agent-profile', {
+            agentKey,
+            provider: 'edge',
+            voice: 'zh-CN-YunjianNeural',
+            rate: 1.12,
+            pitch: -5,
+        }, headers);
+        assert.equal(saveProfile.status, 200);
+        assert.deepEqual(saveProfile.body.voiceProfile, {
+            provider: 'edge',
+            voice: 'zh-CN-YunjianNeural',
+            rate: 1.12,
+            pitch: -5,
+        });
+
+        const overview = await app.request('GET', '/marshal/desktop/overview', undefined, headers);
+        assert.equal(overview.status, 200);
+        const chancellorItem = overview.body.agents.items.find(row => row.agentKey === agentKey);
+        assert.deepEqual(chancellorItem?.voiceProfile, {
+            provider: 'edge',
+            voice: 'zh-CN-YunjianNeural',
+            rate: 1.12,
+            pitch: -5,
+        });
+
+        const saveCustom = await app.request('POST', '/marshal/voice/custom-config', {
+            enabled: true,
+            protocol: 'openai-speech',
+            endpoint: 'http://127.0.0.1:9880/v1/audio/speech',
+            apiKey: 'secret-token-1234',
+            defaultVoice: 'clone-1',
+            voices: [{ id: 'clone-1', label: '克隆一号' }],
+        }, headers);
+        assert.equal(saveCustom.status, 200);
+        assert.equal(saveCustom.body.customTts.hasApiKey, true);
+        assert.equal('apiKey' in saveCustom.body.customTts, false);
+
+        const readCfg = await app.request('GET', '/marshal/voice/config', undefined, headers);
+        assert.equal(readCfg.status, 200);
+        assert.equal(readCfg.body.customTts.endpoint, 'http://127.0.0.1:9880/v1/audio/speech');
+        assert.equal(readCfg.body.agentProfiles.chancellor.voice, 'zh-CN-YunjianNeural');
+
+        const resetProfile = await app.request('POST', '/marshal/voice/agent-profile', { agentKey, reset: true }, headers);
+        assert.equal(resetProfile.status, 200);
+        assert.equal(resetProfile.body.voiceProfile, null);
+    } finally {
+        app.close();
+    }
+});
+
+test('dual-track voice execution: [[MARSHAL_DISPATCH]] streaming strip, background task progress, and proactive voice callback', async () => {
+    // 1. Unit test extractVoiceDispatch & token-by-token streaming holdback
+    const parsed = extractVoiceDispatch('臣领旨，这就去查。\n[[MARSHAL_DISPATCH: 检查本机 Antigravity CLI 版本与更新]]');
+    assert.equal(parsed.spokenRaw, '臣领旨，这就去查。');
+    assert.equal(parsed.dispatchTask, '检查本机 Antigravity CLI 版本与更新');
+
+    const engine = createVoiceEngine({
+        llm: {
+            async prepareCall(cfg) {
+                return {
+                    config: cfg,
+                    async *stream() {
+                        for (const tok of ['臣领旨。', '这就去本机核实版本。', '\n[', '[MARSHAL_', 'DISPATCH: 查 agy --version', ']]']) {
+                            yield { type: 'text-delta', text: tok };
+                        }
+                        yield { type: 'finish', reason: { kind: 'stop' } };
+                    },
+                };
+            },
+        },
+        readDefaultModel: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
+    });
+    const streamedEvents = [];
+    for await (const ev of engine.streamVoiceTurn({
+        agent: { name: '丞相', agentId: 'c1' },
+        member: { name: '丞相' },
+        text: '帮我看看 Antigravity CLI 装没装',
+        canDispatchSession: true,
+    })) {
+        streamedEvents.push(ev);
+    }
+    const deltas = streamedEvents.filter(e => e.type === 'delta').map(e => e.text).join('');
+    const sentences = streamedEvents.filter(e => e.type === 'sentence').map(e => e.text);
+    const dispatchEv = streamedEvents.find(e => e.type === 'dispatch');
+    const doneEv = streamedEvents.find(e => e.type === 'done');
+    assert.equal(deltas.includes('MARSHAL_DISPATCH'), false, 'directive never leaks into delta');
+    assert.deepEqual(sentences, ['臣领旨。这就去本机核实版本。'], 'short 4-char opening exclamation merges smoothly with following sentence');
+    const prosodySplitter = createSentenceSplitter({ minChars: 7, maxChars: 120, fastFirstClause: true, firstClauseMinChars: 12, firstSentenceMinChars: 6 });
+    assert.deepEqual(
+        prosodySplitter.push('皇上，臣明白了，您说的是 Antigravity, C, L, I 这个命令行工具。装没装、什么版本、有没有新版可升。'),
+        ['皇上，臣明白了，您说的是 Antigravity, C, L, I 这个命令行工具。', '装没装、什么版本、有没有新版可升。'],
+        'never splits on short Chinese greetings, enumeration顿号, or ASCII commas',
+    );
+    assert.equal(dispatchEv?.task, '查 agy --version');
+    assert.equal(doneEv?.spokenText, '臣领旨。这就去本机核实版本。');
+
+    // 2. End-to-end mount routes: /marshal/voice/turn dispatches background task -> /marshal/voice/events streams live progress & proactive spoken callback
+    let releaseBgTask;
+    const bgGate = new Promise(r => { releaseBgTask = r; });
+    const seenSystemPrompts = [];
+    const app = voiceFixture({
+        llm: {
+            async prepareCall(cfg) {
+                return {
+                    config: cfg,
+                    async *stream(req) {
+                        seenSystemPrompts.push(req.system || '');
+                        const userMsg = req.messages?.[req.messages.length - 1]?.content?.[0]?.text || '';
+                        if (userMsg.includes('【后台真实执行结果】')) {
+                            yield { type: 'text-delta', text: '皇上，查清楚了。本机已安装 Antigravity CLI 二点四点零版，目前已是最新。' };
+                        } else if (userMsg.includes('刚查的结果')) {
+                            yield { type: 'text-delta', text: '回皇上，刚查明已是二点四点零最新版。' };
+                        } else {
+                            yield { type: 'text-delta', text: '臣领旨，这就去查。\n[[MARSHAL_DISPATCH: 检查本机 Antigravity CLI 安装版本与更新]]' };
+                        }
+                        yield { type: 'finish', reason: { kind: 'stop' } };
+                    },
+                };
+            },
+        },
+        async dispatchVoiceTask({ task, onProgress }) {
+            assert.equal(task, '检查本机 Antigravity CLI 安装版本与更新');
+            onProgress('正在执行：终端命令（第 1 步）', 1);
+            await bgGate;
+            return { rawResult: 'agy 2.4.0 (up to date)', failed: false };
+        },
+    });
+    try {
+        const headers = await app.signIn();
+        // Open persistent call event stream BEFORE speaking
+        const eventsRes = await app.request('GET', `/marshal/voice/events?agentKey=${encodeURIComponent(agentKey)}`, undefined, headers);
+        assert.equal(eventsRes.status, 200);
+
+        // Configure fast local webhook custom TTS so callback-audio synthesizes deterministically offline
+        const mockServer = (await import('node:http')).createServer((_req, sres) => {
+            sres.writeHead(200, { 'content-type': 'audio/wav' });
+            sres.end(makeWav(20));
+        });
+        await new Promise(r => mockServer.listen(0, '127.0.0.1', r));
+        const port = mockServer.address().port;
+        try {
+            await app.request('POST', '/marshal/voice/custom-config', {
+                enabled: true,
+                protocol: 'marshal-json',
+                endpoint: `http://127.0.0.1:${port}/tts`,
+            }, headers);
+
+            const turnRes = await app.request('POST', '/marshal/voice/turn', {
+                agentKey,
+                text: '帮我看看本机的 Antigravity CLI 装了没有',
+                ttsProvider: 'custom',
+                inlineTts: false,
+            }, headers);
+            assert.equal(turnRes.status, 200);
+            assert.match(turnRes.text, /event: task-status/);
+            assert.doesNotMatch(turnRes.text, /MARSHAL_DISPATCH/);
+
+            // Release background execution while caller is completely silent!
+            releaseBgTask();
+            for (let i = 0; i < 30; i += 1) {
+                const joined = Buffer.concat(eventsRes.chunks).toString('utf8');
+                if (joined.includes('event: callback-done')) break;
+                await new Promise(r => setTimeout(r, 15));
+            }
+            const sseLog = Buffer.concat(eventsRes.chunks).toString('utf8');
+            assert.match(sseLog, /正在执行：终端命令（第 1 步）/, 'streams live tool step progress');
+            assert.match(sseLog, /event: callback-sentence/, 'proactively streams distilled spoken sentence');
+            assert.match(sseLog, /event: callback-audio/, 'proactively streams synthesized TTS audio');
+            assert.match(sseLog, /event: callback-done/, 'completes proactive callback');
+            assert.match(sseLog, /已完成复命/, 'updates task status to completed');
+
+            // Follow-up turn receives completed background task summary in system prompt
+            await app.request('POST', '/marshal/voice/turn', {
+                agentKey,
+                text: '刚查的结果是什么？',
+                ttsProvider: 'custom',
+                inlineTts: false,
+            }, headers);
+            assert.match(seenSystemPrompts[seenSystemPrompts.length - 1], /agy 2\.4\.0/, 'subsequent turns know real background task outcome');
+        } finally {
+            eventsRes.emit('close');
+            mockServer.close();
+        }
+    } finally {
+        app.close();
+    }
 });

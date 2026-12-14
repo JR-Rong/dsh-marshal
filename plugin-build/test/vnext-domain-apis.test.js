@@ -951,6 +951,13 @@ test('agents stay decoupled from Host Workspaces, unbound 1:1 runs work directly
         const sent = await app.request('POST', '/marshal/agents/direct-session/prompt', { sessionId: 'main', text: '继续推进' }, headers);
         assert.equal(sent.status, 200);
         assert.equal(sent.body.status, 'accepted');
+        const sentImgOnly = await app.request('POST', '/marshal/agents/direct-session/prompt', {
+            sessionId: 'main',
+            text: '',
+            images: [{ mediaType: 'image/png', name: 'shot.png', data: 'aGVsbG8=' }],
+        }, headers);
+        assert.equal(sentImgOnly.status, 200);
+        assert.equal(sentImgOnly.body.status, 'accepted');
     } finally {
         app.close();
         if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

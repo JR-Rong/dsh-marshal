@@ -92,6 +92,32 @@ function fixture(t, component, props = {}, holdPath, uploadReply, {
                 ] },
                 '/marshal/agents/sessions': { sessions: [{ sessionId: 'session-1', title: '规划会话' }] },
                 '/api/task-board/attachments/upload': { attachment },
+                '/marshal/im/state': {
+                    publicBaseUrl: '',
+                    resolvedCallBaseUrl: 'http://192.168.1.8:21081',
+                    agents: [{ agentKey: agent.agentKey, name: '丞相', isPrimary: true }],
+                    wechat: {
+                        bound: false,
+                        state: 'disconnected',
+                        defaultAgentKey: agent.agentKey,
+                        defaultAgentName: '丞相',
+                        voiceReplyMode: 'auto',
+                        login: requests.some(r => r.path === '/marshal/im/wechat/qr-start')
+                            ? { phase: 'qr', qrSvg: '<svg id="wx-qr"/>', message: '请用微信扫码' }
+                            : { phase: 'idle' },
+                    },
+                    feishu: {
+                        bots: requests.some(r => r.path === '/marshal/im/feishu/bot-save')
+                            ? [{ id: 'bot-1', name: '调度官 · 丞相', appId: 'cli_test1', domain: 'feishu', state: 'online', agentKey: agent.agentKey, agentName: '丞相', voiceReplyMode: 'auto' }]
+                            : [],
+                        provision: requests.some(r => r.path === '/marshal/im/feishu/qr-start')
+                            ? { phase: 'waiting', qrSvg: '<svg id="fs-qr"/>', message: '请用飞书扫码' }
+                            : { phase: 'idle' },
+                    },
+                },
+                '/marshal/im/wechat/qr-start': {},
+                '/marshal/im/feishu/qr-start': {},
+                '/marshal/im/feishu/bot-save': {},
             };
             return Response.json({ ok: true, ...replies[path] });
         },
@@ -523,8 +549,35 @@ test('Unmount aborts an outstanding Hub read and unsubscribes the shared event s
     assert.equal(stream.signal.aborted, true);
 });
 
+test('Agents opens WeChat & Feishu IM channels card, renders QR SVGs, and saves manual Feishu bot', async t => {
+    const hub = fixture(t, 'MarshalHubAgentsView');
+    hub.draw();
+    await hub.settle();
+    hub.click('微信与飞书');
+    let tree = await hub.settle();
+    assert.match(text(tree), /微信 & 飞书原生多智能体通道/);
+    hub.click('微信扫码绑定丞相');
+    tree = await hub.settle();
+    const wxImg = hub.one(node => node.tag === 'img' && node.props.alt === '微信绑定二维码');
+    assert.match(wxImg.props.src, /^data:image\/svg\+xml/);
+    hub.click('飞书扫码一键创建机器人');
+    tree = await hub.settle();
+    const fsImg = hub.one(node => node.tag === 'img' && node.props.alt === '飞书一键创建机器人二维码');
+    assert.match(fsImg.props.src, /^data:image\/svg\+xml/);
+    hub.click('手动添加已有飞书应用');
+    hub.change('飞书机器人名称', '调度官 · 丞相');
+    hub.change('飞书 App ID', 'cli_test1');
+    hub.change('飞书 App Secret', 'sec_test1');
+    hub.click('保存并连接飞书机器人');
+    tree = await hub.settle();
+    const saved = hub.requests.find(row => row.path === '/marshal/im/feishu/bot-save');
+    assert.ok(saved, 'posted manual Feishu bot credentials');
+    assert.equal(saved.body.appId, 'cli_test1');
+    assert.match(text(tree), /cli_test1/);
+});
+
 test('Hub shards contain no emoji icons, polling intervals or module-loader calls', () => {
-    for (const name of ['00-core-bootstrap', '28-marshal-panel', '30-ui-kit', '35-cascade-picker', '52-hub-kanban', '54-hub-monitor', '56-hub-agents', '70-plugin-register']) {
+    for (const name of ['00-core-bootstrap', '28-marshal-panel', '30-ui-kit', '35-cascade-picker', '52-hub-kanban', '54-hub-monitor', '55-im-channels', '56-hub-agents', '70-plugin-register']) {
         assert.doesNotMatch(read('src/' + name + '.js'), /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u20E3]|\b(?:setInterval|require)\s*\(/u, name);
     }
     assert.ok(bundle.indexOf('function MemoryPage(') > 0);

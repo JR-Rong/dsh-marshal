@@ -60,9 +60,14 @@
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
       url.pathname += '/desktop'; return { url: url.href, accountLogin: data.accountLogin === true };
     }
-    function NativeBody({ renderFactorySlot }) {
-      return h('div', { className: 'marshal-native-conversation', style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, position: 'relative' } },
-        h('style', null, '.marshal-native-conversation button[aria-haspopup],.marshal-native-conversation button[aria-label^="访问模式"],.marshal-native-conversation button[aria-label^="计划模式"],.marshal-native-conversation button[aria-label*="分支"],.marshal-native-conversation button[aria-label="好的回答"],.marshal-native-conversation button[aria-label="有问题的回答"] { display:none }'),
+    function NativeBody({ renderFactorySlot, nativeSession, sessionId }) {
+      const isDirectNative = nativeSession === true
+        || (typeof sessionId === 'string' && sessionId.length > 0 && !sessionId.startsWith('marshal-view:'));
+      return h('div', {
+        className: 'marshal-native-conversation' + (isDirectNative ? ' marshal-native-conversation--direct' : ' marshal-native-conversation--bridge'),
+        style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, position: 'relative' },
+      },
+        !isDirectNative && h('style', null, '.marshal-native-conversation--bridge button[aria-haspopup]:not([aria-haspopup="listbox"]),.marshal-native-conversation--bridge button[aria-label^="访问模式"],.marshal-native-conversation--bridge button[aria-label^="计划模式"],.marshal-native-conversation--bridge button[aria-label*="分支"],.marshal-native-conversation--bridge button[aria-label="好的回答"],.marshal-native-conversation--bridge button[aria-label="有问题的回答"] { display:none }'),
         renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false }));
     }
 

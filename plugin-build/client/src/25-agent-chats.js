@@ -1,7 +1,105 @@
+    function parseDirectSseFrame(raw, onFrame) {
+      let event = 'message';
+      const dataLines = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || line.startsWith(':')) continue;
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') dataLines.push(value);
+      }
+      if (event !== 'frame' || !dataLines.length) return;
+      try { onFrame(JSON.parse(dataLines.join('\n'))); } catch { /* ignore malformed frame */ }
+    }
+
+    function streamDirectSessionFrames(sessionId, signal, onFrame, onReconnected) {
+      const delays = [1000, 2000, 5000];
+      let retry = 0;
+      let timer;
+      let refreshedOnce = false;
+      let rejectedProof;
+      let everConnected = false;
+
+      const clearTimer = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+      signal.addEventListener('abort', clearTimer, { once: true });
+
+      const loop = async () => {
+        while (!signal.aborted) {
+          let openedAt;
+          try {
+            const proof = rejectedProof !== undefined
+              ? await ensureMemorySession(rejectedProof, signal)
+              : (nativeMemory ? await ensureMemorySession(undefined, signal) : (memoryProof() ?? await ensureMemorySession(undefined, signal)));
+            rejectedProof = undefined;
+            if (signal.aborted) return;
+            const url = new URL('marshal/agents/direct-session/stream?' + new URLSearchParams({ sessionId }), document.baseURI);
+            const response = await fetch(url, {
+              headers: {
+                accept: 'text/event-stream',
+                ...(typeof proof === 'string' ? { 'x-marshal-csrf': proof } : proof),
+              },
+              credentials: 'same-origin',
+              signal,
+            });
+            if (signal.aborted) { void response.body?.cancel().catch(() => {}); return; }
+            if (!response.ok) {
+              void response.body?.cancel().catch(() => {});
+              if (marshalAuthDenied(response.status) && !refreshedOnce) {
+                refreshedOnce = true;
+                rejectedProof = proof;
+                if (nativeMemory && desktopMemorySession === proof) desktopMemorySession = undefined;
+                continue;
+              }
+              if (marshalAuthDenied(response.status)) return;
+            } else if (response.body) {
+              refreshedOnce = false;
+              openedAt = Date.now();
+              if (everConnected) onReconnected?.();
+              everConnected = true;
+              const reader = response.body.getReader();
+              const decoder = new TextDecoder();
+              let buffer = '';
+              try {
+                while (!signal.aborted) {
+                  const { value, done } = await reader.read();
+                  if (done || signal.aborted) break;
+                  buffer += decoder.decode(value, { stream: true });
+                  const chunks = buffer.split(/\r?\n\r?\n/);
+                  buffer = chunks.pop();
+                  for (const chunk of chunks) {
+                    if (signal.aborted) break;
+                    parseDirectSseFrame(chunk, onFrame);
+                  }
+                  if (buffer.length > 1_048_576) break;
+                }
+              } finally {
+                void reader.cancel().catch(() => {});
+                reader.releaseLock();
+              }
+            }
+          } catch (err) {
+            if (signal.aborted || marshalAuthDenied(err?.status)) return;
+          }
+          if (signal.aborted) return;
+          if (openedAt !== undefined && Date.now() - openedAt >= 30_000) retry = 0;
+          const wait = delays[Math.min(retry++, delays.length - 1)];
+          await new Promise(resolve => {
+            timer = setTimeout(() => { timer = undefined; resolve(); }, wait);
+            signal.addEventListener('abort', resolve, { once: true });
+          });
+        }
+      };
+
+      void loop();
+    }
+
     function MarshalAgentEmbeddedPane({ agent, initialSessionId = '', marshalContext, SessionProvider, renderSlot,
       openSession, onStartVoice, onOpenMemory, onShowHistory, historyItems = [] }) {
       const [sessionInfo, setSessionInfo] = React.useState(null);
       const [binding, setBinding] = React.useState(null);
+      const [isNativeDirect, setIsNativeDirect] = React.useState(false);
       const [loading, setLoading] = React.useState(true);
       const [error, setError] = React.useState('');
       const [catalog, setCatalog] = React.useState(null);
@@ -26,6 +124,9 @@
             ...(opts.forceNew ? { forceNew: true } : {}),
           }, true);
           const chosenId = opts.overrideSessionId || opened?.mainSession?.id || opened?.mainSession?.sessionId;
+          if (opened?.created && typeof marshalContext?.sessions?.refresh === 'function') {
+            void Promise.resolve(marshalContext.sessions.refresh()).catch(() => {});
+          }
           setSessionInfo({
             sessionId: chosenId,
             isPrimary: Boolean(opened?.agent?.isPrimary ?? agent?.isPrimary),
@@ -46,32 +147,68 @@
       React.useEffect(() => {
         const sid = sessionInfo?.sessionId;
         if (!sid || typeof marshalContext?.sessions?.retainAgentScope !== 'function') return undefined;
+        // Bind directly to the real local DSH session when available so native
+        // file/image upload (+ menu, drag-drop, clipboard paste), attachment
+        // rendering, slash commands, and composer model controls all work.
+        let directRef = null;
+        try {
+          const candidate = marshalContext.sessions.retainAgentScope(sid);
+          if (typeof candidate?.binding?.session?.open === 'function') {
+            directRef = candidate;
+          } else {
+            candidate?.release?.();
+          }
+        } catch { /* fall back to synthetic bridge */ }
+        if (directRef) {
+          setIsNativeDirect(true);
+          setBinding(directRef);
+          void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          return () => {
+            try { directRef.release?.(); } catch {}
+            setBinding(null);
+            setIsNativeDirect(false);
+          };
+        }
+        setIsNativeDirect(false);
         let disposed = false;
-        let es;
+        let historyFrames = [];
+        let liveFrames = [];
+        let turnOpen = false;
+        let promptEpoch = 0;
+        let promptPending = false;
         const abort = new AbortController();
         const target = { deviceId: 'local', agent: 'dsh', sessionId: sid };
         let bridge;
         try {
           bridge = createSessionBridge(marshalContext, target, async (op, args) => {
             if (op === 'prompt') {
-              const sel = selectionRef.current;
-              const options = (sel.model || sel.reasoning) ? {
-                ...(sel.model ? { model: sel.model } : {}),
-                ...(sel.reasoning ? { reasoning: sel.reasoning } : {}),
-              } : undefined;
-              const res = await fetchJson('marshal/agents/direct-session/prompt', {
-                sessionId: sid,
-                text: args.text,
-                requestId: args.requestId,
-                ...(options ? { options } : {}),
-              }, true);
-              return { ok: Boolean(res?.ok), status: res?.status || 'accepted' };
+              promptEpoch += 1;
+              promptPending = true;
+              try {
+                const sel = selectionRef.current;
+                const options = (sel.model || sel.reasoning) ? {
+                  ...(sel.model ? { model: sel.model } : {}),
+                  ...(sel.reasoning ? { reasoning: sel.reasoning } : {}),
+                } : undefined;
+                const res = await fetchJson('marshal/agents/direct-session/prompt', {
+                  sessionId: sid,
+                  text: args.text,
+                  requestId: args.requestId,
+                  ...(Array.isArray(args.images) && args.images.length ? { images: args.images } : {}),
+                  ...(options ? { options } : {}),
+                }, true);
+                return { ok: Boolean(res?.ok), status: res?.status || 'accepted' };
+              } finally {
+                promptPending = false;
+              }
             }
             if (op === 'interrupt') {
               const res = await fetchJson('marshal/agents/direct-session/interrupt', { sessionId: sid }, true);
               return { ok: Boolean(res?.ok) };
             }
             return { ok: false, code: 'unsupported' };
+          }, frame => {
+            liveFrames.push(frame);
           });
         } catch (err) {
           setError(err?.message || '初始化原生聊天桥失败');
@@ -81,12 +218,23 @@
         setBinding(bridge.reference);
         bridge.availability(true, '');
 
-        void fetchJson('marshal/agents/direct-session/history?' + new URLSearchParams({ sessionId: sid, limit: '100' }), undefined, true, abort.signal)
-          .then(data => {
-            if (disposed) return;
-            bridge.replace(Array.isArray(data?.frames) ? data.frames : []);
-            bridge.running(Boolean(data?.running));
-          }).catch(() => {});
+        const syncHistory = async ({ reconcile = false } = {}) => {
+          const epochAtStart = promptEpoch;
+          try {
+            const data = await fetchJson('marshal/agents/direct-session/history?' + new URLSearchParams({ sessionId: sid, limit: '100' }), undefined, true, abort.signal);
+            if (disposed || abort.signal.aborted) return;
+            historyFrames = Array.isArray(data?.frames) ? data.frames : [];
+            if (reconcile && epochAtStart === promptEpoch && !promptPending && !turnOpen && !data?.running) {
+              liveFrames = [];
+              bridge.replace(historyFrames);
+            } else {
+              bridge.replace([...historyFrames, ...liveFrames]);
+            }
+            bridge.running(Boolean(data?.running || turnOpen));
+          } catch { /* keep live stream view */ }
+        };
+
+        void syncHistory();
 
         void fetchJson('marshal/agents/direct-session/controls?' + new URLSearchParams({ sessionId: sid }), undefined, true, abort.signal)
           .then(ctrl => {
@@ -95,25 +243,26 @@
             if (ctrl.current) setSelection({ model: ctrl.current.model || '', reasoning: ctrl.current.reasoning || '' });
           }).catch(() => {});
 
-        if (typeof EventSource === 'function') {
-          try {
-            es = new EventSource(new URL('marshal/agents/direct-session/stream?' + new URLSearchParams({ sessionId: sid }), document.baseURI).href, { withCredentials: true });
-            es.addEventListener('frame', ev => {
-              if (disposed) return;
-              try {
-                const frame = JSON.parse(ev.data);
-                bridge.append(frame);
-                if (frame?.kind === 'turn.started') bridge.running(true);
-                if (frame?.kind === 'turn.completed') bridge.running(false);
-              } catch { /* ignore malformed frame */ }
-            });
-          } catch { /* EventSource optional in test env */ }
-        }
+        streamDirectSessionFrames(sid, abort.signal, frame => {
+          if (disposed) return;
+          liveFrames.push(frame);
+          bridge.append(frame);
+          if (frame?.kind === 'turn.started') {
+            turnOpen = true;
+            bridge.running(true);
+          }
+          if (frame?.kind === 'turn.completed') {
+            turnOpen = false;
+            bridge.running(false);
+            void syncHistory({ reconcile: true });
+          }
+        }, () => {
+          if (!disposed) void syncHistory({ reconcile: true });
+        });
 
         return () => {
           disposed = true;
           abort.abort();
-          try { es?.close(); } catch {}
           bridge.dispose();
           if (bridgeRef.current === bridge) bridgeRef.current = null;
           setBinding(null);
@@ -152,7 +301,7 @@
               h('div', { style: { fontSize: 11, color: dswTheme.faint } },
                 isPrimary ? ('独立记忆 · 自动统管本机 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定任何代码工作区'))),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            catalog?.models?.length > 0 && h('select', {
+            !isNativeDirect && catalog?.models?.length > 0 && h('select', {
               'aria-label': '对话模型',
               value: selection.model,
               style: { ...uiInput, width: 'auto', maxWidth: 210, padding: '4px 8px', fontSize: 12 },
@@ -160,7 +309,7 @@
             },
               h('option', { value: '' }, '默认模型' + (catalog.current?.model ? ' (' + catalog.current.model.split('/').pop() + ')' : '')),
               ...catalog.models.map(m => h('option', { key: m.id, value: m.id }, m.label))),
-            selectedModel?.efforts?.length > 0 && h('select', {
+            !isNativeDirect && selectedModel?.efforts?.length > 0 && h('select', {
               'aria-label': '推理强度',
               value: selection.reasoning,
               style: { ...uiInput, width: 'auto', padding: '4px 8px', fontSize: 12 },
@@ -183,7 +332,7 @@
             loading && !binding
               ? h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '正在连接 ' + (agent?.name || '智能体') + '…')
               : binding && SessionProvider && renderSlot
-                ? h(SessionProvider, { session: binding, key: binding.sessionId }, renderSlot('marshal.native.body', { canSend: true, reason: '' }))
+                ? h(SessionProvider, { session: binding, key: (sessionInfo?.sessionId || '') + ':' + (binding.sessionId || '') }, renderSlot('marshal.native.body', { canSend: true, reason: '', nativeSession: isNativeDirect }))
                 : h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '当前宿主环境未挂载嵌入式对话组件')),
           drawerOpen && h('aside', { 'aria-label': '名下会话与切换', style: { width: 290, flexShrink: 0, borderLeft: '1px solid ' + dswTheme.border, padding: 12, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 } },
             isPrimary && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
@@ -254,8 +403,10 @@
       }, [initialAgentId]);
 
       const agents = library?.agents ?? [];
-      const selectedAgent = selectedAgentId !== 'all'
-        ? (agents.find(a => a.id === selectedAgentId) ?? (initialAgent && (initialAgent.agentId === selectedAgentId || initialAgent.id === selectedAgentId) ? initialAgent : undefined))
+      const foundAgent = selectedAgentId !== 'all' ? agents.find(a => a.id === selectedAgentId) : undefined;
+      const fallbackAgent = selectedAgentId !== 'all' && initialAgent && (initialAgent.agentId === selectedAgentId || initialAgent.id === selectedAgentId) ? initialAgent : undefined;
+      const selectedAgent = (foundAgent || fallbackAgent)
+        ? { ...fallbackAgent, ...foundAgent, isPrimary: Boolean(foundAgent?.isPrimary || fallbackAgent?.isPrimary) }
         : undefined;
       const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && typeof marshalContext?.sessions?.retainAgentScope === 'function');
       const countForAgent = agent => sessions.filter(s => s.memberId === agent.id || (s.teamId === agent.squadId && s.agentName === agent.name)).length;
@@ -332,7 +483,7 @@
             h('span', { style: { fontSize: 11, opacity: .65 } }, String(countForAgent(agent)))))),
         canEmbedOfficial && mode === 'chat'
           ? h(MarshalAgentEmbeddedPane, {
-              key: selectedAgent.id + ':' + (pickedSessionId || 'main'),
+              key: (selectedAgent.id ?? selectedAgent.agentId ?? selectedAgent.agentKey) + ':' + (pickedSessionId || 'main'),
               agent: selectedAgent,
               initialSessionId: pickedSessionId,
               marshalContext,

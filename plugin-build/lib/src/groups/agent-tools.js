@@ -117,13 +117,25 @@ export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
             return data?.team ?? { members: [] };
         },
         async chat(memberId) {
-            const agent = await findAgent(memberId);
+            const state = await request('/dsh-agents/api/state');
+            const agent = collect(state).find(item => item.id === memberId);
+            if (agent === undefined) throw new Error('agent-not-found');
+            const existing = (state.runs || []).find(run =>
+                run
+                && run.teamId === agent.squadId
+                && run.memberId === memberId
+                && run.status !== 'failed'
+                && (!run.purpose || run.purpose === 'direct')
+                && typeof run.sessionId === 'string'
+                && run.sessionId.length > 0,
+            );
+            if (existing) return existing;
             return chatMember(agent.squadId, memberId, undefined, 'direct');
         },
     };
 }
 
-export function agentToolDefinitions({ agents, service, tasks } = {}) {
+export function agentToolDefinitions({ agents, service, tasks, getIm } = {}) {
     const agentTool = {
         name: 'marshal_agent',
         description: '管理调度官里的智能体（不是小队）：list 列出；create 创建；update 修改；delete 删除；chat 打开/创建该智能体的常驻会话，返回 sessionId。修改会整条替换定义，清空的字段恢复默认。',
@@ -271,6 +283,35 @@ export function agentToolDefinitions({ agents, service, tasks } = {}) {
             },
         };
         tools.push(taskTool);
+    }
+    if (typeof getIm === 'function') {
+        tools.push({
+            name: 'marshal_im',
+            description: '调度官微信/飞书通道：status查绑定状态；send主动向机主微信或飞书推送文字、图片/文件（filePath）或专属音色语音条（voice:true）；call_link生成实时语音通话链接。',
+            parameters: {
+                action: { type: 'string', required: true, enum: ['status', 'send', 'call_link'] },
+                channel: { type: 'string', enum: ['auto', 'wechat', 'feishu'], description: '目标通道，默认 auto' },
+                botId: { type: 'string', description: '飞书指定机器人 ID（可选）' },
+                to: { type: 'string', description: '收件人或群 chatId（留空发最近活跃会话）' },
+                text: { type: 'string', description: '发送的消息正文' },
+                filePath: { type: 'string', description: '要发送的本地图片或文件绝对路径' },
+                voice: { type: 'boolean', description: '是否同时合成原生语音气泡发送' },
+                includeCallLink: { type: 'boolean', description: '是否附带一键实时语音通话链接' },
+            },
+            output: { schema: textOutput(), render },
+            async execute(args) {
+                const im = getIm();
+                if (!im) throw new Error('IM 通道服务尚未就绪');
+                if (args.action === 'status') return JSON.stringify(await im.getPublicState());
+                if (args.action === 'call_link') {
+                    const st = await im.getPublicState();
+                    const key = st.agents?.find(a => a.isPrimary)?.agentKey || st.agents?.[0]?.agentKey || '';
+                    return JSON.stringify(im.mintCallTicket(key));
+                }
+                if (args.action === 'send') return JSON.stringify(await im.proactiveSend(args));
+                throw new Error('unknown marshal_im action');
+            },
+        });
     }
     for (const tool of tools) tool.parameters = specToJsonSchema(tool.parameters);
     return tools;

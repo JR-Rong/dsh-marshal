@@ -581,7 +581,7 @@ function applyNode(ctx, config) {
             ctx.logger.warn(`marshal: embedded task-board inject skipped: ${errorName(error)}`);
         }
         try {
-            mountGroups(ctx, config, { logger: ctx.logger, memory: agentMemoryService });
+            mountGroups(ctx, config, { logger: ctx.logger, memory: agentMemoryService, callServer: true });
         }
         catch (error) {
             ctx.logger.warn(`marshal: groups unavailable: ${errorName(error)}`);
