@@ -647,13 +647,18 @@ window.__ModuleLoader__.load({
         const incidentCount = summary?.items
           ? affected.size : Math.max(0, (summary?.totalCount ?? 0) - (summary?.countsByKind?.['memory-proposal'] ?? 0));
         // Team display order is editable; the fixed primary follows member creation time.
-        const directory = new Map((overview?.agents?.items ?? []).map(agent => [agent.agentKey, agent]));
-        const agents = (library?.teams ?? []).filter(isAgentTeam).flatMap(team => (team.members ?? []).flatMap(member => {
+        const overviewAgents = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const directory = new Map(overviewAgents.map(agent => [agent.agentKey, agent]));
+        const libraryAgents = (library?.teams ?? []).filter(isAgentTeam).flatMap(team => (team.members ?? []).flatMap(member => {
           const agent = directory.get(`${overview?.host?.deviceId}/${team.id}/${member.id}`);
           return agent ? [{ ...agent, model: member.model, name: member.name || agent.name,
             createdAt: member.createdAt ?? team.createdAt }] : [];
-        })).sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity));
-        merge('core', results.some(result => result.status === 'rejected'), previous => ({
+        }));
+        const agents = (libraryAgents.length > 0 ? libraryAgents : overviewAgents.filter(agent => agent.resident !== false))
+          .sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity));
+        const coreIncomplete = results[0].status === 'rejected' || results[1].status === 'rejected'
+          || (results[2].status === 'rejected' && overviewAgents.length === 0);
+        merge('core', coreIncomplete, previous => ({
           loading: false,
           count: incidentCount + memory, agents,
           rooms: markRooms(previous.rooms),
@@ -5258,6 +5263,7 @@ window.__ModuleLoader__.load({
     const nativeMemory = window.location.protocol === 'dsh-app:' && window.location.hostname === 'app';
     let desktopMemorySession;
     let memorySessionFlight;
+    let preferMarshalAgentsRoute = false;
     function readBrowserCookie(name) {
       const parts = String(document.cookie || '').split(';');
       for (const part of parts) {
@@ -5326,7 +5332,13 @@ window.__ModuleLoader__.load({
       }
     }
     async function fetchJson(path, body, workspaceAuth = false, signal, beforeSend) {
-      const memory = String(path).startsWith('marshal/memory') && !String(path).startsWith('marshal/memory/session');
+      const rawPath = String(path);
+      const isAgentsApi = rawPath.startsWith('dsh-agents/api/');
+      const fallbackAgentsPath = isAgentsApi ? 'marshal/agents/' + rawPath.slice('dsh-agents/api/'.length) : null;
+      if (isAgentsApi && preferMarshalAgentsRoute) {
+        return fetchJson(fallbackAgentsPath, body, true, signal, beforeSend);
+      }
+      const memory = rawPath.startsWith('marshal/memory') && !rawPath.startsWith('marshal/memory/session');
       const authenticated = memory || workspaceAuth;
       const url = new URL(path, document.baseURI);
       const send = proof => {
@@ -5347,14 +5359,21 @@ window.__ModuleLoader__.load({
       const proof = authenticated ? await ensureMemorySession(undefined, signal) : undefined;
       let response = await send(proof);
       let data = await readJson(response);
-      if (authenticated && (response.status === 401 || data?.code === 'memory-csrf-mismatch')) {
+      if (authenticated && (response.status === 401 || data?.code === 'unauthorized' || data?.code === 'memory-csrf-mismatch')) {
         signal?.throwIfAborted();
         beforeSend?.();
         response = await send(await ensureMemorySession(proof, signal));
         data = await readJson(response);
       }
+      if (isAgentsApi && !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)) {
+        try {
+          const fallbackData = await fetchJson(fallbackAgentsPath, body, true, signal, beforeSend);
+          preferMarshalAgentsRoute = true;
+          return fallbackData;
+        } catch { /* fall through and report original error */ }
+      }
       if (!response.ok || data?.ok === false) throw requestError(response, data, authenticated);
-      if (body !== undefined && String(path).startsWith('dsh-agents/api/')) {
+      if (body !== undefined && (isAgentsApi || rawPath.startsWith('marshal/agents/'))) {
         try { window.dispatchEvent(new CustomEvent('marshal:agents-changed')); } catch {}
       }
       return data;
@@ -8754,6 +8773,255 @@ window.__ModuleLoader__.load({
             }));
         }));
     }
+    function mvImStateLabel(st) {
+      return st === 'online' ? '● 在线直连中'
+        : st === 'connecting' ? '● 正在连接…'
+        : st === 'reconnecting' ? '● 断线重连中…'
+        : st === 'paused' ? '● 凭证已过期（请重新扫码）'
+        : st === 'error' ? '● 连接异常'
+        : '○ 未连接';
+    }
+
+    function mvExtractWechatBots(wx) {
+      if (!wx || typeof wx !== 'object') return [];
+      if (Array.isArray(wx.bots)) return wx.bots;
+      if (wx.bound) {
+        return [{
+          id: 'wechat-primary',
+          name: '微信 · ' + (wx.defaultAgentName || '丞相'),
+          accountId: wx.accountId || '',
+          userId: wx.userId || '',
+          agentKey: wx.defaultAgentKey || '',
+          agentName: wx.defaultAgentName || '丞相',
+          voiceReplyMode: wx.voiceReplyMode || 'auto',
+          state: wx.state || 'disconnected',
+          error: wx.error || '',
+          bound: true,
+          enabled: wx.enabled !== false,
+        }];
+      }
+      return [];
+    }
+
+    function MarshalAgentImInlinePanel({ agent, imState, onRefreshIm }) {
+      const [busy, setBusy] = React.useState(false);
+      const [notice, setNotice] = React.useState('');
+      const [error, setError] = React.useState('');
+      const [verifyCode, setVerifyCode] = React.useState('');
+      const [fsDomain, setFsDomain] = React.useState('feishu');
+      const [manualOpen, setManualOpen] = React.useState(false);
+      const [fsDraft, setFsDraft] = React.useState({ name: '', appId: '', appSecret: '', voiceReplyMode: 'auto' });
+
+      const agentKey = agent?.agentKey || (agent?.teamId + '/' + agent?.agentId) || '';
+      const agentName = agent?.name || agent?.agentId || '智能体';
+      const wx = imState?.wechat || {};
+      const fs = imState?.feishu || { bots: [], provision: {} };
+      const wxBots = mvExtractWechatBots(wx);
+      const fsBots = Array.isArray(fs.bots) ? fs.bots : [];
+      const myWxBots = wxBots.filter(b => b.agentKey === agentKey || (!b.agentKey && agent?.isPrimary));
+      const myFsBots = fsBots.filter(b => b.agentKey === agentKey || (!b.agentKey && agent?.isPrimary));
+      const wxLogin = wx.provision || wx.login || {};
+      const fsProv = fs.provision || {};
+      const isMyWxLogin = wxLogin.phase && wxLogin.phase !== 'idle' && (!wxLogin.agentKey || wxLogin.agentKey === agentKey);
+      const isMyFsProv = fsProv.phase && fsProv.phase !== 'idle' && (!fsProv.agentKey || fsProv.agentKey === agentKey);
+      const svgSrc = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+
+      const run = async (fn, okMsg = '') => {
+        setBusy(true); setError(''); if (okMsg) setNotice('');
+        try {
+          await fn();
+          if (okMsg) setNotice(okMsg);
+          if (onRefreshIm) onRefreshIm();
+        } catch (err) {
+          setError(err?.message || String(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      return h('div', { className: 'mv-stack', 'aria-label': '智能体专属微信与飞书设置', style: { padding: '10px 12px', borderRadius: 8, border: '1px solid ' + dswTheme.border } },
+        h('div', { className: 'mv-line', style: { justifyContent: 'space-between' } },
+          h('strong', null, '「' + agentName + '」专属微信 & 飞书机器人绑定'),
+          h('span', { className: 'mv-muted', style: { fontSize: 12 } }, '每个智能体可独立绑定自己的微信和飞书机器人，私聊消息直达本尊会话')),
+        error && h('div', { className: 'mv-danger', role: 'alert' }, error),
+        notice && h('div', { className: 'mv-muted', role: 'status' }, notice),
+
+        /* Per-agent WeChat block */
+        h('div', { className: 'mv-stack', style: { gap: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid ' + dswTheme.border } },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('strong', null, '专属微信机器人'),
+              myWxBots.length > 0
+                ? h('span', { className: myWxBots[0].state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(myWxBots[0].state) + (myWxBots[0].accountId ? ' (' + myWxBots[0].accountId + ')' : ''))
+                : h('span', { className: 'mv-muted' }, '○ 未绑定')),
+            h('div', { className: 'mv-actions' },
+              myWxBots.length === 0 && h(MvButton, {
+                label: isMyWxLogin && (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + agentName),
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { agentKey, name: '微信 · ' + agentName }, true)),
+              }),
+              isMyWxLogin && (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
+                label: '取消微信扫码',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
+              }))),
+          ...myWxBots.map(bot => h('div', { key: bot.id, className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('span', null, bot.name || ('微信 · ' + agentName)),
+              bot.error && h('span', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色微信语音模式-' + bot.id,
+                value: bot.voiceReplyMode || 'auto',
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => void run(() => fetchJson('marshal/im/wechat/bot-save', { id: bot.id, voiceReplyMode: e.target.value }, true), '已更新微信语音回复模式'),
+              },
+                h('option', { value: 'auto' }, '智能跟随语音'),
+                h('option', { value: 'always' }, '始终附带语音'),
+                h('option', { value: 'off' }, '仅文字')),
+              h(MvButton, {
+                label: '发微信测试',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/test-send', { channel: 'wechat', botId: bot.id, agentKey, includeCallLink: true }, true), '已发送微信测试问候与通话专线'),
+              }),
+              h(MvButton, {
+                label: '换绑微信',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey, name: bot.name }, true)),
+              }),
+              h(MvButton, {
+                label: '解绑微信',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/unbind', { botId: bot.id }, true), '已解绑该智能体的微信机器人'),
+              })))),
+          isMyWxLogin && (wxLogin.qrSvg || wxLogin.message) && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', paddingTop: 4 } },
+            wxLogin.message && h('div', { className: 'mv-muted' }, wxLogin.message),
+            wxLogin.qrSvg && h('img', {
+              alt: '微信绑定二维码',
+              src: svgSrc(wxLogin.qrSvg),
+              style: { width: 176, height: 176, background: '#fff', padding: 8, borderRadius: 10 },
+            }),
+            wxLogin.phase === 'verifycode' && h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '微信配对验证码',
+                value: verifyCode,
+                placeholder: '输入手机微信显示的验证码',
+                style: { ...uiInput, width: 190 },
+                onChange: e => setVerifyCode(e.target.value),
+              }),
+              h(MvButton, {
+                label: '提交验证码',
+                disabled: busy || !verifyCode.trim(),
+                onClick: () => void run(async () => {
+                  await fetchJson('marshal/im/wechat/verify-code', { code: verifyCode.trim() }, true);
+                  setVerifyCode('');
+                }, '验证码已提交'),
+              })))),
+
+        /* Per-agent Feishu block */
+        h('div', { className: 'mv-stack', style: { gap: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid ' + dswTheme.border } },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('strong', null, '专属飞书机器人'),
+              myFsBots.length > 0
+                ? h('span', { className: myFsBots[0].state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(myFsBots[0].state) + ' (' + myFsBots[0].appId + ')')
+                : h('span', { className: 'mv-muted' }, '○ 未绑定')),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色飞书平台-' + agentKey,
+                value: fsDomain,
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => setFsDomain(e.target.value),
+              },
+                h('option', { value: 'feishu' }, '飞书 (feishu.cn)'),
+                h('option', { value: 'lark' }, 'Lark (larksuite.com)')),
+              h(MvButton, {
+                label: isMyFsProv && fsProv.phase === 'waiting' ? '重新生成飞书二维码' : '飞书扫码创建机器人',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/feishu/qr-start', { domain: fsDomain, agentKey, ...(myFsBots[0]?.id ? { botId: myFsBots[0].id } : {}) }, true)),
+              }),
+              isMyFsProv && fsProv.phase === 'waiting' && h(MvButton, {
+                label: '取消飞书扫码',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/feishu/qr-cancel', {}, true)),
+              }),
+              h(MvButton, {
+                label: manualOpen ? '收起手动密钥' : '填入已有飞书应用',
+                onClick: () => setManualOpen(v => !v),
+              }))),
+          ...myFsBots.map(bot => h('div', { key: bot.id, className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('span', null, bot.name + ' (' + bot.appId + ')'),
+              bot.error && h('span', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色飞书语音模式-' + bot.id,
+                value: bot.voiceReplyMode || 'auto',
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => void run(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, voiceReplyMode: e.target.value }, true), '已更新飞书语音回复模式'),
+              },
+                h('option', { value: 'auto' }, '智能跟随语音'),
+                h('option', { value: 'always' }, '始终附带语音'),
+                h('option', { value: 'off' }, '仅文字')),
+              h(MvButton, {
+                label: '发飞书测试',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/test-send', { channel: 'feishu', botId: bot.id, agentKey, includeCallLink: true }, true), '已发送飞书测试卡片与通话按钮'),
+              }),
+              h(MvButton, {
+                label: '移除飞书',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/feishu/bot-delete', { id: bot.id }, true), '已移除该智能体的飞书机器人'),
+              })))),
+          isMyFsProv && (fsProv.qrSvg || fsProv.message) && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', paddingTop: 4 } },
+            fsProv.message && h('div', { className: 'mv-muted' }, fsProv.message),
+            fsProv.qrSvg && h('img', {
+              alt: '飞书一键创建机器人二维码',
+              src: svgSrc(fsProv.qrSvg),
+              style: { width: 176, height: 176, background: '#fff', padding: 8, borderRadius: 10 },
+            })),
+          manualOpen && h('div', { className: 'mv-actions' },
+            h('input', {
+              'aria-label': '角色飞书机器人名称',
+              value: fsDraft.name,
+              placeholder: '备注名（默认：飞书 · ' + agentName + '）',
+              style: { ...uiInput, width: 180 },
+              onChange: e => setFsDraft(p => ({ ...p, name: e.target.value })),
+            }),
+            h('input', {
+              'aria-label': '角色飞书 App ID',
+              value: fsDraft.appId,
+              placeholder: 'App ID (cli_...)',
+              style: { ...uiInput, flex: 1 },
+              onChange: e => setFsDraft(p => ({ ...p, appId: e.target.value })),
+            }),
+            h('input', {
+              type: 'password',
+              'aria-label': '角色飞书 App Secret',
+              value: fsDraft.appSecret,
+              placeholder: 'App Secret',
+              style: { ...uiInput, flex: 1 },
+              onChange: e => setFsDraft(p => ({ ...p, appSecret: e.target.value })),
+            }),
+            h(MvButton, {
+              label: '保存并连接飞书',
+              disabled: busy || !fsDraft.appId.trim() || !fsDraft.appSecret.trim(),
+              onClick: () => void run(async () => {
+                await fetchJson('marshal/im/feishu/bot-save', {
+                  ...(myFsBots[0]?.id ? { id: myFsBots[0].id } : {}),
+                  name: fsDraft.name.trim() || ('飞书 · ' + agentName),
+                  domain: fsDomain,
+                  appId: fsDraft.appId.trim(),
+                  appSecret: fsDraft.appSecret.trim(),
+                  agentKey,
+                  voiceReplyMode: fsDraft.voiceReplyMode,
+                }, true);
+                setFsDraft({ name: '', appId: '', appSecret: '', voiceReplyMode: 'auto' });
+                setManualOpen(false);
+              }, '已为「' + agentName + '」保存并启动飞书机器人'),
+            }))));
+    }
+
     function MarshalImChannelsCard({ agents = [] }) {
       const [imState, setImState] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
@@ -8762,6 +9030,7 @@ window.__ModuleLoader__.load({
       const [verifyCode, setVerifyCode] = React.useState('');
       const [publicUrlDraft, setPublicUrlDraft] = React.useState('');
       const publicUrlTouchedRef = React.useRef(false);
+      const [wechatQrAgentKey, setWechatQrAgentKey] = React.useState('');
       const [feishuQrAgentKey, setFeishuQrAgentKey] = React.useState('');
       const [feishuQrDomain, setFeishuQrDomain] = React.useState('feishu');
       const [manualOpen, setManualOpen] = React.useState(false);
@@ -8806,65 +9075,68 @@ window.__ModuleLoader__.load({
         isPrimary: Boolean(a.isPrimary),
       })));
       const wx = imState?.wechat || {};
+      const wxBots = mvExtractWechatBots(wx);
       const fs = imState?.feishu || { bots: [], provision: {} };
-      const wxLogin = wx.login || {};
+      const wxLogin = wx.provision || wx.login || {};
       const fsProv = fs.provision || {};
       const svgSrc = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 
-      const stateLabel = st => st === 'online' ? '● 在线直连中'
-        : st === 'connecting' ? '● 正在连接…'
-        : st === 'reconnecting' ? '● 断线重连中…'
-        : st === 'paused' ? '● 凭证已过期（请重新扫码）'
-        : st === 'error' ? '● 连接异常'
-        : '○ 未连接';
+      const selectedWxTarget = rosterOptions.find(a => a.agentKey === wechatQrAgentKey)
+        || rosterOptions.find(a => a.isPrimary)
+        || rosterOptions[0]
+        || { agentKey: '', name: '丞相' };
+      const selectedWxName = selectedWxTarget?.name || '丞相';
+      const onlineWxCount = wxBots.filter(b => b.state === 'online').length;
 
       return h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '微信与飞书直连通道' },
         h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
           h('div', null,
-            h('strong', null, '微信 & 飞书原生多智能体通道（100% 直连本机丞相与众尚书本尊 · 免公网 IP）'),
+            h('strong', null, '微信 & 飞书原生多智能体通道（支持每个智能体独立绑定专属微信与飞书机器人 · 免公网 IP）'),
             h('div', { className: 'mv-muted', style: { fontSize: 12, marginTop: 2 } },
-              '支持双向文字、图片、文件、原生语音气泡（SenseVoice 听语音 + 各智能体专属音色回语音），发送 /call 或说“打个电话”一键拉起实时免提通话。')),
+              '每个智能体均可拥有自己的微信和飞书机器人（也可在下方各智能体卡片点击「配置微信/飞书」单独绑定）；支持双向文字、图片、文件、专属音色语音与 /call 实时免提通话。')),
           h(MvButton, { label: '刷新状态', disabled: busy, onClick: () => void loadImState() })),
 
         error && h('div', { className: 'mv-danger', role: 'alert' }, error),
         notice && h('div', { className: 'mv-muted', role: 'status' }, notice),
 
-        /* 1. WeChat Official iLink Card */
+        /* 1. WeChat Multi-Bot Official iLink Card */
         h('div', { className: 'mv-agent-card mv-stack', 'aria-label': '微信官方通道' },
           h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
-            h('div', { className: 'mv-line' },
-              h('strong', null, '1. 个人微信通道（腾讯官方 iLink 扫码网关）'),
-              h('span', { className: wx.state === 'online' ? 'mv-online' : 'mv-muted' }, wx.bound ? (stateLabel(wx.state) + ' · 默认直连：' + (wx.defaultAgentName || '丞相')) : '○ 未扫码绑定')),
+            h('div', null,
+              h('div', { className: 'mv-line' },
+                h('strong', null, '1. 个人微信多机器人通道（腾讯官方 iLink 扫码网关 · 支持每个智能体独立绑定）'),
+                h('span', { className: onlineWxCount > 0 ? 'mv-online' : 'mv-muted' },
+                  wxBots.length > 0 ? ('已绑定 ' + wxBots.length + ' 个微信机器人 · 在线 ' + onlineWxCount + ' 个') : '○ 尚未绑定微信机器人')),
+              h('div', { className: 'mv-muted', style: { fontSize: 12 } },
+                '选择目标智能体后点击扫码即可为该智能体接入专属微信机器人；已绑定的机器人互不干扰，同时保持独立长连接。')),
             h('div', { className: 'mv-actions' },
-              !wx.bound && h(MvButton, {
-                label: wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' ? '刷新微信二维码' : '微信扫码绑定丞相',
+              h('select', {
+                'aria-label': '微信扫码绑定智能体',
+                value: wechatQrAgentKey,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setWechatQrAgentKey(e.target.value),
+              },
+                h('option', { value: '' }, '绑定至：主智能体（丞相）'),
+                ...rosterOptions.map(a => {
+                  const hasWx = wxBots.some(b => b.agentKey === a.agentKey);
+                  return h('option', { key: a.agentKey, value: a.agentKey },
+                    '绑定至：' + a.name + (a.isPrimary ? '（主）' : '') + (hasWx ? ' [已绑微信]' : ''));
+                })),
+              h(MvButton, {
+                label: (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + selectedWxName),
                 disabled: busy,
-                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {}, true)),
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {
+                  agentKey: wechatQrAgentKey || selectedWxTarget?.agentKey || '',
+                  name: '微信 · ' + selectedWxName,
+                }, true)),
               }),
               (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
                 label: '取消扫码',
                 disabled: busy,
                 onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
-              }),
-              wx.bound && h(MvButton, {
-                label: '发微信测试消息',
-                disabled: busy,
-                onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'wechat', includeCallLink: true }, true), '已向您的微信发送测试问候与实时通话专线（若尚未在微信发过首条消息，请先在微信向机器人发一句“你好”激活窗口）'),
-              }),
-              wx.bound && h(MvButton, {
-                label: '重新扫码',
-                disabled: busy,
-                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {}, true)),
-              }),
-              wx.bound && h(MvButton, {
-                label: '解绑微信',
-                disabled: busy,
-                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/unbind', {}, true), '已解绑微信通道'),
               }))),
 
-          wx.error && h('div', { className: 'mv-danger' }, wx.error),
-
-          (wxLogin.qrSvg || wxLogin.message) && wxLogin.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
+          (wxLogin.qrSvg || wxLogin.message) && wxLogin.phase && wxLogin.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
             wxLogin.message && h('div', { className: 'mv-muted' }, wxLogin.message),
             wxLogin.qrSvg && h('img', {
               alt: '微信绑定二维码',
@@ -8888,36 +9160,67 @@ window.__ModuleLoader__.load({
                 }, '验证码已提交'),
               }))),
 
-          h('div', { className: 'mv-actions' },
-            h('label', { className: 'mv-line' },
-              h('span', { className: 'mv-muted' }, '默认直连智能体：'),
-              h('select', {
-                'aria-label': '微信默认智能体',
-                value: wx.defaultAgentKey || '',
-                style: { ...uiInput, width: 'auto' },
-                onChange: e => void runImAction(() => fetchJson('marshal/im/config', { wechat: { defaultAgentKey: e.target.value } }, true), '已更新微信默认直连智能体'),
-              },
-                ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, a.name + (a.isPrimary ? '（驻机主智能体）' : ''))))),
-            h('label', { className: 'mv-line' },
-              h('span', { className: 'mv-muted' }, '语音条回复：'),
-              h('select', {
-                'aria-label': '微信语音回复模式',
-                value: wx.voiceReplyMode || 'auto',
-                style: { ...uiInput, width: 'auto' },
-                onChange: e => void runImAction(() => fetchJson('marshal/im/config', { wechat: { voiceReplyMode: e.target.value } }, true), '已更新微信语音回复模式'),
-              },
-                h('option', { value: 'auto' }, '智能跟随（发语音或要求语音即回专属音色语音）'),
-                h('option', { value: 'always' }, '始终附带专属音色语音音频'),
-                h('option', { value: 'off' }, '仅回复文字'))),
-            h('span', { className: 'mv-muted', style: { fontSize: 12 } }, '微信内可发 /agents 看名册、@尚书名 点名，或发 /call 打电话'))),
+          wxBots.length > 0
+            ? h('div', { className: 'mv-stack' },
+                ...wxBots.map(bot => h('div', {
+                  key: bot.id,
+                  style: { padding: '8px 12px', borderRadius: 8, border: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
+                },
+                  h('div', { className: 'mv-stack', style: { gap: 2 } },
+                    h('div', { className: 'mv-line' },
+                      h('strong', null, bot.name || ('微信 · ' + (bot.agentName || '丞相'))),
+                      bot.accountId && h('span', { className: 'mv-muted' }, '(' + bot.accountId + ')'),
+                      h('span', { className: bot.state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(bot.state)),
+                      h('span', { className: 'mv-muted' }, '· 直连：' + (bot.agentName || '丞相'))),
+                    bot.error && h('div', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+                  h('div', { className: 'mv-actions' },
+                    h('select', {
+                      'aria-label': '修改微信机器人绑定-' + bot.id,
+                      value: bot.agentKey || '',
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => {
+                        const nextAgent = rosterOptions.find(a => a.agentKey === e.target.value);
+                        void runImAction(() => fetchJson('marshal/im/wechat/bot-save', {
+                          id: bot.id,
+                          agentKey: e.target.value,
+                          ...(nextAgent?.name ? { name: '微信 · ' + nextAgent.name } : {}),
+                        }, true), '已更新该微信机器人绑定的智能体');
+                      },
+                    },
+                      ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '直连：' + a.name + (a.isPrimary ? '（主）' : '')))),
+                    h('select', {
+                      'aria-label': '修改微信语音模式-' + bot.id,
+                      value: bot.voiceReplyMode || 'auto',
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => void runImAction(() => fetchJson('marshal/im/wechat/bot-save', { id: bot.id, voiceReplyMode: e.target.value }, true), '已更新该微信机器人的语音回复模式'),
+                    },
+                      h('option', { value: 'auto' }, '语音：智能跟随'),
+                      h('option', { value: 'always' }, '语音：始终回复'),
+                      h('option', { value: 'off' }, '语音：仅文字')),
+                    h(MvButton, {
+                      label: '发测试消息',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'wechat', botId: bot.id, agentKey: bot.agentKey, includeCallLink: true }, true), '已向微信发送测试问候与实时通话专线'),
+                    }),
+                    h(MvButton, {
+                      label: '重新扫码',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey: bot.agentKey, name: bot.name }, true)),
+                    }),
+                    h(MvButton, {
+                      label: '解绑',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/unbind', { botId: bot.id }, true), '已解绑该微信机器人'),
+                    })))))
+            : h('div', { className: 'mv-muted', style: { fontSize: 12 } }, '尚未绑定微信机器人。在上方选择任意智能体并点击「微信扫码绑定…」即可为该智能体接入专属微信机器人。')),
 
         /* 2. Feishu / Lark Multi-Bot Card */
         h('div', { className: 'mv-agent-card mv-stack', 'aria-label': '飞书官方通道' },
           h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
             h('div', null,
-              h('strong', null, '2. 飞书 / Lark 通道（官方 WebSocket 长连接 · 支持多机器人分别绑定丞相与六部尚书）'),
+              h('strong', null, '2. 飞书 / Lark 多机器人通道（官方 WebSocket 长连接 · 支持每个智能体独立绑定）'),
               h('div', { className: 'mv-muted', style: { fontSize: 12 } },
-                '可一键用飞书扫码自动创建机器人，或填入已有自建应用 App ID / Secret；为多位尚书各绑一个机器人后拉进同一飞书群即可 @谁谁回。')),
+                '可一键用飞书扫码为任意智能体自动创建专属机器人，或填入已有自建应用 App ID / Secret；为多位智能体各绑一个机器人后拉进同一飞书群即可 @谁谁回。')),
             h('div', { className: 'mv-actions' },
               h(MvButton, {
                 label: manualOpen ? '收起手动配置' : '手动添加已有飞书应用',
@@ -8932,7 +9235,11 @@ window.__ModuleLoader__.load({
               onChange: e => setFeishuQrAgentKey(e.target.value),
             },
               h('option', { value: '' }, '绑定至：主智能体（丞相）'),
-              ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '绑定至：' + a.name + (a.isPrimary ? '（主）' : '')))),
+              ...rosterOptions.map(a => {
+                const hasFs = (fs.bots || []).some(b => b.agentKey === a.agentKey);
+                return h('option', { key: a.agentKey, value: a.agentKey },
+                  '绑定至：' + a.name + (a.isPrimary ? '（主）' : '') + (hasFs ? ' [已绑飞书]' : ''));
+              })),
             h('select', {
               'aria-label': '飞书扫码平台',
               value: feishuQrDomain,
@@ -9002,14 +9309,14 @@ window.__ModuleLoader__.load({
                 onChange: e => setBotDraft(p => ({ ...p, appSecret: e.target.value })),
               }),
               h('select', {
-                'aria-label': '飞书语音回复模式',
+                'aria-label': '飞书语音模式',
                 value: botDraft.voiceReplyMode,
                 style: { ...uiInput, width: 'auto' },
                 onChange: e => setBotDraft(p => ({ ...p, voiceReplyMode: e.target.value })),
               },
-                h('option', { value: 'auto' }, '发语音即回 Opus 语音气泡'),
-                h('option', { value: 'always' }, '始终附带 Opus 语音气泡'),
-                h('option', { value: 'off' }, '仅文字卡片')),
+                h('option', { value: 'auto' }, '智能跟随语音'),
+                h('option', { value: 'always' }, '始终回复语音条'),
+                h('option', { value: 'off' }, '仅文字')),
               h(MvButton, {
                 label: '保存并连接飞书机器人',
                 disabled: busy || !botDraft.appId.trim() || !botDraft.appSecret.trim(),
@@ -9030,7 +9337,7 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'mv-line' },
                       h('strong', null, bot.name),
                       h('span', { className: 'mv-muted' }, '(' + bot.appId + ')'),
-                      h('span', null, stateLabel(bot.state)),
+                      h('span', { className: bot.state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(bot.state)),
                       h('span', { className: 'mv-muted' }, '· 直连：' + bot.agentName)),
                     bot.error && h('div', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
                   h('div', { className: 'mv-actions' },
@@ -9040,11 +9347,20 @@ window.__ModuleLoader__.load({
                       style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
                       onChange: e => void runImAction(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, agentKey: e.target.value, voiceReplyMode: bot.voiceReplyMode, domain: bot.domain, name: bot.name }, true), '已更新该飞书机器人绑定的智能体'),
                     },
-                      ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '直连：' + a.name))),
+                      ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '直连：' + a.name + (a.isPrimary ? '（主）' : '')))),
+                    h('select', {
+                      'aria-label': '修改飞书语音模式-' + bot.id,
+                      value: bot.voiceReplyMode || 'auto',
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => void runImAction(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, voiceReplyMode: e.target.value }, true), '已更新该飞书机器人的语音回复模式'),
+                    },
+                      h('option', { value: 'auto' }, '语音：智能跟随'),
+                      h('option', { value: 'always' }, '语音：始终回复'),
+                      h('option', { value: 'off' }, '语音：仅文字')),
                     h(MvButton, {
                       label: '发测试卡片',
                       disabled: busy,
-                      onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'feishu', botId: bot.id, includeCallLink: true }, true), '已发送飞书测试卡片与实时通话按钮'),
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'feishu', botId: bot.id, agentKey: bot.agentKey, includeCallLink: true }, true), '已发送飞书测试卡片与实时通话按钮'),
                     }),
                     h(MvButton, {
                       label: '移除',
@@ -9075,7 +9391,7 @@ window.__ModuleLoader__.load({
             }, '已更新实时语音通话基址'),
           })));
     }
-    const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed'];
+    const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed', 'im.changed'];
     async function mvHubAgentDirectory(signal) {
       const overview = await MV_HUB_OVERVIEW(signal);
       const rows = overview.agents?.items ?? [];
@@ -9097,6 +9413,7 @@ window.__ModuleLoader__.load({
       rosters: signal => fetchJson('marshal/rosters/state', undefined, true, signal),
       workspaces: MV_HUB_KANBAN_READS.workspaces,
       library: signal => loadAgentLibrary(signal, true),
+      im: signal => fetchJson('marshal/im/state', undefined, true, signal).catch(() => null),
     };
 
     function MarshalHubAgentsView({ onOpenChats, onOpenMemory, openSession, mvOpenDirect, onStartVoice, initialSubTab = 'pool' }) {
@@ -9116,6 +9433,7 @@ window.__ModuleLoader__.load({
         hasApiKey: false, apiKeyPreview: '', model: '', defaultVoice: '', voices: [],
       });
       const [editingVoiceKey, setEditingVoiceKey] = React.useState('');
+      const [editingImKey, setEditingImKey] = React.useState('');
       const [agentVoiceDraft, setAgentVoiceDraft] = React.useState({ provider: 'edge', voice: '', rate: '1', pitch: '0' });
       const [voiceNotice, setVoiceNotice] = React.useState('');
       const [previewBusy, setPreviewBusy] = React.useState(false);
@@ -9461,6 +9779,11 @@ window.__ModuleLoader__.load({
                   + (vp.rate && vp.rate !== 1 ? ' · ' + vp.rate + 'x' : '')
                   + (vp.pitch ? ' · ' + (vp.pitch > 0 ? '+' + vp.pitch : vp.pitch) + 'Hz' : '')) : '';
                 const voiceEditing = editingVoiceKey === agent.agentKey;
+                const imEditing = editingImKey === agent.agentKey;
+                const wxBotsAll = mvExtractWechatBots(data.im?.wechat);
+                const fsBotsAll = Array.isArray(data.im?.feishu?.bots) ? data.im.feishu.bots : [];
+                const myWxBot = wxBotsAll.find(b => b.agentKey === agent.agentKey || (!b.agentKey && agent.isPrimary));
+                const myFsBot = fsBotsAll.find(b => b.agentKey === agent.agentKey || (!b.agentKey && agent.isPrimary));
                 const activeProviderObj = (voiceCaps?.tts?.providers ?? []).find(p => p.id === agentVoiceDraft.provider);
                 const activeVoices = activeProviderObj?.voices ?? [];
                 return h('article', { className: 'mv-agent-card', key: agent.agentKey },
@@ -9468,10 +9791,17 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'mv-actions' }, h('span', { className: 'mv-model' }, agent.model || '默认模型'),
                     h('span', { className: 'mv-model' }, TASK_PERMISSION_LABELS[agent.permission] || agent.permission || '默认权限'),
                     vpTag && h('span', { className: 'mv-model' }, vpTag),
+                    myWxBot && h('span', { className: 'mv-model' }, '微信：' + (myWxBot.state === 'online' ? '● 在线' : '○ 未连接')),
+                    myFsBot && h('span', { className: 'mv-model' }, '飞书：' + (myFsBot.state === 'online' ? '● 在线' : '○ 未连接')),
                     h('span', { className: 'mv-muted' }, '1:1 任务：' + (counts ? counts.done + ' / ' + counts.total + ' 已完成' : '未获取'))),
                   h('div', { className: 'mv-actions' },
                     h(MvButton, { label: '1:1 原生对话', disabled: !mvOpenDirect, onClick: () => mvOpenDirect(agent) }),
                     h(MvButton, { icon: 'phone', label: '语音通话', iconOnly: true, disabled: !onStartVoice, onClick: () => onStartVoice(agent) }),
+                    h(MvButton, {
+                      label: imEditing ? '收起微信/飞书' : '配置微信/飞书',
+                      'aria-expanded': imEditing,
+                      onClick: () => setEditingImKey(imEditing ? '' : agent.agentKey),
+                    }),
                     h(MvButton, {
                       label: voiceEditing ? '收起音色' : '配置音色',
                       'aria-expanded': voiceEditing,
@@ -9490,6 +9820,7 @@ window.__ModuleLoader__.load({
                     }),
                     h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId) }),
                     agent.sessionId && openSession && h(MvButton, { label: '最近执行会话', onClick: () => openSession(agent.sessionId) })),
+                  imEditing && h(MarshalAgentImInlinePanel, { agent, imState: data.im, onRefreshIm: refresh }),
                   voiceEditing && h('div', { className: 'mv-stack', 'aria-label': '角色专属音色设置' },
                     h('div', { className: 'mv-actions' },
                       h('select', {
@@ -9754,7 +10085,7 @@ window.__ModuleLoader__.load({
               if (!document.getElementById('marshal-consolidated-rows')) {
                 const style = document.createElement('style');
                 style.id = 'marshal-consolidated-rows';
-                style.textContent = 'button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
+                style.textContent = 'nav>div:has([data-dsh-panel-entry="agents"]),nav>div:has([data-dsh-panel-entry="task-board"]),button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
                 document.head.appendChild(style);
                 track(() => style.remove(), lifetime);
               }

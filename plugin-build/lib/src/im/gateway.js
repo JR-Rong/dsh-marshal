@@ -41,11 +41,13 @@ function defaultImConfig() {
             enabled: true,
             defaultAgentKey: '',
             voiceReplyMode: 'auto',
+            bots: [],
             account: null,
             syncBuf: '',
             peerAgents: {},
             peerContextTokens: {},
             lastPeerId: '',
+            lastTarget: null,
         },
         // 按 peer 记住 /model 与 /effort 的选择，重启后继续生效。
         peerPrefs: {},
@@ -57,6 +59,22 @@ function defaultImConfig() {
     };
 }
 
+function normalizeWechatBotRecord(raw, idx = 0) {
+    if (!raw || typeof raw !== 'object') return null;
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : ('wechat-bot-' + (idx + 1));
+    return {
+        id,
+        name: typeof raw.name === 'string' ? raw.name.trim() : '',
+        agentKey: typeof raw.agentKey === 'string' ? raw.agentKey.trim() : '',
+        enabled: raw.enabled !== false,
+        voiceReplyMode: ['auto', 'always', 'off'].includes(raw.voiceReplyMode) ? raw.voiceReplyMode : 'auto',
+        account: raw.account && typeof raw.account === 'object' ? { ...raw.account } : null,
+        syncBuf: typeof raw.syncBuf === 'string' ? raw.syncBuf : '',
+        peerContextTokens: raw.peerContextTokens && typeof raw.peerContextTokens === 'object' ? { ...raw.peerContextTokens } : {},
+        lastPeerId: typeof raw.lastPeerId === 'string' ? raw.lastPeerId : (raw.account?.userId || ''),
+    };
+}
+
 export function createImConfigStore(rootDir) {
     const imDir = rootDir ? join(rootDir, 'im') : null;
     const filePath = imDir ? join(imDir, 'config.json') : null;
@@ -65,12 +83,31 @@ export function createImConfigStore(rootDir) {
     if (filePath && existsSync(filePath)) {
         try {
             const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+            const parsedWxBots = Array.isArray(parsed?.wechat?.bots)
+                ? parsed.wechat.bots.map((b, i) => normalizeWechatBotRecord(b, i)).filter(Boolean)
+                : [];
+            if (parsedWxBots.length === 0 && parsed?.wechat?.account?.token) {
+                parsedWxBots.push({
+                    id: 'wechat-primary',
+                    name: '',
+                    agentKey: typeof parsed.wechat.defaultAgentKey === 'string' ? parsed.wechat.defaultAgentKey.trim() : '',
+                    enabled: parsed.wechat.enabled !== false,
+                    voiceReplyMode: ['auto', 'always', 'off'].includes(parsed.wechat.voiceReplyMode) ? parsed.wechat.voiceReplyMode : 'auto',
+                    account: { ...parsed.wechat.account },
+                    syncBuf: typeof parsed.wechat.syncBuf === 'string' ? parsed.wechat.syncBuf : '',
+                    peerContextTokens: { ...(parsed?.wechat?.peerContextTokens || {}) },
+                    lastPeerId: typeof parsed.wechat.lastPeerId === 'string' && parsed.wechat.lastPeerId
+                        ? parsed.wechat.lastPeerId
+                        : (parsed.wechat.account?.userId || ''),
+                });
+            }
             state = {
                 ...defaultImConfig(),
                 ...(parsed && typeof parsed === 'object' ? parsed : {}),
                 wechat: {
                     ...defaultImConfig().wechat,
                     ...(parsed?.wechat || {}),
+                    bots: parsedWxBots,
                     peerAgents: { ...(parsed?.wechat?.peerAgents || {}) },
                     peerContextTokens: { ...(parsed?.wechat?.peerContextTokens || {}) },
                 },
@@ -131,11 +168,15 @@ export function createMarshalImGateway({
         : '';
     const store = createImConfigStore(rootDir);
     const inboxRoot = store.imDir ? join(store.imDir, 'inbox') : null;
+    const wechatClients = new Map();
     const feishuClients = new Map();
     const sessionQueues = new Map();
     const activeTurnAborts = new Map();
     const stoppedTurnControllers = new WeakSet();
     const activeSessionPrompts = new Map();
+    const activeImTurnTargets = new Map();
+    const sessionToAgentKey = new Map();
+    let lastKnownAgents = [];
     const callTickets = new Map();
     const recentActivity = [];
 
@@ -143,8 +184,9 @@ export function createMarshalImGateway({
     const lastProactiveSendInfo = new Map();
     let attachedCallServer = null;
     let attachedHubVoiceTunnel = null;
+    let wechatProvisionTarget = { agentKey: '', agentName: '', botId: '', name: '' };
     let feishuProvisionAbort = null;
-    let feishuProvisionState = { phase: 'idle', qrUrl: '', qrSvg: '', message: '' };
+    let feishuProvisionState = { phase: 'idle', qrUrl: '', qrSvg: '', message: '', agentKey: '', agentName: '', botId: '' };
     let disposed = false;
 
     const emitChanged = () => {
@@ -335,7 +377,101 @@ export function createMarshalImGateway({
         }
     };
 
-    const deliverFileToChannel = async ({ channel, botId, chatId, peerId, contextToken, filePath, replyToMessageId }) => {
+    const proactiveKeyOf = (channel, botId, targetId) => (
+        channel + ':' + (botId || 'default') + ':' + (targetId || '')
+    );
+
+    const botMatchesAgent = (bot, wantedKey, agentsList = lastKnownAgents) => {
+        if (!bot || !wantedKey) return false;
+        if (bot.agentKey && bot.agentKey === wantedKey) return true;
+        if (Array.isArray(agentsList) && agentsList.length > 0) {
+            const bound = pickDefaultAgent(agentsList, bot.agentKey);
+            const wanted = agentsList.find(a =>
+                a.agentKey === wantedKey || a.agentId === wantedKey || a.name === wantedKey,
+            );
+            if (bound && wanted && bound.agentKey === wanted.agentKey) return true;
+            if (bound && bound.agentKey === wantedKey) return true;
+        }
+        return false;
+    };
+
+    const syncLegacyWechatFields = s => {
+        const bots = Array.isArray(s.wechat.bots) ? s.wechat.bots : [];
+        const primary = bots.find(b => b.enabled !== false && b.account?.token)
+            || bots.find(b => b.account?.token)
+            || bots[0]
+            || null;
+        if (primary) {
+            s.wechat.account = primary.account ? { ...primary.account } : null;
+            s.wechat.syncBuf = primary.syncBuf || '';
+            if (primary.lastPeerId) s.wechat.lastPeerId = primary.lastPeerId;
+            if (primary.agentKey && !s.wechat.defaultAgentKey) s.wechat.defaultAgentKey = primary.agentKey;
+            if (primary.voiceReplyMode) s.wechat.voiceReplyMode = primary.voiceReplyMode;
+        } else {
+            s.wechat.account = null;
+            s.wechat.syncBuf = '';
+        }
+    };
+
+    const findWechatBot = ({ botId = '', agentKey = '', strictAgent = false, agents = lastKnownAgents } = {}) => {
+        const cfg = store.read();
+        const bots = Array.isArray(cfg.wechat.bots) ? cfg.wechat.bots : [];
+        if (botId) {
+            const byId = bots.find(b => b.id === botId || b.account?.accountId === botId);
+            if (byId) return byId;
+        }
+        if (agentKey) {
+            const byAgentBound = bots.find(b => b.enabled !== false && b.account?.token && botMatchesAgent(b, agentKey, agents));
+            if (byAgentBound) return byAgentBound;
+            const byAgentAny = bots.find(b => botMatchesAgent(b, agentKey, agents));
+            if (byAgentAny || strictAgent) return byAgentAny || null;
+        }
+        if (strictAgent) return null;
+        if (cfg.wechat.lastTarget?.botId) {
+            const byLast = bots.find(b => b.id === cfg.wechat.lastTarget.botId && b.enabled !== false && b.account?.token);
+            if (byLast) return byLast;
+        }
+        return bots.find(b => b.enabled !== false && b.account?.token) || bots[0] || null;
+    };
+
+    const resolveWechatClient = ({ botId = '', agentKey = '', strictAgent = false, agents = lastKnownAgents } = {}) => {
+        const bot = findWechatBot({ botId, agentKey, strictAgent, agents });
+        const client = bot ? (wechatClients.get(bot.id)?.client || null) : null;
+        return { bot, client };
+    };
+
+    const findFeishuBot = ({ botId = '', agentKey = '', strictAgent = false, agents = lastKnownAgents } = {}) => {
+        const cfg = store.read();
+        const bots = Array.isArray(cfg.feishu.bots) ? cfg.feishu.bots : [];
+        if (botId) {
+            const byId = bots.find(b => b.id === botId || b.appId === botId);
+            if (byId) return byId;
+        }
+        if (agentKey) {
+            const byAgentEnabled = bots.find(b => b.enabled !== false && botMatchesAgent(b, agentKey, agents));
+            if (byAgentEnabled) return byAgentEnabled;
+            const byAgentAny = bots.find(b => botMatchesAgent(b, agentKey, agents));
+            if (byAgentAny || strictAgent) return byAgentAny || null;
+        }
+        if (strictAgent) return null;
+        if (cfg.feishu.lastTarget?.botId) {
+            const byLast = bots.find(b => b.id === cfg.feishu.lastTarget.botId && b.enabled !== false);
+            if (byLast) return byLast;
+        }
+        return bots.find(b => b.enabled !== false) || bots[0] || null;
+    };
+
+    const resolveBotVoiceMode = (cfgObj, msg) => {
+        if (msg.channel === 'feishu') {
+            return cfgObj.feishu.bots.find(b => b.id === msg.botId)?.voiceReplyMode || msg.voiceReplyMode || 'auto';
+        }
+        return cfgObj.wechat.bots?.find(b => b.id === msg.botId)?.voiceReplyMode
+            || msg.voiceReplyMode
+            || cfgObj.wechat.voiceReplyMode
+            || 'auto';
+    };
+
+    const deliverFileToChannel = async ({ channel, botId, agentKey, chatId, peerId, contextToken, filePath, replyToMessageId }) => {
         if (!filePath || !existsSync(filePath)) throw new Error('文件不存在: ' + filePath);
         const st = statSync(filePath);
         if (!st.isFile()) throw new Error('目标不是普通文件: ' + filePath);
@@ -346,11 +482,20 @@ export function createMarshalImGateway({
         const mime = guessMimeByExt(fileName);
 
         if (channel === 'wechat') {
-            if (isImg) return await wechat.sendImage({ to: peerId, data, fileName, contextToken });
-            return await wechat.sendFile({ to: peerId, data, fileName, contextToken });
+            const { bot, client } = resolveWechatClient({ botId, agentKey });
+            if (!client) throw new Error('微信机器人未连接');
+            const effectivePeerId = peerId || bot?.lastPeerId || bot?.account?.userId || store.read().wechat.lastPeerId;
+            const effectiveCtx = contextToken
+                || bot?.peerContextTokens?.[effectivePeerId]
+                || bot?.account?.lastContextToken
+                || store.read().wechat.peerContextTokens?.[effectivePeerId]
+                || store.read().wechat.account?.lastContextToken;
+            if (isImg) return await client.sendImage({ to: effectivePeerId, data, fileName, contextToken: effectiveCtx });
+            return await client.sendFile({ to: effectivePeerId, data, fileName, contextToken: effectiveCtx });
         }
         if (channel === 'feishu') {
-            const client = botId ? feishuClients.get(botId) : [...feishuClients.values()][0];
+            const fsBot = findFeishuBot({ botId, agentKey });
+            const client = (fsBot ? feishuClients.get(fsBot.id) : null) || (botId ? feishuClients.get(botId) : [...feishuClients.values()][0]);
             if (!client) throw new Error('飞书机器人未连接');
             if (isImg) return await client.sendImage({ chatId, data, fileName, mime, replyToMessageId });
             return await client.sendFile({ chatId, data, fileName, replyToMessageId });
@@ -358,11 +503,12 @@ export function createMarshalImGateway({
         throw new Error('未知 IM 渠道: ' + channel);
     };
 
-    const deliverVoiceReply = async ({ channel, botId, chatId, peerId, contextToken, replyToMessageId, targetAgent, text }) => {
+    const deliverVoiceReply = async ({ channel, botId, agentKey, chatId, peerId, contextToken, replyToMessageId, targetAgent, text }) => {
         const tts = await synthesizeAgentVoice(targetAgent, text);
         if (!tts?.audio) return false;
         if (channel === 'feishu') {
-            const client = botId ? feishuClients.get(botId) : [...feishuClients.values()][0];
+            const fsBot = findFeishuBot({ botId, agentKey: agentKey || targetAgent?.agentKey });
+            const client = (fsBot ? feishuClients.get(fsBot.id) : null) || (botId ? feishuClients.get(botId) : [...feishuClients.values()][0]);
             if (!client) return false;
             const opus = await transcodeToOpus(tts.audio, tts.mime);
             await client.sendVoiceOpus({
@@ -377,8 +523,13 @@ export function createMarshalImGateway({
         }
         if (channel === 'wechat') {
             const cfgNow = store.read();
+            const { bot, client } = resolveWechatClient({ botId, agentKey: agentKey || targetAgent?.agentKey });
+            if (!client) return false;
+            const effectivePeerId = peerId || bot?.lastPeerId || bot?.account?.userId || cfgNow.wechat.lastPeerId;
             const effectiveCtxToken = contextToken
-                || cfgNow.wechat.peerContextTokens?.[peerId]
+                || bot?.peerContextTokens?.[effectivePeerId]
+                || bot?.account?.lastContextToken
+                || cfgNow.wechat.peerContextTokens?.[effectivePeerId]
                 || cfgNow.wechat.account?.lastContextToken;
             const mp3 = await transcodeToMp3(tts.audio, tts.mime);
             const mp3Bytes = mp3?.mp3 || tts.audio;
@@ -386,8 +537,8 @@ export function createMarshalImGateway({
                 mp3?.mp3 ? (mp3Bytes.length / 6000) : ((tts.spoken?.length || 12) / 4.5),
             )));
             const voiceFileName = safeFileName((targetAgent?.name || '丞相') + '语音_' + estSeconds + '秒.mp3');
-            await wechat.sendVoice({
-                to: peerId,
+            await client.sendVoice({
+                to: effectivePeerId,
                 fallbackData: mp3Bytes,
                 fallbackFileName: voiceFileName,
                 text: tts.spoken || '',
@@ -398,12 +549,21 @@ export function createMarshalImGateway({
         return false;
     };
 
-    const sendPlainReply = async ({ channel, botId, chatId, peerId, contextToken, replyToMessageId, title, text, callUrl }) => {
+    const sendPlainReply = async ({ channel, botId, agentKey, chatId, peerId, contextToken, replyToMessageId, title, text, callUrl }) => {
         if (channel === 'wechat') {
+            const { bot, client } = resolveWechatClient({ botId, agentKey });
+            if (!client) throw new Error('微信机器人未连接');
+            const effectivePeerId = peerId || bot?.lastPeerId || bot?.account?.userId || store.read().wechat.lastPeerId;
+            const effectiveCtx = contextToken
+                || bot?.peerContextTokens?.[effectivePeerId]
+                || bot?.account?.lastContextToken
+                || store.read().wechat.peerContextTokens?.[effectivePeerId]
+                || store.read().wechat.account?.lastContextToken;
             const full = callUrl ? (text + '\n\n📞 实时语音通话：' + callUrl) : text;
-            return await wechat.sendText({ to: peerId, text: full, contextToken });
+            return await client.sendText({ to: effectivePeerId, text: full, contextToken: effectiveCtx });
         }
-        const client = botId ? feishuClients.get(botId) : [...feishuClients.values()][0];
+        const fsBot = findFeishuBot({ botId, agentKey });
+        const client = (fsBot ? feishuClients.get(fsBot.id) : null) || (botId ? feishuClients.get(botId) : [...feishuClients.values()][0]);
         if (!client) throw new Error('飞书机器人未连接');
         return await client.sendCard({
             chatId,
@@ -419,8 +579,15 @@ export function createMarshalImGateway({
     // 不发明新 API；宿主缺这两样能力时如实回报「不支持」。
     const appliedPeerPrefs = new Map();
 
-    const readPeerPrefs = peerKey => {
-        const prefs = store.read().peerPrefs?.[peerKey];
+    const ensureTrackedAgentSession = async (agent, opts) => {
+        const sid = await ensureAgentSession(agent, opts);
+        if (sid && agent?.agentKey) sessionToAgentKey.set(sid, agent.agentKey);
+        return sid;
+    };
+
+    const readPeerPrefs = (peerKey, legacyKey = '') => {
+        const all = store.read().peerPrefs;
+        const prefs = all?.[peerKey] || (legacyKey ? all?.[legacyKey] : null);
         return prefs && typeof prefs === 'object' ? prefs : {};
     };
 
@@ -465,8 +632,8 @@ export function createMarshalImGateway({
     };
 
     // 重启或换会话后，在回合开始前补一次选择；同一 peer + 会话只做一次，不产生 agent turn。
-    const applyPeerModelPrefs = async ({ peerKey, sessionId }) => {
-        const prefs = readPeerPrefs(peerKey);
+    const applyPeerModelPrefs = async ({ peerKey, legacyPeerKey = '', sessionId }) => {
+        const prefs = readPeerPrefs(peerKey, legacyPeerKey);
         if (!prefs.model || typeof sessionController?.selectModel !== 'function') return;
         const signature = sessionId + '\u0000' + prefs.model + '\u0000' + (prefs.effort || '');
         if (appliedPeerPrefs.get(peerKey) === signature) return;
@@ -880,8 +1047,12 @@ export function createMarshalImGateway({
     };
 
     const handleInboundImMessage = async (msg) => {
-        const agents = await listAgents();
-        if (!agents || agents.length === 0) {
+        const agents = (await listAgents()) || [];
+        lastKnownAgents = agents;
+        for (const a of agents) {
+            if (a?.sessionId && a?.agentKey) sessionToAgentKey.set(a.sessionId, a.agentKey);
+        }
+        if (agents.length === 0) {
             await sendPlainReply({
                 ...msg,
                 replyToMessageId: msg.messageId,
@@ -891,17 +1062,38 @@ export function createMarshalImGateway({
             return;
         }
 
-        const cfg = store.read();
+        const wxBotRecord = msg.channel === 'wechat' ? findWechatBot({ botId: msg.botId, agents }) : null;
+        const fsBotRecord = msg.channel === 'feishu' ? findFeishuBot({ botId: msg.botId, agents }) : null;
+        const effectiveBotId = msg.botId || wxBotRecord?.id || fsBotRecord?.id || '';
+        msg = { ...msg, botId: effectiveBotId };
+
         if (msg.channel === 'wechat' && msg.peerId) {
-            store.update(s => { s.wechat.lastPeerId = msg.peerId; });
+            store.update(s => {
+                s.wechat.lastPeerId = msg.peerId;
+                s.wechat.lastTarget = { botId: effectiveBotId, peerId: msg.peerId };
+                const bot = s.wechat.bots?.find(b => b.id === effectiveBotId);
+                if (bot) bot.lastPeerId = msg.peerId;
+                syncLegacyWechatFields(s);
+            });
         } else if (msg.channel === 'feishu' && msg.chatId) {
-            store.update(s => { s.feishu.lastTarget = { botId: msg.botId, chatId: msg.chatId }; });
+            store.update(s => { s.feishu.lastTarget = { botId: effectiveBotId, chatId: msg.chatId }; });
         }
 
-        const peerKey = msg.channel === 'wechat' ? msg.peerId : (msg.botId + ':' + msg.chatId);
+        const cfg = store.read();
+        const peerKey = msg.channel === 'wechat'
+            ? (effectiveBotId ? (effectiveBotId + ':' + msg.peerId) : msg.peerId)
+            : (effectiveBotId + ':' + msg.chatId);
+        const legacyPeerKey = (msg.channel === 'wechat' && (!effectiveBotId || effectiveBotId === 'wechat-primary'))
+            ? msg.peerId
+            : '';
         const peerMap = msg.channel === 'wechat' ? cfg.wechat.peerAgents : cfg.feishu.peerAgents;
+        const botBoundKey = msg.channel === 'feishu'
+            ? (fsBotRecord?.agentKey || msg.pinnedAgentKey || '')
+            : (wxBotRecord?.agentKey || msg.pinnedAgentKey || (!effectiveBotId || effectiveBotId === 'wechat-primary' ? cfg.wechat.defaultAgentKey : '') || '');
+        const botOwnerAgent = pickDefaultAgent(agents, botBoundKey);
         const preferredKey = peerMap?.[peerKey]
-            || (msg.channel === 'feishu' ? msg.pinnedAgentKey : cfg.wechat.defaultAgentKey);
+            || (legacyPeerKey ? peerMap?.[legacyPeerKey] : '')
+            || botBoundKey;
 
         let targetAgent = pickDefaultAgent(agents, preferredKey);
         let rawText = String(msg.text || '').trim();
@@ -1026,22 +1218,23 @@ export function createMarshalImGateway({
             }
 
             if (['status', '状态'].includes(cmd)) {
-                const sid = await ensureAgentSession(targetAgent, { forceNew: false }).catch(() => '');
+                const sid = await ensureTrackedAgentSession(targetAgent, { forceNew: false }).catch(() => '');
                 const controls = sid ? await readModelControls(sid) : null;
-                const prefs = readPeerPrefs(peerKey);
+                const prefs = readPeerPrefs(peerKey, legacyPeerKey);
                 const curModel = prefs.model || controls?.current?.model || '默认';
                 const curEffort = prefs.effort || controls?.current?.reasoning || '宿主默认';
-                const voiceMode = msg.channel === 'feishu' ? (msg.voiceReplyMode || 'auto') : (cfg.wechat.voiceReplyMode || 'auto');
+                const voiceMode = resolveBotVoiceMode(store.read(), { ...msg, botId: effectiveBotId });
                 const isBusy = Boolean(sid && activeTurnAborts.has(sid));
                 const tunnelOk = Boolean(attachedHubVoiceTunnel?.isConnected?.());
                 const statusLines = [
                     '当前智能体：**' + targetAgent.name + '**（' + (targetAgent.isPrimary ? '驻机主智能体' : '专职智能体') + '）',
+                    ...(botOwnerAgent ? ['机器人归属：**' + botOwnerAgent.name + '** 专属' + (msg.channel === 'wechat' ? '微信' : '飞书') + '机器人'] : []),
                     '绑定会话：`' + (sid ? sid.slice(-12) : '未创建') + '`（' + (isBusy ? '⏳ 正在执行任务' : '✅ 空闲就绪') + '）',
                     '当前模型：`' + curModel + '`（思考强度：' + curEffort + '）',
                     '语音回复：' + (voiceMode === 'always' ? '始终开启' : voiceMode === 'off' ? '仅文字' : '智能跟随'),
                     '公网语音专线：' + (tunnelOk ? ('已连通（' + (normalizedHubBaseUrl || resolveCallBaseUrl()) + '）') : '本地直连就绪'),
                 ];
-                await sendPlainReply({ ...msg, replyToMessageId: msg.messageId, title: targetAgent.name + ' · 运行状态', text: statusLines.join('\n') });
+                await sendPlainReply({ ...msg, botId: effectiveBotId, agentKey: targetAgent.agentKey, replyToMessageId: msg.messageId, title: targetAgent.name + ' · 运行状态', text: statusLines.join('\n') });
                 return;
             }
 
@@ -1082,9 +1275,11 @@ export function createMarshalImGateway({
             }
 
             if (['new', '新对话'].includes(cmd)) {
-                const freshSid = await ensureAgentSession(targetAgent, { forceNew: true });
+                const freshSid = await ensureTrackedAgentSession(targetAgent, { forceNew: true });
                 await sendPlainReply({
                     ...msg,
+                    botId: effectiveBotId,
+                    agentKey: targetAgent.agentKey,
                     replyToMessageId: msg.messageId,
                     title: targetAgent.name,
                     text: '已为「' + targetAgent.name + '」开启新的 1:1 直连会话（`' + freshSid.slice(-8) + '`），人设简报与长期记忆已自动就位。',
@@ -1099,23 +1294,26 @@ export function createMarshalImGateway({
                         ? 'off'
                         : 'auto';
                 store.update(s => {
-                    if (msg.channel === 'wechat') s.wechat.voiceReplyMode = nextMode;
-                    else {
-                        const bot = s.feishu.bots.find(b => b.id === msg.botId);
+                    if (msg.channel === 'wechat') {
+                        const bot = s.wechat.bots?.find(b => b.id === effectiveBotId) || s.wechat.bots?.[0];
+                        if (bot) bot.voiceReplyMode = nextMode;
+                        if (!bot || bot.id === s.wechat.bots?.[0]?.id) s.wechat.voiceReplyMode = nextMode;
+                    } else {
+                        const bot = s.feishu.bots.find(b => b.id === effectiveBotId);
                         if (bot) bot.voiceReplyMode = nextMode;
                     }
                 });
                 emitChanged();
                 const label = nextMode === 'always' ? '始终附带原生语音气泡' : nextMode === 'off' ? '仅文字回复' : '智能跟随（您发语音我即回语音）';
-                await sendPlainReply({ ...msg, replyToMessageId: msg.messageId, title: targetAgent.name, text: '语音回复模式已设为：**' + label + '**' });
+                await sendPlainReply({ ...msg, botId: effectiveBotId, agentKey: targetAgent.agentKey, replyToMessageId: msg.messageId, title: targetAgent.name, text: '语音回复模式已设为：**' + label + '**' });
                 return;
             }
 
             if (['model', '模型'].includes(cmd)) {
-                const sid = await ensureAgentSession(targetAgent, { forceNew: false });
+                const sid = await ensureTrackedAgentSession(targetAgent, { forceNew: false });
                 const controls = await readModelControls(sid);
                 const models = Array.isArray(controls?.models) ? controls.models : [];
-                const prefs = readPeerPrefs(peerKey);
+                const prefs = readPeerPrefs(peerKey, legacyPeerKey);
                 const currentModel = prefs.model || controls?.current?.model || '';
                 if (!arg) {
                     if (models.length === 0) {
@@ -1203,9 +1401,9 @@ export function createMarshalImGateway({
             }
 
             if (['effort', '强度'].includes(cmd)) {
-                const sid = await ensureAgentSession(targetAgent, { forceNew: false });
+                const sid = await ensureTrackedAgentSession(targetAgent, { forceNew: false });
                 const controls = await readModelControls(sid);
-                const prefs = readPeerPrefs(peerKey);
+                const prefs = readPeerPrefs(peerKey, legacyPeerKey);
                 const currentModel = prefs.model || controls?.current?.model || '';
                 const currentEffort = prefs.effort || controls?.current?.reasoning || '';
                 const modelEntry = (Array.isArray(controls?.models) ? controls.models : []).find(model => model.id === currentModel);
@@ -1271,15 +1469,18 @@ export function createMarshalImGateway({
             }
 
             if (['stop', 'cancel', '停止'].includes(cmd)) {
-                const sid = await ensureAgentSession(targetAgent, { forceNew: false });
+                const sid = await ensureTrackedAgentSession(targetAgent, { forceNew: false });
                 const runningCtrl = activeTurnAborts.get(sid);
                 if (runningCtrl) {
                     stoppedTurnControllers.add(runningCtrl);
                     runningCtrl.abort();
                 }
                 await cancelHostTurn(sid);
-                if (msg.channel === 'wechat') void wechat.setTyping(msg.peerId, false);
-                await sendPlainReply({ ...msg, replyToMessageId: msg.messageId, title: targetAgent.name, text: '已向「' + targetAgent.name + '」发送中止指令。' });
+                if (msg.channel === 'wechat') {
+                    const { client: wxCli } = resolveWechatClient({ botId: effectiveBotId, agentKey: botBoundKey, agents });
+                    void wxCli?.setTyping(msg.peerId, false);
+                }
+                await sendPlainReply({ ...msg, botId: effectiveBotId, agentKey: targetAgent.agentKey, replyToMessageId: msg.messageId, title: targetAgent.name, text: '已向「' + targetAgent.name + '」发送中止指令。' });
                 return;
             }
 
@@ -1313,21 +1514,19 @@ export function createMarshalImGateway({
             }
             return;
         }
-
-        const sessionId = await ensureAgentSession(targetAgent, { forceNew: false });
+        const sessionId = await ensureTrackedAgentSession(targetAgent, { forceNew: false });
         // 让 /model、/effort 的偏好对新建/重启后的会话生效；只做一次选择，不产生 agent turn。
-        await applyPeerModelPrefs({ peerKey, sessionId });
+        await applyPeerModelPrefs({ peerKey, legacyPeerKey, sessionId });
         const channelLabel = msg.channel === 'wechat' ? '微信' : '飞书';
         const effectiveUserText = rawText || '请查看我发来的图片/文件。';
-        const preVoiceMode = msg.channel === 'feishu'
-            ? (cfg.feishu.bots.find(b => b.id === msg.botId)?.voiceReplyMode || msg.voiceReplyMode || 'auto')
-            : (cfg.wechat.voiceReplyMode || 'auto');
+        const preVoiceMode = resolveBotVoiceMode(cfg, msg);
         const userAskedForVoice = VOICE_INTENT_RE.test(effectiveUserText);
         const willAutoVoice = preVoiceMode === 'always' || (preVoiceMode === 'auto' && (inboundHadVoice || userAskedForVoice));
         const turnStartAt = Date.now();
         const voiceKindLabel = msg.channel === 'wechat' ? '微信可内嵌播放的 MP3 专属语音音频' : '飞书原生语音气泡';
         const imSystemContext = [
-            '[当前轮次渠道上下文：来自' + channelLabel + (inboundHadVoice ? '语音消息' : '对话') + ' · 直连智能体：' + targetAgent.name + ']',
+            '[当前轮次渠道上下文：来自' + channelLabel + (inboundHadVoice ? '语音消息' : '对话') + ' · 直连智能体：' + targetAgent.name + ']'
+            ,
             willAutoVoice
                 ? '系统提示：本轮网关会自动用你的专属音色把你的回复合成为' + voiceKindLabel + '发给用户（与文字一并送达），请直接自然作答，无需再额外调 marshal_im 重复发语音，也切勿声称自己无法发语音。'
                 : '系统提示：如需主动发专属音色语音，可调 marshal_im(action="send", text="要说的话", voice=true)；发图片/文件可调 present 或 marshal_im(filePath="...")；发公网实时语音通话链接可调 marshal_im(action="call_link")。'
@@ -1340,10 +1539,13 @@ export function createMarshalImGateway({
 
         let feishuProgressMsgId = '';
         let lastPatchAt = 0;
-        const feishuClient = msg.channel === 'feishu' ? feishuClients.get(msg.botId) : null;
+        const feishuClient = msg.channel === 'feishu' ? feishuClients.get(effectiveBotId) : null;
+        const wechatClient = msg.channel === 'wechat'
+            ? resolveWechatClient({ botId: effectiveBotId, agentKey: botBoundKey, agents }).client
+            : null;
 
-        if (msg.channel === 'wechat') {
-            void wechat.setTyping(msg.peerId, true);
+        if (msg.channel === 'wechat' && wechatClient) {
+            void wechatClient.setTyping(msg.peerId, true);
         } else if (feishuClient) {
             const cardSent = await feishuClient.sendCard({
                 chatId: msg.chatId,
@@ -1358,6 +1560,7 @@ export function createMarshalImGateway({
 
         recordActivity({
             channel: msg.channel,
+            botId: effectiveBotId,
             direction: 'in',
             agentKey: targetAgent.agentKey,
             agentName: targetAgent.name,
@@ -1366,50 +1569,66 @@ export function createMarshalImGateway({
         });
 
         let typingTimer = null;
-        if (msg.channel === 'wechat' && typingRefreshIntervalMs > 0) {
+        if (msg.channel === 'wechat' && wechatClient && typingRefreshIntervalMs > 0) {
             typingTimer = setInterval(() => {
-                void wechat.setTyping(msg.peerId, true);
+                void wechatClient.setTyping(msg.peerId, true);
             }, Math.max(5_000, typingRefreshIntervalMs));
             typingTimer.unref?.();
         }
 
-        const executeTurnOnSession = async (sid) => await runAgentTurn({
-                sessionId: sid,
-                promptText: promptForSession,
-                systemContext: useHiddenSystemPrompt ? imSystemContext : '',
-                files: inboundFiles.filter(f => !String(f.mime || '').startsWith('image/')),
-                images: inboundImages,
-                savedImageFiles: inboundFiles.filter(f => String(f.mime || '').startsWith('image/')),
-                onProgress(stepLabel, _count, partialText) {
-                    if (!feishuClient || !feishuProgressMsgId) return;
-                    const now = Date.now();
-                    if (now - lastPatchAt < 1200) return;
-                    lastPatchAt = now;
-                    const body = [
-                        inboundHadVoice ? ('🎙️ *「' + effectiveUserText + '」*\n') : '',
-                        '⏳ **' + stepLabel + '**',
-                        partialText ? ('\n\n' + partialText.slice(-1500)) : '',
-                    ].filter(Boolean).join('\n');
-                    void feishuClient.updateCard({
-                        messageId: feishuProgressMsgId,
-                        title: targetAgent.name,
-                        statusTag: '办差中',
-                        markdown: body,
-                        color: 'wathet',
-                    });
-                },
-                async onPresentedFile(filePath) {
-                    await deliverFileToChannel({
-                        channel: msg.channel,
-                        botId: msg.botId,
-                        chatId: msg.chatId,
-                        peerId: msg.peerId,
-                        contextToken: msg.contextToken,
-                        filePath,
-                        replyToMessageId: msg.messageId,
-                    });
-                },
+        const executeTurnOnSession = async (sid) => {
+            activeImTurnTargets.set(sid, {
+                channel: msg.channel,
+                botId: effectiveBotId,
+                agentKey: targetAgent.agentKey,
+                peerId: msg.peerId || '',
+                chatId: msg.chatId || '',
+                contextToken: msg.contextToken || '',
+                messageId: msg.messageId || '',
             });
+            try {
+                return await runAgentTurn({
+                    sessionId: sid,
+                    promptText: promptForSession,
+                    systemContext: useHiddenSystemPrompt ? imSystemContext : '',
+                    files: inboundFiles.filter(f => !String(f.mime || '').startsWith('image/')),
+                    images: inboundImages,
+                    savedImageFiles: inboundFiles.filter(f => String(f.mime || '').startsWith('image/')),
+                    onProgress(stepLabel, _count, partialText) {
+                        if (!feishuClient || !feishuProgressMsgId) return;
+                        const now = Date.now();
+                        if (now - lastPatchAt < 1200) return;
+                        lastPatchAt = now;
+                        const body = [
+                            inboundHadVoice ? ('🎙️ *「' + effectiveUserText + '」*\n') : '',
+                            '⏳ **' + stepLabel + '**',
+                            partialText ? ('\n\n' + partialText.slice(-1500)) : '',
+                        ].filter(Boolean).join('\n');
+                        void feishuClient.updateCard({
+                            messageId: feishuProgressMsgId,
+                            title: targetAgent.name,
+                            statusTag: '办差中',
+                            markdown: body,
+                            color: 'wathet',
+                        });
+                    },
+                    async onPresentedFile(filePath) {
+                        await deliverFileToChannel({
+                            channel: msg.channel,
+                            botId: effectiveBotId,
+                            agentKey: targetAgent.agentKey,
+                            chatId: msg.chatId,
+                            peerId: msg.peerId,
+                            contextToken: msg.contextToken,
+                            filePath,
+                            replyToMessageId: msg.messageId,
+                        });
+                    },
+                });
+            } finally {
+                activeImTurnTargets.delete(sid);
+            }
+        };
 
         let turnOut;
         try {
@@ -1418,8 +1637,8 @@ export function createMarshalImGateway({
             } catch (firstErr) {
                 const msgErr = String(firstErr?.message || firstErr || '');
                 if (/not-found|archived|disposed/i.test(msgErr)) {
-                    const freshSid = await ensureAgentSession(targetAgent, { forceNew: true });
-                    await applyPeerModelPrefs({ peerKey, sessionId: freshSid });
+                    const freshSid = await ensureTrackedAgentSession(targetAgent, { forceNew: true });
+                    await applyPeerModelPrefs({ peerKey, legacyPeerKey, sessionId: freshSid });
                     turnOut = await executeTurnOnSession(freshSid);
                 } else {
                     throw firstErr;
@@ -1431,28 +1650,30 @@ export function createMarshalImGateway({
                 && !turnOut?.timedOut
                 && (turnOut?.blocked || (turnOut?.toolCount === 0 && (Date.now() - turnStartAt) < 2_500));
             if (diedAtPreStep) {
-                const freshSid = await ensureAgentSession(targetAgent, { forceNew: true }).catch(() => '');
+                const freshSid = await ensureTrackedAgentSession(targetAgent, { forceNew: true }).catch(() => '');
                 if (freshSid && freshSid !== sessionId) {
-                    await applyPeerModelPrefs({ peerKey, sessionId: freshSid });
+                    await applyPeerModelPrefs({ peerKey, legacyPeerKey, sessionId: freshSid });
                     turnOut = await executeTurnOnSession(freshSid);
                 }
             }
         } finally {
             if (typingTimer) clearInterval(typingTimer);
-            if (msg.channel === 'wechat') void wechat.setTyping(msg.peerId, false);
+            if (msg.channel === 'wechat' && wechatClient) void wechatClient.setTyping(msg.peerId, false);
         }
 
         if (turnOut.cancelledByUser) {
             return;
         }
 
-        const proactiveKey = msg.channel === 'wechat' ? ('wechat:' + msg.peerId) : ('feishu:' + msg.chatId);
-        const proactiveEntry = lastProactiveSendInfo.get(proactiveKey);
+        const proactiveKey = proactiveKeyOf(msg.channel, effectiveBotId, msg.channel === 'wechat' ? msg.peerId : msg.chatId);
+        const legacyProactiveKey = msg.channel === 'wechat' ? ('wechat:' + msg.peerId) : ('feishu:' + msg.chatId);
+        const proactiveEntry = lastProactiveSendInfo.get(proactiveKey) || lastProactiveSendInfo.get(legacyProactiveKey);
         const hadProactiveSendThisTurn = Boolean(proactiveEntry && proactiveEntry.at >= turnStartAt);
         // If the turn completed without crash/timeout and no extra final text because the agent already delivered via marshal_im(send), do not emit a false "答复未取到" error!
         if (!turnOut.rawAnswer && !turnOut.timedOut && hadProactiveSendThisTurn && turnOut.answer.startsWith('答复未取到，请重发（本轮已结束但没有取到文本')) {
             recordActivity({
                 channel: msg.channel,
+                botId: effectiveBotId,
                 direction: 'out',
                 agentKey: targetAgent.agentKey,
                 agentName: targetAgent.name,
@@ -1469,7 +1690,8 @@ export function createMarshalImGateway({
             && turnOut.rawAnswer.trim() === proactiveEntry.text.trim(),
         );
 
-        const prefix = (inlineRouted || (!targetAgent.isPrimary && msg.channel === 'wechat'))
+        const isCrossBotAgent = Boolean(botOwnerAgent && targetAgent.agentKey !== botOwnerAgent.agentKey);
+        const prefix = (inlineRouted || (isCrossBotAgent && msg.channel === 'wechat'))
             ? ('【' + targetAgent.name + '】\n')
             : '';
         const finalAnswer = prefix + turnOut.answer;
@@ -1497,8 +1719,8 @@ export function createMarshalImGateway({
                         color: turnOut.failed ? 'red' : 'blue',
                     });
                 }
-            } else if (msg.channel === 'wechat') {
-                await wechat.sendText({
+            } else if (msg.channel === 'wechat' && wechatClient) {
+                await wechatClient.sendText({
                     to: msg.peerId,
                     text: finalAnswer,
                     contextToken: msg.contextToken,
@@ -1507,10 +1729,11 @@ export function createMarshalImGateway({
         }
 
         const latestCfg = store.read();
-        const voiceMode = msg.channel === 'feishu'
-            ? (latestCfg.feishu.bots.find(b => b.id === msg.botId)?.voiceReplyMode || msg.voiceReplyMode || 'auto')
-            : (latestCfg.wechat.voiceReplyMode || 'auto');
-        const alreadySentProactiveVoice = (lastProactiveVoiceAt.get(proactiveKey) || 0) >= turnStartAt;
+        const voiceMode = resolveBotVoiceMode(latestCfg, msg);
+        const alreadySentProactiveVoice = Math.max(
+            lastProactiveVoiceAt.get(proactiveKey) || 0,
+            lastProactiveVoiceAt.get(legacyProactiveKey) || 0,
+        ) >= turnStartAt;
         const shouldReplyVoice = !alreadySentProactiveVoice && (
             voiceMode === 'always' || (voiceMode === 'auto' && (inboundHadVoice || userAskedForVoice))
         );
@@ -1518,7 +1741,8 @@ export function createMarshalImGateway({
         if (shouldReplyVoice && !turnOut.failed) {
             voiceDelivered = await deliverVoiceReply({
                 channel: msg.channel,
-                botId: msg.botId,
+                botId: effectiveBotId,
+                agentKey: targetAgent.agentKey,
                 chatId: msg.chatId,
                 peerId: msg.peerId,
                 contextToken: msg.contextToken,
@@ -1533,6 +1757,7 @@ export function createMarshalImGateway({
 
         recordActivity({
             channel: msg.channel,
+            botId: effectiveBotId,
             direction: 'out',
             agentKey: targetAgent.agentKey,
             agentName: targetAgent.name,
@@ -1541,48 +1766,138 @@ export function createMarshalImGateway({
         });
     };
 
-    const wechat = createWechatIlinkService({
+    const reconcileWechatBots = ({ notifyRemoved = false } = {}) => {
+        const cfg = store.read();
+        const globalEnabled = cfg.wechat.enabled !== false;
+        const bots = Array.isArray(cfg.wechat.bots) ? cfg.wechat.bots : [];
+        const wanted = new Map();
+        if (globalEnabled) {
+            for (const b of bots) {
+                if (b.enabled !== false && b.account?.token) wanted.set(b.id, b);
+            }
+        }
+
+        for (const [id, entry] of wechatClients) {
+            const nextCfg = wanted.get(id);
+            if (!nextCfg || entry.token !== nextCfg.account.token || entry.baseUrl !== (nextCfg.account.baseUrl || '')) {
+                entry.client.stopAccount({ notifyRemote: notifyRemoved });
+                wechatClients.delete(id);
+            }
+        }
+
+        for (const [id, bot] of wanted) {
+            if (wechatClients.has(id)) continue;
+            const client = createWechatIlinkService({
+                fetchImpl,
+                ...(wechatBaseUrl ? { defaultBaseUrl: wechatBaseUrl } : {}),
+                ...(wechatCdnBaseUrl ? { cdnBaseUrl: wechatCdnBaseUrl } : {}),
+                logger,
+                onStatusChange: emitChanged,
+                onSyncCursor(nextBuf) {
+                    store.update(s => {
+                        const rec = s.wechat.bots?.find(b => b.id === id);
+                        if (rec) rec.syncBuf = nextBuf;
+                        syncLegacyWechatFields(s);
+                    });
+                },
+                onContextToken(peerId, ctxToken) {
+                    if (!peerId || !ctxToken) return;
+                    store.update(s => {
+                        const rec = s.wechat.bots?.find(b => b.id === id);
+                        if (rec) {
+                            if (!rec.peerContextTokens || typeof rec.peerContextTokens !== 'object') rec.peerContextTokens = {};
+                            rec.peerContextTokens[peerId] = ctxToken;
+                            if (!rec.lastPeerId) rec.lastPeerId = peerId;
+                            if (rec.account && typeof rec.account === 'object') rec.account.lastContextToken = ctxToken;
+                        }
+                        if (!s.wechat.peerContextTokens || typeof s.wechat.peerContextTokens !== 'object') {
+                            s.wechat.peerContextTokens = {};
+                        }
+                        s.wechat.peerContextTokens[peerId] = ctxToken;
+                        syncLegacyWechatFields(s);
+                    });
+                },
+                async onMessage(rawMsg) {
+                    const currentBot = store.read().wechat.bots?.find(b => b.id === id);
+                    const enriched = {
+                        ...rawMsg,
+                        botId: id,
+                        pinnedAgentKey: currentBot?.agentKey || '',
+                        voiceReplyMode: currentBot?.voiceReplyMode || 'auto',
+                    };
+                    try {
+                        await handleInboundImMessage(enriched);
+                    } catch (err) {
+                        logger.warn?.('[marshal-im] WeChat inbound handler failed (' + id + '): ' + (err?.message || err));
+                        await sendPlainReply({
+                            ...enriched,
+                            replyToMessageId: enriched?.messageId,
+                            title: '调度官',
+                            text: '处理该条消息时遇到异常：' + String(err?.message || err || '未知错误').slice(0, 240),
+                        }).catch(() => {});
+                    }
+                },
+            });
+            wechatClients.set(id, {
+                client,
+                token: bot.account.token,
+                baseUrl: bot.account.baseUrl || '',
+            });
+            client.startAccount(bot.account, bot.syncBuf || '', bot.peerContextTokens || {});
+        }
+        emitChanged();
+    };
+
+    const wechatProvisioner = createWechatIlinkService({
         fetchImpl,
         ...(wechatBaseUrl ? { defaultBaseUrl: wechatBaseUrl } : {}),
         ...(wechatCdnBaseUrl ? { cdnBaseUrl: wechatCdnBaseUrl } : {}),
         logger,
         onStatusChange: emitChanged,
-        onSyncCursor(nextBuf) {
-            store.update(s => { s.wechat.syncBuf = nextBuf; });
-        },
-        onContextToken(peerId, ctxToken) {
-            if (!peerId || !ctxToken) return;
-            store.update(s => {
-                if (!s.wechat.peerContextTokens || typeof s.wechat.peerContextTokens !== 'object') {
-                    s.wechat.peerContextTokens = {};
-                }
-                s.wechat.peerContextTokens[peerId] = ctxToken;
-                if (s.wechat.account && typeof s.wechat.account === 'object') {
-                    s.wechat.account.lastContextToken = ctxToken;
-                }
-            });
-        },
         async onAccountConfirmed(account) {
+            const targetInfo = { ...wechatProvisionTarget };
             store.update(s => {
-                s.wechat.account = account;
-                s.wechat.syncBuf = '';
+                if (!Array.isArray(s.wechat.bots)) s.wechat.bots = [];
+                const byId = targetInfo.botId ? s.wechat.bots.find(b => b.id === targetInfo.botId) : null;
+                const bySameAccount = account?.accountId
+                    ? s.wechat.bots.find(b => b.account?.accountId === account.accountId)
+                    : null;
+                const byAgent = targetInfo.agentKey
+                    ? s.wechat.bots.find(b => botMatchesAgent(b, targetInfo.agentKey, lastKnownAgents))
+                    : (s.wechat.bots.length === 1 && !s.wechat.bots[0].agentKey ? s.wechat.bots[0] : null);
+                const slot = byId || byAgent || bySameAccount || null;
+                if (bySameAccount && slot && bySameAccount.id !== slot.id) {
+                    const dupEntry = wechatClients.get(bySameAccount.id);
+                    if (dupEntry) {
+                        dupEntry.client.stopAccount();
+                        wechatClients.delete(bySameAccount.id);
+                    }
+                    s.wechat.bots = s.wechat.bots.filter(b => b.id !== bySameAccount.id);
+                }
+                const savedId = slot?.id || (s.wechat.bots.length === 0 ? 'wechat-primary' : ('wechat-' + randomUUID().slice(0, 8)));
+                const botName = targetInfo.name
+                    || slot?.name
+                    || (targetInfo.agentName ? ('微信 · ' + targetInfo.agentName) : '微信机器人');
+                const record = {
+                    id: savedId,
+                    name: botName,
+                    agentKey: targetInfo.agentKey || slot?.agentKey || '',
+                    enabled: true,
+                    voiceReplyMode: slot?.voiceReplyMode || s.wechat.voiceReplyMode || 'auto',
+                    account: { ...account },
+                    syncBuf: '',
+                    peerContextTokens: { ...(slot?.peerContextTokens || {}) },
+                    lastPeerId: account.userId || slot?.lastPeerId || '',
+                };
+                const idx = s.wechat.bots.findIndex(b => b.id === savedId);
+                if (idx >= 0) s.wechat.bots[idx] = record;
+                else s.wechat.bots.push(record);
                 if (account.userId) s.wechat.lastPeerId = account.userId;
+                s.wechat.enabled = true;
+                syncLegacyWechatFields(s);
             });
-            wechat.startAccount(account, '');
+            reconcileWechatBots();
             emitChanged();
-        },
-        async onMessage(msg) {
-            try {
-                await handleInboundImMessage(msg);
-            } catch (err) {
-                logger.warn?.('[marshal-im] WeChat inbound handler failed: ' + (err?.message || err));
-                await sendPlainReply({
-                    ...msg,
-                    replyToMessageId: msg?.messageId,
-                    title: '调度官',
-                    text: '处理该条消息时遇到异常：' + String(err?.message || err || '未知错误').slice(0, 240),
-                }).catch(() => {});
-            }
         },
     });
 
@@ -1622,8 +1937,8 @@ export function createMarshalImGateway({
     };
 
     const bootCfg = store.read();
-    if (bootCfg.wechat.enabled !== false && bootCfg.wechat.account?.token) {
-        wechat.startAccount(bootCfg.wechat.account, bootCfg.wechat.syncBuf || '', bootCfg.wechat.peerContextTokens || {});
+    if (bootCfg.wechat.enabled !== false && Array.isArray(bootCfg.wechat.bots) && bootCfg.wechat.bots.some(b => b.account?.token)) {
+        reconcileWechatBots();
     }
     if (bootCfg.feishu.bots.length > 0) {
         reconcileFeishuBots();
@@ -1632,8 +1947,67 @@ export function createMarshalImGateway({
     const getPublicState = async () => {
         const cfg = store.read();
         const agents = (await listAgents().catch(() => [])) || [];
-        const wxDefault = pickDefaultAgent(agents, cfg.wechat.defaultAgentKey);
-        const wxStatus = wechat.getStatus();
+        if (agents.length > 0) {
+            lastKnownAgents = agents;
+            for (const a of agents) {
+                if (a?.sessionId && a?.agentKey) sessionToAgentKey.set(a.sessionId, a.agentKey);
+            }
+        }
+
+        const wxBotsView = (Array.isArray(cfg.wechat.bots) ? cfg.wechat.bots : []).map(b => {
+            const live = wechatClients.get(b.id)?.client?.getStatus();
+            const boundAgent = pickDefaultAgent(agents, b.agentKey);
+            return {
+                id: b.id,
+                name: b.name || ('微信 · ' + (boundAgent?.name || '丞相')),
+                enabled: cfg.wechat.enabled !== false && b.enabled !== false,
+                bound: Boolean(b.account?.token),
+                accountId: b.account?.accountId || '',
+                userId: b.account?.userId || '',
+                boundAt: b.account?.boundAt || '',
+                lastPeerId: b.lastPeerId || b.account?.userId || '',
+                agentKey: boundAgent?.agentKey || b.agentKey || '',
+                agentName: boundAgent?.name || '丞相',
+                voiceReplyMode: b.voiceReplyMode || 'auto',
+                state: live?.state || 'disconnected',
+                error: live?.error || '',
+                lastPollAt: live?.lastPollAt || 0,
+                lastMessageAt: live?.lastMessageAt || 0,
+            };
+        });
+
+        const fsBotsView = (Array.isArray(cfg.feishu.bots) ? cfg.feishu.bots : []).map(b => {
+            const live = feishuClients.get(b.id)?.getStatus();
+            const boundAgent = pickDefaultAgent(agents, b.agentKey);
+            return {
+                id: b.id,
+                name: b.name || live?.botName || ('飞书 · ' + (boundAgent?.name || '丞相')),
+                domain: b.domain || 'feishu',
+                appId: b.appId,
+                enabled: b.enabled !== false,
+                agentKey: boundAgent?.agentKey || b.agentKey || '',
+                agentName: boundAgent?.name || '丞相',
+                voiceReplyMode: b.voiceReplyMode || 'auto',
+                groupRequireMention: b.groupRequireMention !== false,
+                state: live?.state || 'disconnected',
+                botOpenId: live?.botOpenId || '',
+                lastEventAt: live?.lastEventAt || 0,
+                error: live?.error || '',
+            };
+        });
+
+        const provStatus = wechatProvisioner.getStatus();
+        const wxProvision = {
+            ...provStatus.login,
+            agentKey: wechatProvisionTarget.agentKey || '',
+            agentName: wechatProvisionTarget.agentName || '',
+            botId: wechatProvisionTarget.botId || '',
+        };
+        const primaryWx = wxBotsView.find(b => b.state === 'online')
+            || wxBotsView.find(b => b.bound)
+            || wxBotsView[0]
+            || null;
+        const wxDefault = pickDefaultAgent(agents, primaryWx?.agentKey || cfg.wechat.defaultAgentKey);
 
         const callEndpoints = attachedCallServer?.getEndpoints ? attachedCallServer.getEndpoints() : null;
         const primaryCallBase = resolveCallBaseUrl();
@@ -1645,47 +2019,39 @@ export function createMarshalImGateway({
             resolvedCallBaseUrl: primaryCallBase,
             resolvedHttpsCallBaseUrl: primaryCallBase.startsWith('https://') ? primaryCallBase : (callEndpoints?.httpsBaseUrl || ''),
             callServer: callEndpoints,
-            agents: agents.map(a => ({
-                agentKey: a.agentKey,
-                name: a.name,
-                isPrimary: Boolean(a.isPrimary),
-            })),
+            agents: agents.map(a => {
+                const wxBot = wxBotsView.find(b => b.agentKey === a.agentKey) || null;
+                const fsBot = fsBotsView.find(b => b.agentKey === a.agentKey) || null;
+                return {
+                    agentKey: a.agentKey,
+                    name: a.name,
+                    isPrimary: Boolean(a.isPrimary),
+                    wechatBotId: wxBot?.id || '',
+                    wechatState: wxBot?.state || 'unbound',
+                    feishuBotId: fsBot?.id || '',
+                    feishuState: fsBot?.state || 'unbound',
+                };
+            }),
             wechat: {
                 enabled: cfg.wechat.enabled !== false,
-                bound: Boolean(cfg.wechat.account?.token),
-                accountId: cfg.wechat.account?.accountId || '',
-                userId: cfg.wechat.account?.userId || '',
-                boundAt: cfg.wechat.account?.boundAt || '',
-                defaultAgentKey: cfg.wechat.defaultAgentKey || wxDefault?.agentKey || '',
-                defaultAgentName: wxDefault?.name || '丞相',
-                voiceReplyMode: cfg.wechat.voiceReplyMode || 'auto',
-                state: wxStatus.state,
-                error: wxStatus.error,
-                lastPollAt: wxStatus.lastPollAt,
-                lastMessageAt: wxStatus.lastMessageAt,
-                login: wxStatus.login,
+                bound: Boolean(primaryWx?.bound),
+                accountId: primaryWx?.accountId || '',
+                userId: primaryWx?.userId || '',
+                boundAt: primaryWx?.boundAt || '',
+                defaultAgentKey: primaryWx?.agentKey || cfg.wechat.defaultAgentKey || wxDefault?.agentKey || '',
+                defaultAgentName: primaryWx?.agentName || wxDefault?.name || '丞相',
+                voiceReplyMode: primaryWx?.voiceReplyMode || cfg.wechat.voiceReplyMode || 'auto',
+                state: primaryWx?.state || 'disconnected',
+                error: primaryWx?.error || '',
+                lastPollAt: primaryWx?.lastPollAt || 0,
+                lastMessageAt: primaryWx?.lastMessageAt || 0,
+                login: wxProvision,
+                provision: wxProvision,
+                bots: wxBotsView,
             },
             feishu: {
                 provision: { ...feishuProvisionState },
-                bots: cfg.feishu.bots.map(b => {
-                    const live = feishuClients.get(b.id)?.getStatus();
-                    const boundAgent = pickDefaultAgent(agents, b.agentKey);
-                    return {
-                        id: b.id,
-                        name: b.name || live?.botName || '飞书机器人',
-                        domain: b.domain || 'feishu',
-                        appId: b.appId,
-                        enabled: b.enabled !== false,
-                        agentKey: b.agentKey || boundAgent?.agentKey || '',
-                        agentName: boundAgent?.name || '丞相',
-                        voiceReplyMode: b.voiceReplyMode || 'auto',
-                        groupRequireMention: b.groupRequireMention !== false,
-                        state: live?.state || 'disconnected',
-                        botOpenId: live?.botOpenId || '',
-                        lastEventAt: live?.lastEventAt || 0,
-                        error: live?.error || '',
-                    };
-                }),
+                bots: fsBotsView,
             },
             recentActivity: [...recentActivity],
         };
@@ -1695,56 +2061,153 @@ export function createMarshalImGateway({
         store.update(s => {
             if (typeof patch?.publicBaseUrl === 'string') s.publicBaseUrl = patch.publicBaseUrl.trim();
             if (patch?.wechat && typeof patch.wechat === 'object') {
-                if (typeof patch.wechat.defaultAgentKey === 'string') s.wechat.defaultAgentKey = patch.wechat.defaultAgentKey.trim();
-                if (['auto', 'always', 'off'].includes(patch.wechat.voiceReplyMode)) s.wechat.voiceReplyMode = patch.wechat.voiceReplyMode;
+                if (typeof patch.wechat.defaultAgentKey === 'string') {
+                    const nextKey = patch.wechat.defaultAgentKey.trim();
+                    s.wechat.defaultAgentKey = nextKey;
+                    if (s.wechat.bots?.[0]) s.wechat.bots[0].agentKey = nextKey;
+                }
+                if (['auto', 'always', 'off'].includes(patch.wechat.voiceReplyMode)) {
+                    s.wechat.voiceReplyMode = patch.wechat.voiceReplyMode;
+                    if (s.wechat.bots?.[0]) s.wechat.bots[0].voiceReplyMode = patch.wechat.voiceReplyMode;
+                }
                 if (typeof patch.wechat.enabled === 'boolean') s.wechat.enabled = patch.wechat.enabled;
             }
         });
         const next = store.read();
-        if (next.wechat.enabled === false) wechat.stopAccount({ notifyRemote: true });
-        else if (next.wechat.account?.token && wechat.getStatus().state === 'disconnected') {
-            wechat.startAccount(next.wechat.account, next.wechat.syncBuf || '', next.wechat.peerContextTokens || {});
-        }
+        reconcileWechatBots({ notifyRemoved: next.wechat.enabled === false });
         emitChanged();
     };
 
-    const startWechatQr = async () => {
+    const startWechatQr = async ({ agentKey = '', botId = '', name = '' } = {}) => {
+        const agents = (await listAgents().catch(() => lastKnownAgents)) || [];
+        if (agents.length > 0) lastKnownAgents = agents;
         const cfg = store.read();
-        const existing = cfg.wechat.account?.token ? [cfg.wechat.account.token] : [];
-        return await wechat.startQrLogin({ existingTokens: existing });
+        const existingBot = botId ? cfg.wechat.bots?.find(b => b.id === botId) : null;
+        const effectiveKey = String(agentKey || existingBot?.agentKey || '').trim();
+        const target = pickDefaultAgent(agents, effectiveKey);
+        const resolvedKey = target?.agentKey || effectiveKey;
+        const resolvedName = target?.name || '丞相';
+        wechatProvisionTarget = {
+            agentKey: resolvedKey,
+            agentName: resolvedName,
+            botId: String(botId || '').trim(),
+            name: String(name || '').trim(),
+        };
+        const existingTokens = (cfg.wechat.bots || [])
+            .filter(b => b.account?.token && (!botId || b.id !== botId))
+            .map(b => b.account.token);
+        const login = await wechatProvisioner.startQrLogin({
+            existingTokens,
+            agentName: resolvedName,
+        });
+        return {
+            ...login,
+            agentKey: resolvedKey,
+            agentName: resolvedName,
+            botId: wechatProvisionTarget.botId,
+        };
     };
 
-    const unbindWechat = () => {
-        wechat.cancelQrLogin();
-        wechat.stopAccount({ notifyRemote: true });
+    const cancelWechatQr = () => {
+        wechatProvisioner.cancelQrLogin();
+        wechatProvisionTarget = { agentKey: '', agentName: '', botId: '', name: '' };
+        emitChanged();
+    };
+
+    const saveWechatBot = input => {
+        const id = typeof input?.id === 'string' && input.id.trim() ? input.id.trim() : '';
+        const reqAgentKey = typeof input?.agentKey === 'string' ? input.agentKey.trim() : undefined;
+        let savedId = '';
         store.update(s => {
-            s.wechat.account = null;
-            s.wechat.syncBuf = '';
-            s.wechat.peerAgents = {};
-            s.wechat.peerContextTokens = {};
+            const bots = Array.isArray(s.wechat.bots) ? s.wechat.bots : [];
+            const bot = (id ? bots.find(b => b.id === id) : null)
+                || (reqAgentKey ? bots.find(b => botMatchesAgent(b, reqAgentKey, lastKnownAgents)) : null)
+                || bots[0];
+            if (!bot) throw new Error('未找到对应的微信机器人记录');
+            savedId = bot.id;
+            if (typeof input?.name === 'string') bot.name = input.name.trim();
+            if (reqAgentKey !== undefined) bot.agentKey = reqAgentKey;
+            if (typeof input?.enabled === 'boolean') bot.enabled = input.enabled;
+            if (['auto', 'always', 'off'].includes(input?.voiceReplyMode)) bot.voiceReplyMode = input.voiceReplyMode;
+            syncLegacyWechatFields(s);
+        });
+        reconcileWechatBots({ notifyRemoved: true });
+        return savedId;
+    };
+
+    const unbindWechat = ({ botId = '', agentKey = '' } = {}) => {
+        const wantedId = String(botId || '').trim();
+        const wantedAgent = String(agentKey || '').trim();
+        if (!wantedId && !wantedAgent) {
+            wechatProvisioner.cancelQrLogin();
+        } else if (
+            (wantedId && wechatProvisionTarget.botId === wantedId)
+            || (wantedAgent && wechatProvisionTarget.agentKey === wantedAgent)
+        ) {
+            wechatProvisioner.cancelQrLogin();
+        }
+
+        store.update(s => {
+            const bots = Array.isArray(s.wechat.bots) ? s.wechat.bots : [];
+            let toRemove = [];
+            if (wantedId) {
+                toRemove = bots.filter(b => b.id === wantedId || b.account?.accountId === wantedId);
+            } else if (wantedAgent) {
+                toRemove = bots.filter(b => botMatchesAgent(b, wantedAgent, lastKnownAgents));
+            } else {
+                toRemove = bots.length > 0 ? [bots[0]] : [];
+            }
+            const removeIds = new Set(toRemove.map(b => b.id));
+            for (const id of removeIds) {
+                const entry = wechatClients.get(id);
+                if (entry) {
+                    entry.client.stopAccount({ notifyRemote: true });
+                    wechatClients.delete(id);
+                }
+                for (const pk of Object.keys(s.wechat.peerAgents || {})) {
+                    if (pk.startsWith(id + ':')) delete s.wechat.peerAgents[pk];
+                }
+            }
+            s.wechat.bots = bots.filter(b => !removeIds.has(b.id));
+            if (s.wechat.bots.length === 0) {
+                s.wechat.account = null;
+                s.wechat.syncBuf = '';
+                s.wechat.peerAgents = {};
+                s.wechat.peerContextTokens = {};
+            } else {
+                syncLegacyWechatFields(s);
+            }
         });
         emitChanged();
     };
 
+    const deleteWechatBot = botId => unbindWechat({ botId });
+
     const saveFeishuBot = input => {
-        const appId = String(input?.appId || '').trim();
         const id = typeof input?.id === 'string' && input.id.trim() ? input.id.trim() : '';
-        const existing = store.read().feishu.bots.find(b => (id && b.id === id) || (appId && b.appId === appId));
+        const rawAppId = String(input?.appId || '').trim();
+        const existing = store.read().feishu.bots.find(b => (id && b.id === id) || (rawAppId && b.appId === rawAppId));
+        const appId = rawAppId || existing?.appId || '';
         const appSecret = String(input?.appSecret || '').trim() || existing?.appSecret || '';
         if (!appId || !appSecret) throw new Error('请填写完整的飞书 App ID 与 App Secret');
 
         const savedId = existing?.id || id || ('feishu-' + randomUUID().slice(0, 8));
         store.update(s => {
+            const resolvedAgentKey = typeof input?.agentKey === 'string'
+                ? input.agentKey.trim()
+                : (existing?.agentKey || '');
+            const boundAgent = pickDefaultAgent(lastKnownAgents, resolvedAgentKey);
+            const defaultName = boundAgent?.name ? ('飞书 · ' + boundAgent.name) : '调度官飞书通道';
             const record = {
                 id: savedId,
-                name: String(input?.name || existing?.name || '调度官飞书通道').trim(),
-                domain: input?.domain === 'lark' ? 'lark' : 'feishu',
+                name: String(input?.name ?? existing?.name ?? defaultName).trim() || defaultName,
+                domain: (input?.domain ?? existing?.domain) === 'lark' ? 'lark' : 'feishu',
                 appId,
                 appSecret,
-                enabled: input?.enabled !== false,
-                agentKey: typeof input?.agentKey === 'string' ? input.agentKey.trim() : (existing?.agentKey || ''),
+                enabled: input?.enabled !== undefined ? (input.enabled !== false) : (existing ? existing.enabled !== false : true),
+                agentKey: resolvedAgentKey,
                 voiceReplyMode: ['auto', 'always', 'off'].includes(input?.voiceReplyMode) ? input.voiceReplyMode : (existing?.voiceReplyMode || 'auto'),
-                groupRequireMention: input?.groupRequireMention !== false,
+                groupRequireMention: input?.groupRequireMention !== undefined ? (input.groupRequireMention !== false) : (existing ? existing.groupRequireMention !== false : true),
             };
             const idx = s.feishu.bots.findIndex(b => b.id === savedId);
             if (idx >= 0) s.feishu.bots[idx] = record;
@@ -1772,89 +2235,182 @@ export function createMarshalImGateway({
             feishuProvisionAbort = null;
         }
         if (feishuProvisionState.phase !== 'done') {
-            feishuProvisionState = { phase: 'idle', qrUrl: '', qrSvg: '', message: '' };
+            feishuProvisionState = { phase: 'idle', qrUrl: '', qrSvg: '', message: '', agentKey: '', agentName: '', botId: '' };
             emitChanged();
         }
     };
 
-    const startFeishuQr = async ({ domain = 'feishu', agentKey = '' } = {}) => {
+    const startFeishuQr = async ({ domain = 'feishu', agentKey = '', botId = '' } = {}) => {
         cancelFeishuQr();
-        const agents = (await listAgents().catch(() => [])) || [];
+        const agents = (await listAgents().catch(() => lastKnownAgents)) || [];
+        if (agents.length > 0) lastKnownAgents = agents;
         const target = pickDefaultAgent(agents, agentKey);
+        const resolvedAgentKey = target?.agentKey || agentKey;
         const ctrl = new AbortController();
         feishuProvisionAbort = ctrl;
         return await startFeishuQrProvision({
             domain,
             agentName: target?.name || '丞相',
-            agentKey: target?.agentKey || agentKey,
+            agentKey: resolvedAgentKey,
             fetchImpl,
             signal: ctrl.signal,
             onState(st) {
-                feishuProvisionState = st;
+                feishuProvisionState = { ...st, agentKey: resolvedAgentKey, agentName: target?.name || '丞相', botId: botId || '' };
                 emitChanged();
             },
             async onCompleted(created) {
                 saveFeishuBot({
+                    ...(botId ? { id: botId } : {}),
                     name: created.name,
                     domain: created.domain,
                     appId: created.appId,
                     appSecret: created.appSecret,
-                    agentKey: created.agentKey,
+                    agentKey: created.agentKey || resolvedAgentKey,
                     enabled: true,
                 });
             },
         });
     };
 
-    const proactiveSend = async ({ channel = 'auto', botId = '', to = '', text = '', filePath = '', voice = false, includeCallLink = false } = {}) => {
+    const resolveCallerAgentKey = (agents, { agentKey = '', callerSessionId = '' } = {}) => {
+        if (agentKey) {
+            const picked = resolveAgentByQuery(agents, agentKey);
+            if (picked?.agentKey) return picked.agentKey;
+            return String(agentKey).trim();
+        }
+        if (callerSessionId) {
+            const active = activeImTurnTargets.get(callerSessionId);
+            if (active?.agentKey) return active.agentKey;
+            const tracked = sessionToAgentKey.get(callerSessionId);
+            if (tracked) return tracked;
+            const fromRoster = agents.find(a => a.sessionId === callerSessionId);
+            if (fromRoster?.agentKey) return fromRoster.agentKey;
+        }
+        return '';
+    };
+
+    const mintCallTicketFor = async ({ agentKey = '', callerSessionId = '' } = {}) => {
+        const agents = (await listAgents().catch(() => lastKnownAgents)) || [];
+        if (agents.length > 0) lastKnownAgents = agents;
+        const resolved = resolveCallerAgentKey(agents, { agentKey, callerSessionId });
+        const target = pickDefaultAgent(agents, resolved);
+        return mintCallTicket(target?.agentKey || resolved || '');
+    };
+
+    const proactiveSend = async ({ channel = 'auto', botId = '', agentKey = '', to = '', text = '', filePath = '', voice = false, includeCallLink = false, callerSessionId = '' } = {}) => {
         const cfg = store.read();
-        const agents = (await listAgents().catch(() => [])) || [];
+        const agents = (await listAgents().catch(() => lastKnownAgents)) || [];
+        if (agents.length > 0) lastKnownAgents = agents;
+        const activeTurn = callerSessionId ? activeImTurnTargets.get(callerSessionId) : null;
+        const resolvedAgentKey = resolveCallerAgentKey(agents, { agentKey, callerSessionId });
+
         let chosenChannel = channel;
         if (chosenChannel === 'auto') {
-            if (cfg.wechat.account?.token && (cfg.wechat.lastPeerId || cfg.wechat.account.userId)) chosenChannel = 'wechat';
-            else if (feishuClients.size > 0) chosenChannel = 'feishu';
-            else throw new Error('尚未绑定微信或飞书通道');
+            if (botId) {
+                if (cfg.wechat.bots?.some(b => b.id === botId || b.account?.accountId === botId)) chosenChannel = 'wechat';
+                else if (cfg.feishu.bots?.some(b => b.id === botId || b.appId === botId)) chosenChannel = 'feishu';
+            }
+            if (chosenChannel === 'auto' && activeTurn?.channel) {
+                chosenChannel = activeTurn.channel;
+            }
+            if (chosenChannel === 'auto' && resolvedAgentKey) {
+                const agentWx = findWechatBot({ agentKey: resolvedAgentKey, strictAgent: true, agents });
+                const agentFs = findFeishuBot({ agentKey: resolvedAgentKey, strictAgent: true, agents });
+                if (agentWx?.account?.token && (to || agentWx.lastPeerId || agentWx.account.userId)) chosenChannel = 'wechat';
+                else if (agentFs && feishuClients.has(agentFs.id)) chosenChannel = 'feishu';
+            }
+            if (chosenChannel === 'auto') {
+                const anyWx = findWechatBot({ agents });
+                if (anyWx?.account?.token && (to || anyWx.lastPeerId || anyWx.account.userId || cfg.wechat.lastPeerId)) chosenChannel = 'wechat';
+                else if (feishuClients.size > 0) chosenChannel = 'feishu';
+                else throw new Error('尚未绑定微信或飞书通道');
+            }
         }
 
-        const targetAgent = chosenChannel === 'wechat'
-            ? pickDefaultAgent(agents, cfg.wechat.defaultAgentKey)
-            : pickDefaultAgent(agents, (botId ? cfg.feishu.bots.find(b => b.id === botId)?.agentKey : cfg.feishu.bots[0]?.agentKey));
-
-        const callUrl = includeCallLink && targetAgent ? mintCallTicket(targetAgent.agentKey).url : '';
-        const results = [];
-
         if (chosenChannel === 'wechat') {
-            const peerId = to || cfg.wechat.lastPeerId || cfg.wechat.account?.userId;
-            const ctxTok = cfg.wechat.peerContextTokens?.[peerId] || cfg.wechat.account?.lastContextToken;
+            const preferredBotId = botId || (activeTurn?.channel === 'wechat' ? activeTurn.botId : '');
+            const { bot: wxBot, client: wxClient } = resolveWechatClient({ botId: preferredBotId, agentKey: resolvedAgentKey, agents });
+            if (!wxClient) throw new Error('微信机器人未连接');
+            const targetAgent = pickDefaultAgent(agents, resolvedAgentKey || wxBot?.agentKey || cfg.wechat.defaultAgentKey);
+            const callUrl = includeCallLink && targetAgent ? mintCallTicket(targetAgent.agentKey).url : '';
+            const peerId = to
+                || (activeTurn?.channel === 'wechat' && (!wxBot || activeTurn.botId === wxBot.id) ? activeTurn.peerId : '')
+                || wxBot?.lastPeerId
+                || wxBot?.account?.userId
+                || cfg.wechat.lastPeerId
+                || cfg.wechat.account?.userId;
+            if (!peerId) throw new Error('微信机器人已在线，请先在微信里向该机器人发一条消息以激活会话目标');
+            const ctxTok = (activeTurn?.channel === 'wechat' && activeTurn.peerId === peerId && activeTurn.contextToken ? activeTurn.contextToken : '')
+                || wxBot?.peerContextTokens?.[peerId]
+                || wxBot?.account?.lastContextToken
+                || cfg.wechat.peerContextTokens?.[peerId]
+                || cfg.wechat.account?.lastContextToken;
+            const results = [];
             const voiceOnlySend = Boolean(voice && text && targetAgent && !callUrl && !filePath);
             if ((text && !voiceOnlySend) || callUrl) {
-                results.push(await sendPlainReply({ channel: 'wechat', peerId, contextToken: ctxTok, text: text || ('来自「' + (targetAgent?.name || '丞相') + '」的通话邀请'), callUrl }));
+                results.push(await sendPlainReply({
+                    channel: 'wechat',
+                    botId: wxBot?.id,
+                    agentKey: targetAgent?.agentKey,
+                    peerId,
+                    contextToken: ctxTok,
+                    text: text || ('来自「' + (targetAgent?.name || '丞相') + '」的通话邀请'),
+                    callUrl,
+                }));
             }
             if (filePath) {
-                results.push(await deliverFileToChannel({ channel: 'wechat', peerId, contextToken: ctxTok, filePath }));
+                results.push(await deliverFileToChannel({
+                    channel: 'wechat',
+                    botId: wxBot?.id,
+                    agentKey: targetAgent?.agentKey,
+                    peerId,
+                    contextToken: ctxTok,
+                    filePath,
+                }));
             }
+            const pKey = proactiveKeyOf('wechat', wxBot?.id, peerId);
             if (voice && text && targetAgent) {
-                const sentVoice = await deliverVoiceReply({ channel: 'wechat', peerId, contextToken: ctxTok, targetAgent, text });
+                const sentVoice = await deliverVoiceReply({
+                    channel: 'wechat',
+                    botId: wxBot?.id,
+                    agentKey: targetAgent.agentKey,
+                    peerId,
+                    contextToken: ctxTok,
+                    targetAgent,
+                    text,
+                });
                 if (!sentVoice) throw new Error('TTS 语音合成失败，未能发送微信语音音频');
-                lastProactiveVoiceAt.set('wechat:' + peerId, Date.now());
+                lastProactiveVoiceAt.set(pKey, Date.now());
                 results.push({ voice: true });
             }
             if (results.length > 0) {
-                lastProactiveSendInfo.set('wechat:' + peerId, {
+                lastProactiveSendInfo.set(pKey, {
                     at: Date.now(),
                     text: String(text || ''),
                     hasMedia: Boolean(filePath || voice),
                 });
             }
-            return { ok: true, channel: 'wechat', to: peerId, count: results.length, ...(callUrl ? { callUrl } : {}) };
+            return { ok: true, channel: 'wechat', botId: wxBot?.id || '', to: peerId, count: results.length, ...(callUrl ? { callUrl } : {}) };
         }
 
         if (chosenChannel === 'feishu') {
-            const resolvedBotId = botId || cfg.feishu.lastTarget?.botId || [...feishuClients.keys()][0];
+            const preferredBotId = botId || (activeTurn?.channel === 'feishu' ? activeTurn.botId : '');
+            const fsBot = findFeishuBot({ botId: preferredBotId, agentKey: resolvedAgentKey, agents });
+            const resolvedBotId = (fsBot && feishuClients.has(fsBot.id) ? fsBot.id : '')
+                || preferredBotId
+                || cfg.feishu.lastTarget?.botId
+                || [...feishuClients.keys()][0];
             const client = resolvedBotId ? feishuClients.get(resolvedBotId) : null;
             if (!client) throw new Error('飞书机器人未连接');
-            const chatId = to || cfg.feishu.lastTarget?.chatId || client.getStatus().knownChats?.[0];
+            const targetAgent = pickDefaultAgent(agents, resolvedAgentKey || fsBot?.agentKey || cfg.feishu.bots.find(b => b.id === resolvedBotId)?.agentKey);
+            const callUrl = includeCallLink && targetAgent ? mintCallTicket(targetAgent.agentKey).url : '';
+            const chatId = to
+                || (activeTurn?.channel === 'feishu' && activeTurn.botId === resolvedBotId ? activeTurn.chatId : '')
+                || client.getStatus().knownChats?.[0]
+                || (cfg.feishu.lastTarget?.botId === resolvedBotId ? cfg.feishu.lastTarget?.chatId : '')
+                || cfg.feishu.lastTarget?.chatId;
             if (!chatId) throw new Error('飞书机器人已在线，请先在飞书里给机器人发一条消息以激活会话目标');
+            const results = [];
             const voiceOnlySend = Boolean(voice && text && targetAgent && !callUrl && !filePath);
             if ((text && !voiceOnlySend) || callUrl) {
                 results.push(await client.sendCard({
@@ -1865,16 +2421,17 @@ export function createMarshalImGateway({
                 }));
             }
             if (filePath) {
-                results.push(await deliverFileToChannel({ channel: 'feishu', botId: resolvedBotId, chatId, filePath }));
+                results.push(await deliverFileToChannel({ channel: 'feishu', botId: resolvedBotId, agentKey: targetAgent?.agentKey, chatId, filePath }));
             }
+            const pKey = proactiveKeyOf('feishu', resolvedBotId, chatId);
             if (voice && text && targetAgent) {
-                const sentVoice = await deliverVoiceReply({ channel: 'feishu', botId: resolvedBotId, chatId, targetAgent, text });
+                const sentVoice = await deliverVoiceReply({ channel: 'feishu', botId: resolvedBotId, agentKey: targetAgent.agentKey, chatId, targetAgent, text });
                 if (!sentVoice) throw new Error('TTS 语音合成失败，未能发送飞书原生语音气泡');
-                lastProactiveVoiceAt.set('feishu:' + chatId, Date.now());
+                lastProactiveVoiceAt.set(pKey, Date.now());
                 results.push({ voice: true });
             }
             if (results.length > 0) {
-                lastProactiveSendInfo.set('feishu:' + chatId, {
+                lastProactiveSendInfo.set(pKey, {
                     at: Date.now(),
                     text: String(text || ''),
                     hasMedia: Boolean(filePath || voice),
@@ -1921,9 +2478,11 @@ export function createMarshalImGateway({
         try { attachedCallServer?.close?.(); } catch { /* ignore */ }
         attachedCallServer = null;
         activeSessionPrompts.clear();
+        activeImTurnTargets.clear();
         cancelFeishuQr();
-        wechat.cancelQrLogin();
-        wechat.stopAccount();
+        wechatProvisioner.cancelQrLogin();
+        for (const entry of wechatClients.values()) entry.client.stopAccount();
+        wechatClients.clear();
         for (const client of feishuClients.values()) client.stop();
         feishuClients.clear();
         for (const ctrl of activeTurnAborts.values()) ctrl.abort();
@@ -1934,8 +2493,10 @@ export function createMarshalImGateway({
         getPublicState,
         updateConfig,
         startWechatQr,
-        cancelWechatQr: () => { wechat.cancelQrLogin(); emitChanged(); },
-        submitWechatVerifyCode: code => wechat.submitVerifyCode(code),
+        cancelWechatQr,
+        submitWechatVerifyCode: code => wechatProvisioner.submitVerifyCode(code),
+        saveWechatBot,
+        deleteWechatBot,
         unbindWechat,
         startFeishuQr,
         cancelFeishuQr,
@@ -1943,6 +2504,7 @@ export function createMarshalImGateway({
         deleteFeishuBot,
         proactiveSend,
         mintCallTicket,
+        mintCallTicketFor,
         resolveCallUrls,
         verifyCallTicket,
         attachCallServer,

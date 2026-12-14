@@ -9224,7 +9224,10 @@ const BROWSER_AUTH_COOKIE_PREFIX = "dsh-auth-";
 */
 function carriesBrowserAuthCookie(header) {
 	if (header === void 0) return false;
-	return header.split(";").some((segment) => segment.trim().startsWith(BROWSER_AUTH_COOKIE_PREFIX));
+	return header.split(";").some((segment) => {
+		const trimmed = segment.trim();
+		return trimmed.startsWith(BROWSER_AUTH_COOKIE_PREFIX) || trimmed.startsWith("dsh-desktop-session=");
+	});
 }
 /**
 * Browser-signal tripwire, NOT an authority check: a bare curl sends neither

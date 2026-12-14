@@ -297,6 +297,7 @@ function openEdgeSocket({ timeoutMs = 8_000, signal, WebSocketImpl = WebSocket }
             settled = true;
             cleanup();
             if (err) {
+                ws.on?.('error', () => {});
                 try { ws.terminate?.(); } catch { /* ignore */ }
                 reject(err);
             } else {

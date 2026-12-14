@@ -38,6 +38,13 @@ import { hubHttpOrigin } from '../node/phone-sync.js';
 import { dashboardAddress } from '../sidebar.js';
 import { createDiscussionPort } from '../discussions/ports.js';
 import { createAgentsHttpClient, agentToolDefinitions } from './agent-tools.js';
+let dshAgentsModPromise;
+function loadDshAgentsModule() {
+    if (!dshAgentsModPromise) {
+        dshAgentsModPromise = import('../dsh-agents/index.js').catch(() => undefined);
+    }
+    return dshAgentsModPromise;
+}
 import { createDshSurface } from '../adapters/dsh/surface.js';
 import { createDshAdapter } from '../adapters/dsh/adapter.js';
 import { isPseudoAgentWorkspace, isResidentAgentTeam } from '../memory/agent-memory.js';
@@ -130,11 +137,15 @@ async function readBody(req, limit = BODY_LIMIT) {
     }
 }
 
+const admittedPeers = new WeakMap();
 function exact(method, path, handler, open = false) {
     return {
         kind: 'exact',
         path,
-        async handler(req, res) {
+        async handler(req, res, peer) {
+            if (peer !== undefined && peer !== null && !peer.signal?.aborted) {
+                admittedPeers.set(req, peer);
+            }
             if (req.method !== method) {
                 res.writeHead(405, { allow: method });
                 res.end();
@@ -416,7 +427,7 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         root: groupsRootDir, rosters, ticketNumbers, sessionTitles, sessionController, config, llm, readDefaultModel,
         workspacePath, webOrigin, getAttachmentStore, resolveAttachments, surface: dshSurface, moveCardStatus,
         taskOverrides: injectedTaskOverrides, patchStore: injectedPatchStore, eventBus, eventStreams, collectPlainIncidents,
-        workspaceRegistry, getWorkspaceRegistry, onDecoupleReady, agentsClient, getSpeechToText, getLlm, voiceEngine: injectedVoiceEngine,
+        workspaceRegistry, getWorkspaceRegistry, onDecoupleReady, agentsClient, getAgentsService, getSpeechToText, getLlm, voiceEngine: injectedVoiceEngine,
         dispatchVoiceTask, onImReady, imFetch, imWebSocket, wechatBaseUrl, wechatCdnBaseUrl, callServer: callServerOpt,
         hubCa, isSystemPromptMounted,
     } = extras;
@@ -1255,7 +1266,92 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         } catch { /* no legacy archive */ }
         throw taskError('workspace-forbidden', '当前账号无权访问该直连会话。');
     };
+    const requireAgentsBridge = async () => {
+        const mod = await loadDshAgentsModule();
+        const svc = typeof getAgentsService === 'function' ? await getAgentsService() : undefined;
+        if (!svc) throw Object.assign(taskError('agents-unavailable', '智能体服务未就绪。'), { status: 503 });
+        return { svc, mod };
+    };
+    const replyAgentsRoute = async (res, fn, emitChange = false) => {
+        const { svc, mod } = await requireAgentsBridge();
+        try {
+            const payload = await fn(svc, mod);
+            if (payload === undefined) return;
+            if (emitChange) eventBus?.emit?.('agents.changed');
+            write(res, 200, payload);
+        }
+        catch (error) {
+            if (mod?.isAgentsError?.(error)) {
+                write(res, mod.statusForCode(error.code), { ok: false, code: error.code, error: error.message, message: error.message });
+                return;
+            }
+            throw error;
+        }
+    };
+    const agentProxyRoutes = [
+        domain('GET', 'agents/state', async (_req, res) => {
+            await replyAgentsRoute(res, svc => svc.stateView());
+        }),
+        domain('POST', 'agents/team', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, (svc, mod) => {
+                const gated = mod?.gateTeamRequestBody ? mod.gateTeamRequestBody(raw) : { value: raw };
+                if ('reason' in gated) { write(res, 400, { ok: false, code: 'invalid-request', error: gated.reason, message: gated.reason }); return undefined; }
+                return { team: svc.saveTeam(gated.value.team) };
+            }, true);
+        }),
+        domain('POST', 'agents/team/delete', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, (svc, mod) => {
+                const body = mod?.parseTeamDeleteRequestBody ? mod.parseTeamDeleteRequestBody(raw) : raw;
+                if (!body?.teamId) { write(res, 400, { ok: false, code: 'invalid-request', error: 'the request does not name one team', message: 'the request does not name one team' }); return undefined; }
+                svc.deleteTeam(body.teamId);
+                return { ok: true };
+            }, true);
+        }),
+        domain('POST', 'agents/member', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, (svc, mod) => {
+                const gated = mod?.gateMemberRequestBody ? mod.gateMemberRequestBody(raw) : { value: raw };
+                if ('reason' in gated) { write(res, 400, { ok: false, code: 'invalid-request', error: gated.reason, message: gated.reason }); return undefined; }
+                return { team: svc.saveMember(gated.value.teamId, gated.value.member) };
+            }, true);
+        }),
+        domain('POST', 'agents/member/delete', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, (svc, mod) => {
+                const body = mod?.parseMemberDeleteRequestBody ? mod.parseMemberDeleteRequestBody(raw) : raw;
+                if (!body?.teamId || !body?.memberId) { write(res, 400, { ok: false, code: 'invalid-request', error: 'the request does not name one member of one team', message: 'the request does not name one member of one team' }); return undefined; }
+                return { team: svc.deleteMember(body.teamId, body.memberId) };
+            }, true);
+        }),
+        domain('POST', 'agents/run', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, async (svc, mod) => {
+                const body = mod?.parseRunRequestBody ? mod.parseRunRequestBody(raw) : raw;
+                if (!body?.teamId || !body?.memberId) { write(res, 400, { ok: false, code: 'invalid-request', error: 'the run request does not name one member of one team', message: 'the run request does not name one member of one team' }); return undefined; }
+                return { run: await svc.run(body) };
+            }, true);
+        }),
+        domain('POST', 'agents/squad/run', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, async (svc, mod) => {
+                const body = mod?.parseSquadRunRequestBody ? mod.parseSquadRunRequestBody(raw) : raw;
+                if (!body?.teamId) { write(res, 400, { ok: false, code: 'invalid-request', error: 'the squad run request does not name one team', message: 'the squad run request does not name one team' }); return undefined; }
+                return { run: await svc.runSquad(body) };
+            }, true);
+        }),
+        domain('POST', 'agents/describe', async (req, res) => {
+            const raw = await readBody(req);
+            await replyAgentsRoute(res, async (svc, mod) => {
+                const body = mod?.parseDescribeRequestBody ? mod.parseDescribeRequestBody(raw) : raw;
+                if (!body?.teamId) { write(res, 400, { ok: false, code: 'invalid-request', error: 'the describe request names no squad', message: 'the describe request names no squad' }); return undefined; }
+                return { description: await svc.describe(body) };
+            });
+        }),
+    ];
     const desktopRoutes = [
+        ...agentProxyRoutes,
         domain('GET', 'desktop/overview', async (_req, res, access, ledger) => {
             if (!decoupleDone) void decouplePseudoAgentWorkspaces(ledger).catch(() => {});
             const tickets = scopedTickets(access, ledger);
@@ -2254,8 +2350,13 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             imGateway.updateConfig(body || {});
             write(res, 200, await imGateway.getPublicState());
         }),
-        domain('POST', 'im/wechat/qr-start', async (_req, res) => {
-            const login = await imGateway.startWechatQr();
+        domain('POST', 'im/wechat/qr-start', async (req, res) => {
+            const body = await readBody(req).catch(() => ({}));
+            const login = await imGateway.startWechatQr({
+                agentKey: typeof body?.agentKey === 'string' ? body.agentKey : '',
+                botId: typeof body?.botId === 'string' ? body.botId : '',
+                name: typeof body?.name === 'string' ? body.name : '',
+            });
             write(res, 200, { ok: true, login });
         }),
         domain('POST', 'im/wechat/qr-cancel', async (_req, res) => {
@@ -2267,8 +2368,22 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             const accepted = imGateway.submitWechatVerifyCode(body?.code);
             write(res, 200, { ok: accepted });
         }),
-        domain('POST', 'im/wechat/unbind', async (_req, res) => {
-            imGateway.unbindWechat();
+        domain('POST', 'im/wechat/unbind', async (req, res) => {
+            const body = await readBody(req).catch(() => ({}));
+            imGateway.unbindWechat({
+                botId: typeof body?.botId === 'string' ? body.botId : (typeof body?.id === 'string' ? body.id : ''),
+                agentKey: typeof body?.agentKey === 'string' ? body.agentKey : '',
+            });
+            write(res, 200, await imGateway.getPublicState());
+        }),
+        domain('POST', 'im/wechat/bot-save', async (req, res) => {
+            const body = await readBody(req);
+            const botId = imGateway.saveWechatBot(body || {});
+            write(res, 200, { ...(await imGateway.getPublicState()), savedBotId: botId });
+        }),
+        domain('POST', 'im/wechat/bot-delete', async (req, res) => {
+            const body = await readBody(req);
+            imGateway.deleteWechatBot(String(body?.id || body?.botId || ''));
             write(res, 200, await imGateway.getPublicState());
         }),
         domain('POST', 'im/feishu/qr-start', async (req, res) => {
@@ -2276,6 +2391,7 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             const provision = await imGateway.startFeishuQr({
                 domain: body?.domain === 'lark' ? 'lark' : 'feishu',
                 agentKey: typeof body?.agentKey === 'string' ? body.agentKey : '',
+                botId: typeof body?.botId === 'string' ? body.botId : '',
             });
             write(res, 200, { ok: true, provision });
         }),
@@ -2298,6 +2414,7 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
             const out = await imGateway.proactiveSend({
                 channel: body?.channel || 'auto',
                 botId: body?.botId || '',
+                agentKey: body?.agentKey || '',
                 to: body?.to || '',
                 text: body?.text || '启禀机主：调度官微信/飞书直连通道已就绪！您现在可以直接发文字、图片、文件、语音，或发送 /call 开启实时语音通话。',
                 voice: body?.voice === true,
@@ -3796,7 +3913,11 @@ export function mountGroups(ctx, config, options = {}) {
         // Unknown install owner stays non-owner. After the first signed-in owner is
         // persisted, a later logged-out local session can present that same hash.
         installOwner: async () => (await desktopOwner()).install,
-        trustedRequest: req => trustedConnection(req),
+        trustedRequest: req => {
+            const peer = admittedPeers.get(req);
+            if (peer !== undefined && !peer.signal?.aborted) return true;
+            return trustedConnection(req);
+        },
     });
     const service = createGroupService({
         root,
@@ -3874,7 +3995,25 @@ export function mountGroups(ctx, config, options = {}) {
         }
         return resolved;
     };
+    let embeddedAgentsService;
+    const getAgentsService = async () => {
+        if (!embeddedAgentsService) {
+            try {
+                const mod = await loadDshAgentsModule();
+                if (typeof mod?.createMarshalAgentsService === 'function') {
+                    embeddedAgentsService = mod.createMarshalAgentsService(ctx);
+                }
+            }
+            catch { return undefined; }
+        }
+        return embeddedAgentsService;
+    };
+    ctx.effect?.(() => () => {
+        try { embeddedAgentsService?.dispose?.(); } catch {}
+        embeddedAgentsService = undefined;
+    }, 'marshal: embedded agents bridge');
     const agents = createAgentsHttpClient({
+        directService: getAgentsService,
         baseUrl: () => {
             const origin = resolveWebOrigin();
             if (origin) return origin;
@@ -4263,6 +4402,7 @@ export function mountGroups(ctx, config, options = {}) {
                     if (workspaceRegistryReady || lookupWorkspaceRegistry(ctx)) void fn().catch(() => {});
                 },
                 agentsClient: agents,
+                getAgentsService,
                 getSpeechToText: () => { try { return ctx.get?.('speechToText') ?? ctx.speechToText; } catch { return undefined; } },
                 getLlm: () => { try { return ctx.get?.('llm') ?? ctx.llm; } catch { return llm; } },
                 dispatchVoiceTask: options.dispatchVoiceTask,

@@ -15,6 +15,7 @@ import { createHubVoiceRelay, VOICE_UPLINK_PATH } from '../lib/src/hub/voice-rel
 import { sha256Hex } from '../lib/src/hub/devices.js';
 import { findFfmpeg, isOpusRawV1Buffer, isSilkBuffer, opusRawV1ToOgg, parseOggOpusDurationMs, transcodeToOpus, transcodeToSilk, transcodeToWav16k } from '../lib/src/im/audio-codec.js';
 import { decodePbbpFrame, encodeFeishuAddons, encodePbbpFrame } from '../lib/src/im/feishu-channel.js';
+import { agentToolDefinitions } from '../lib/src/groups/agent-tools.js';
 import { createMarshalImGateway } from '../lib/src/im/gateway.js';
 import { createDshAdapter } from '../lib/src/adapters/dsh/adapter.js';
 import { createDshSurface } from '../lib/src/adapters/dsh/surface.js';
@@ -1757,4 +1758,309 @@ test('WeChat stability hardening: file:// Markdown sanitization, 9-tool-call sli
     }
 });
 
+test('Multi-agent per-agent WeChat + Feishu bots: legacy single-WeChat migration, concurrent per-agent WeChat iLink & Feishu bots, isolated routing/unbind, and caller-session-aware marshal_im', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'marshal-multi-im-'));
+    mkdirSync(join(root, 'im'), { recursive: true });
+    // Seed legacy single-WeChat config (pre-multi-bot format, defaultAgentKey='') to verify automatic migration to 丞相!
+    writeFileSync(join(root, 'im/config.json'), JSON.stringify({
+        wechat: {
+            enabled: true,
+            defaultAgentKey: '',
+            voiceReplyMode: 'auto',
+            account: {
+                accountId: 'bot_cx@im.bot',
+                token: 'tok-wx-cx',
+                baseUrl: 'https://wx.multi.test',
+                userId: 'u_emperor',
+                boundAt: '2026-12-10T00:00:00.000Z',
+                lastContextToken: 'ctx-cx-boot',
+            },
+            syncBuf: 'buf-cx-0',
+            peerContextTokens: { u_emperor: 'ctx-cx-boot' },
+            lastPeerId: 'u_emperor',
+        },
+        feishu: { bots: [] },
+    }));
+
+    const cxKey = 'dev1/team-cx/cx';
+    const libuKey = 'dev1/team-libu/libu';
+    const gongbuKey = 'dev1/team-gongbu/gongbu';
+    const roster = [
+        { agentKey: cxKey, agentId: 'cx', name: '丞相', isPrimary: true, sessionId: 'sess-cx' },
+        { agentKey: libuKey, agentId: 'libu', name: '礼部尚书', isPrimary: false, sessionId: 'sess-libu' },
+        { agentKey: gongbuKey, agentId: 'gongbu', name: '工部尚书', isPrimary: false, sessionId: 'sess-gongbu' },
+    ];
+
+    const wxQueuesByToken = { 'tok-wx-cx': [], 'tok-wx-libu': [] };
+    const wxSentByToken = { 'tok-wx-cx': [], 'tok-wx-libu': [] };
+    const qrLocalTokenLists = [];
+    let nextQrStatus = { status: 'wait' };
+    const feishuCardSends = [];
+
+    const mockFetch = async (rawUrl, init = {}) => {
+        const url = String(rawUrl);
+        const auth = init.headers?.Authorization || init.headers?.authorization || '';
+        const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+        const bodyObj = typeof init.body === 'string' && init.body.startsWith('{') ? JSON.parse(init.body) : {};
+
+        if (url.includes('ilink/bot/get_bot_qrcode')) {
+            qrLocalTokenLists.push(bodyObj.local_token_list || []);
+            return new Response(JSON.stringify({ qrcode: 'qr-libu-1', qrcode_img_content: 'https://wx.multi.test/qr/libu' }), { status: 200 });
+        }
+        if (url.includes('ilink/bot/get_qrcode_status')) {
+            return new Response(JSON.stringify(nextQrStatus), { status: 200 });
+        }
+        if (url.includes('ilink/bot/getupdates')) {
+            const q = wxQueuesByToken[bearer] || [];
+            if (q.length > 0) {
+                const msgs = q.splice(0, q.length);
+                return new Response(JSON.stringify({ ret: 0, msgs, get_updates_buf: 'buf-' + bearer + '-1' }), { status: 200 });
+            }
+            await new Promise(resolve => {
+                const t = setTimeout(resolve, 60);
+                init.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+            return new Response(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: bodyObj.get_updates_buf || '' }), { status: 200 });
+        }
+        if (url.includes('ilink/bot/getconfig')) {
+            return new Response(JSON.stringify({ ret: 0, typing_ticket: 'tt-' + bearer }), { status: 200 });
+        }
+        if (url.includes('ilink/bot/sendtyping') || url.includes('ilink/bot/notifystart')) {
+            return new Response(JSON.stringify({ ret: 0 }), { status: 200 });
+        }
+        if (url.includes('ilink/bot/sendmessage')) {
+            if (!wxSentByToken[bearer]) wxSentByToken[bearer] = [];
+            wxSentByToken[bearer].push(bodyObj);
+            return new Response(JSON.stringify({ ret: 0 }), { status: 200 });
+        }
+        // Mock Feishu HTTP endpoints (tenant_access_token, bot info, ws endpoint, im/v1/messages)
+        if (url.includes('/auth/v3/tenant_access_token/internal')) {
+            return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tat-' + bodyObj.app_id, expire: 7200 }), { status: 200 });
+        }
+        if (url.includes('/bot/v3/info')) {
+            const appId = bearer.replace(/^tat-/, '');
+            return new Response(JSON.stringify({ code: 0, bot: { open_id: 'ou_' + appId, app_name: 'Bot-' + appId } }), { status: 200 });
+        }
+        if (url.includes('/callback/ws/endpoint')) {
+            return new Response(JSON.stringify({ code: 0, data: { URL: 'wss://feishu.mock/ws?app=' + (bodyObj.AppID || bearer), ClientConfig: { PingInterval: 120 } } }), { status: 200 });
+        }
+        if (url.includes('/im/v1/messages')) {
+            feishuCardSends.push({ token: bearer, url, body: bodyObj });
+            return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_' + feishuCardSends.length } }), { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+    };
+
+    class FakeFeishuWs extends EventEmitter {
+        static instances = [];
+        constructor(url) {
+            super();
+            this.url = url;
+            this.readyState = 1;
+            FakeFeishuWs.instances.push(this);
+            setTimeout(() => this.emit('open'), 5);
+        }
+        send() {}
+        close() { this.readyState = 3; this.emit('close'); }
+    }
+
+    const sessionStreams = new Map();
+    const promptsBySession = [];
+    let seq = 10;
+    const emitSessionEvent = (sid, ev) => {
+        for (const fn of (sessionStreams.get(sid) || [])) fn(ev);
+    };
+    const sessionController = {
+        follow({ address }, signal) {
+            const sid = address.sessionId;
+            return {
+                async *[Symbol.asyncIterator]() {
+                    const q = [];
+                    let wake = null;
+                    const push = item => { q.push(item); if (wake) { const w = wake; wake = null; w(); } };
+                    if (!sessionStreams.has(sid)) sessionStreams.set(sid, new Set());
+                    sessionStreams.get(sid).add(push);
+                    signal?.addEventListener('abort', () => { if (wake) { const w = wake; wake = null; w(); } }, { once: true });
+                    try {
+                        yield { type: 'snapshot', records: [] };
+                        while (!signal?.aborted) {
+                            if (q.length === 0) await new Promise(r => { wake = r; });
+                            while (q.length > 0) yield q.shift();
+                        }
+                    } finally {
+                        sessionStreams.get(sid)?.delete(push);
+                    }
+                },
+            };
+        },
+        async prompt(req) {
+            const sid = req.sessionId || req.address?.sessionId;
+            const txt = req.content.find(c => c.type === 'text')?.text || '';
+            promptsBySession.push({ sid, text: txt });
+            const turnNo = ++seq;
+            emitSessionEvent(sid, { type: 'event', event: { seq: ++seq, time: Date.now(), type: 'turn/start', data: { turn: turnNo } } });
+            emitSessionEvent(sid, { type: 'event', event: { seq: ++seq, time: Date.now(), type: 'user/message', surfaceOp: 'append', data: { id: 'u-' + seq, source: { kind: 'user', rpcId: req.requestId }, content: req.content } } });
+            const replyText = sid === 'sess-cx' ? '微臣丞相奉旨回奏！' : sid === 'sess-libu' ? '臣礼部尚书谨呈礼制方案！' : '臣工部尚书领命！';
+            setTimeout(() => {
+                emitSessionEvent(sid, { type: 'event', event: { seq: ++seq, time: Date.now(), type: 'assistant/message', surfaceOp: 'append', data: { turn: turnNo, step: 1, message: { id: 'a-' + seq, content: [{ type: 'text', text: replyText }] } } } });
+                emitSessionEvent(sid, { type: 'event', event: { seq: ++seq, time: Date.now(), type: 'turn/end', data: { turn: turnNo, reason: 'completed' } } });
+            }, 25);
+            return { accepted: true };
+        },
+    };
+
+    const dshSurface = createDshSurface(sessionController);
+    const localDirectAdapter = createDshAdapter(dshSurface, { deviceId: 'dev1', nodeEpoch: 'ep-1' });
+    let gw;
+    try {
+        gw = createMarshalImGateway({
+            rootDir: root,
+            listAgents: async () => roster,
+            ensureAgentSession: async a => a.sessionId,
+            dshSurface,
+            sessionController,
+            localDirectAdapter,
+            isSystemPromptMounted: () => true,
+            fetchImpl: mockFetch,
+            WebSocketImpl: FakeFeishuWs,
+            wechatBaseUrl: 'https://wx.multi.test',
+        });
+
+        // 1. Wait for migrated primary WeChat bot (丞相) to come online
+        for (let i = 0; i < 25; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.bots?.length === 1 && st.wechat.bots[0].state === 'online') break;
+            await new Promise(r => setTimeout(r, 30));
+        }
+        const st1 = await gw.getPublicState();
+        assert.equal(st1.wechat.bots.length, 1, 'migrated legacy single WeChat account into wechat.bots[0]');
+        assert.equal(st1.wechat.bots[0].agentKey, cxKey, 'migrated bot resolves defaultAgentKey="" to primary agent 丞相');
+        assert.equal(st1.wechat.bots[0].agentName, '丞相');
+
+        // 2. Bind a SECOND independent WeChat bot specifically for 礼部尚书 while 丞相's bot stays online!
+        const qrLibu = await gw.startWechatQr({ agentKey: libuKey, name: '微信 · 礼部尚书' });
+        assert.equal(qrLibu.agentKey, libuKey);
+        assert.match(qrLibu.message, /礼部尚书/);
+        assert.deepEqual(qrLocalTokenLists[0], ['tok-wx-cx'], 'passes existing bound bot tokens in local_token_list so iLink mints a distinct ClawBot');
+
+        nextQrStatus = {
+            status: 'confirmed',
+            bot_token: 'tok-wx-libu',
+            ilink_bot_id: 'bot_libu@im.bot',
+            ilink_user_id: 'u_emperor',
+            baseurl: 'https://wx.multi.test',
+        };
+        for (let i = 0; i < 30; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.bots.length === 2 && st.wechat.bots.every(b => b.state === 'online')) break;
+            await new Promise(r => setTimeout(r, 35));
+        }
+        const st2 = await gw.getPublicState();
+        assert.equal(st2.wechat.bots.length, 2, 'both 丞相 and 礼部尚书 WeChat bots run concurrently');
+        const cxWxBot = st2.wechat.bots.find(b => b.agentKey === cxKey);
+        const libuWxBot = st2.wechat.bots.find(b => b.agentKey === libuKey);
+        assert.ok(cxWxBot && libuWxBot);
+        assert.equal(cxWxBot.state, 'online');
+        assert.equal(libuWxBot.state, 'online');
+
+        // 3. Same user sends messages to BOTH WeChat bots concurrently -> each routes to its own agent session & replies via its own token!
+        wxQueuesByToken['tok-wx-cx'].push({
+            message_id: 'm-cx-1',
+            from_user_id: 'u_emperor',
+            message_type: 1,
+            context_token: 'ctx-cx-live',
+            item_list: [{ type: 1, text_item: { text: '丞相早朝奏事' } }],
+        });
+        wxQueuesByToken['tok-wx-libu'].push({
+            message_id: 'm-libu-1',
+            from_user_id: 'u_emperor',
+            message_type: 1,
+            context_token: 'ctx-libu-live',
+            item_list: [{ type: 1, text_item: { text: '礼部拟定大典章程' } }],
+        });
+        for (let i = 0; i < 40; i += 1) {
+            if (wxSentByToken['tok-wx-cx'].length >= 1 && wxSentByToken['tok-wx-libu'].length >= 1) break;
+            await new Promise(r => setTimeout(r, 35));
+        }
+        assert.ok(promptsBySession.some(p => p.sid === 'sess-cx' && p.text.includes('丞相早朝奏事')));
+        assert.ok(promptsBySession.some(p => p.sid === 'sess-libu' && p.text.includes('礼部拟定大典章程')));
+        assert.equal(wxSentByToken['tok-wx-cx'][0].msg.item_list[0].text_item.text, '微臣丞相奉旨回奏！');
+        assert.equal(wxSentByToken['tok-wx-cx'][0].msg.context_token, 'ctx-cx-live');
+        // Dedicated 礼部尚书 WeChat bot replies cleanly as 礼部尚书 without redundant 【礼部尚书】 prefix!
+        assert.equal(wxSentByToken['tok-wx-libu'][0].msg.item_list[0].text_item.text, '臣礼部尚书谨呈礼制方案！');
+        assert.equal(wxSentByToken['tok-wx-libu'][0].msg.context_token, 'ctx-libu-live');
+
+        // 4. Add dedicated Feishu bots for 丞相 and 工部尚书
+        const fsCxId = gw.saveFeishuBot({ name: '飞书 · 丞相', appId: 'cli_cx', appSecret: 'sec_cx', agentKey: cxKey });
+        const fsGongbuId = gw.saveFeishuBot({ name: '飞书 · 工部尚书', appId: 'cli_gongbu', appSecret: 'sec_gongbu', agentKey: gongbuKey });
+        for (let i = 0; i < 30; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.feishu.bots.length === 2 && st.feishu.bots.every(b => b.state === 'online')) break;
+            await new Promise(r => setTimeout(r, 30));
+        }
+        // Simulate an inbound Feishu P2P message on 工部尚书's Feishu bot to register its chatId
+        const gongbuWs = FakeFeishuWs.instances.find(w => w.url.includes('cli_gongbu'));
+        assert.ok(gongbuWs, '工部尚书 Feishu WebSocket connected');
+        const fsEventPayload = Buffer.from(JSON.stringify({
+            schema: '2.0',
+            header: { event_id: 'ev-gb-1', event_type: 'im.message.receive_v1' },
+            event: {
+                sender: { sender_type: 'user', sender_id: { open_id: 'ou_emperor' } },
+                message: {
+                    message_id: 'om_in_gb_1',
+                    chat_id: 'oc_gongbu_p2p',
+                    chat_type: 'p2p',
+                    message_type: 'text',
+                    content: JSON.stringify({ text: '工部核查营造进度' }),
+                },
+            },
+        }), 'utf8');
+        gongbuWs.emit('message', encodePbbpFrame({
+            seqId: 1n, logId: 1n, service: 1, method: 1,
+            headers: [{ key: 'type', value: 'event' }, { key: 'message_id', value: 'm1' }, { key: 'sum', value: '1' }, { key: 'seq', value: '0' }],
+            payload: fsEventPayload,
+        }));
+        for (let i = 0; i < 40; i += 1) {
+            if (promptsBySession.some(p => p.sid === 'sess-gongbu')) break;
+            await new Promise(r => setTimeout(r, 35));
+        }
+        assert.ok(promptsBySession.some(p => p.sid === 'sess-gongbu' && p.text.includes('工部核查营造进度')), '工部尚书 Feishu bot routes directly to sess-gongbu');
+
+        // 5. Caller-session-aware marshal_im tool: 礼部尚书 sends via its own WeChat bot, 工部尚书 sends via its own Feishu bot!
+        const imTool = agentToolDefinitions({ getIm: () => gw }).find(t => t.name === 'marshal_im');
+        const libuProactive = JSON.parse(await imTool.execute(
+            { action: 'send', text: '礼部主动奏报微信！' },
+            { agent: { session: { id: 'sess-libu' } } },
+        ));
+        assert.equal(libuProactive.channel, 'wechat');
+        assert.equal(libuProactive.botId, libuWxBot.id, 'marshal_im automatically selects 礼部尚书 own WeChat bot from caller session');
+        assert.equal(wxSentByToken['tok-wx-libu'].at(-1).msg.item_list[0].text_item.text, '礼部主动奏报微信！');
+
+        const gongbuProactive = JSON.parse(await imTool.execute(
+            { action: 'send', text: '工部主动奏报飞书！' },
+            { agent: { session: { id: 'sess-gongbu' } } },
+        ));
+        assert.equal(gongbuProactive.channel, 'feishu');
+        assert.equal(gongbuProactive.botId, fsGongbuId, 'marshal_im automatically selects 工部尚书 own Feishu bot from caller session');
+        assert.ok(feishuCardSends.some(c => c.token === 'tat-cli_gongbu' && JSON.stringify(c.body).includes('工部主动奏报飞书！')));
+
+        const gongbuCall = JSON.parse(await imTool.execute(
+            { action: 'call_link' },
+            { agent: { session: { id: 'sess-gongbu' } } },
+        ));
+        assert.ok(gongbuCall.url.includes(encodeURIComponent(gongbuKey)), 'call_link mints ticket for calling agent 工部尚书');
+
+        // 6. Unbinding 礼部尚书 WeChat bot leaves 丞相 WeChat bot & both Feishu bots online!
+        gw.unbindWechat({ botId: libuWxBot.id });
+        const stAfterUnbind = await gw.getPublicState();
+        assert.equal(stAfterUnbind.wechat.bots.length, 1);
+        assert.equal(stAfterUnbind.wechat.bots[0].agentKey, cxKey);
+        assert.equal(stAfterUnbind.wechat.bots[0].state, 'online');
+        assert.equal(stAfterUnbind.feishu.bots.length, 2);
+        assert.ok(fsCxId);
+    } finally {
+        gw?.dispose();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
 

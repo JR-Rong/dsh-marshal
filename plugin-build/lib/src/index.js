@@ -182,7 +182,25 @@ function applyNode(ctx, config) {
         if (typeof ws?.port === 'number') return 'http://127.0.0.1:' + ws.port;
         return '';
     };
+    let nodeAgentsService;
+    const getNodeAgentsService = async () => {
+        if (!nodeAgentsService) {
+            try {
+                const mod = await import('./dsh-agents/index.js');
+                if (typeof mod?.createMarshalAgentsService === 'function') {
+                    nodeAgentsService = mod.createMarshalAgentsService(ctx);
+                }
+            }
+            catch { return undefined; }
+        }
+        return nodeAgentsService;
+    };
+    ctx.effect?.(() => () => {
+        try { nodeAgentsService?.dispose?.(); } catch {}
+        nodeAgentsService = undefined;
+    }, 'marshal: node agents bridge');
     const nodeAgentsClient = createAgentsHttpClient({
+        directService: getNodeAgentsService,
         baseUrl: () => {
             const origin = resolveLocalWebOrigin();
             if (origin) return origin;

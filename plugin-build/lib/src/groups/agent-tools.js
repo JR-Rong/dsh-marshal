@@ -13,13 +13,34 @@ function render(args, value) {
     return [{ type: 'text', text }];
 }
 
-export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
+export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch, directService } = {}) {
+    const resolveDirect = async () => {
+        try { return typeof directService === 'function' ? await directService() : directService; }
+        catch { return undefined; }
+    };
     const base = () => {
         const value = typeof baseUrl === 'function' ? baseUrl() : baseUrl;
         if (typeof value !== 'string' || value === '') throw new Error('marshal: agents no-web-server');
         return value.replace(/\/+$/, '');
     };
+    const requestDirect = async (service, path, body) => {
+        if (path === '/dsh-agents/api/state') return await service.stateView();
+        if (path === '/dsh-agents/api/team') return { team: service.saveTeam(body?.team) };
+        if (path === '/dsh-agents/api/team/delete') { service.deleteTeam(body?.teamId); return { ok: true }; }
+        if (path === '/dsh-agents/api/member') return { team: service.saveMember(body?.teamId, body?.member) };
+        if (path === '/dsh-agents/api/member/delete') return { team: service.deleteMember(body?.teamId, body?.memberId) };
+        if (path === '/dsh-agents/api/run') return { run: await service.run(body) };
+        if (path === '/dsh-agents/api/squad/run') return { run: await service.runSquad(body) };
+        if (path === '/dsh-agents/api/describe') return { description: await service.describe(body) };
+        return undefined;
+    };
     const request = async (path, body, signal) => {
+        const direct = await resolveDirect();
+        if (direct && typeof direct.stateView === 'function') {
+            signal?.throwIfAborted?.();
+            const handled = await requestDirect(direct, path, body);
+            if (handled !== undefined) return handled;
+        }
         const root = base();
         const response = await fetchImpl(root + path, body === undefined ? {
             signal, headers: { origin: root, 'sec-fetch-site': 'same-origin' },
@@ -291,7 +312,8 @@ export function agentToolDefinitions({ agents, service, tasks, getIm } = {}) {
             parameters: {
                 action: { type: 'string', required: true, enum: ['status', 'send', 'call_link'] },
                 channel: { type: 'string', enum: ['auto', 'wechat', 'feishu'], description: '目标通道，默认 auto' },
-                botId: { type: 'string', description: '飞书指定机器人 ID（可选）' },
+                botId: { type: 'string', description: '微信或飞书机器人 ID（可选）' },
+                agentKey: { type: 'string', description: '发送智能体Key或名字（留空取当前智能体专属机器人）' },
                 to: { type: 'string', description: '收件人或群 chatId（留空发最近活跃会话）' },
                 text: { type: 'string', description: '发送的消息正文' },
                 filePath: { type: 'string', description: '要发送的本地图片或文件绝对路径' },
@@ -299,16 +321,20 @@ export function agentToolDefinitions({ agents, service, tasks, getIm } = {}) {
                 includeCallLink: { type: 'boolean', description: '是否附带一键实时语音通话链接' },
             },
             output: { schema: textOutput(), render },
-            async execute(args) {
+            async execute(args, exec) {
                 const im = getIm();
                 if (!im) throw new Error('IM 通道服务尚未就绪');
+                const callerSessionId = exec?.agent?.session?.id || exec?.session?.id || exec?.sessionId || '';
                 if (args.action === 'status') return JSON.stringify(await im.getPublicState());
                 if (args.action === 'call_link') {
+                    if (typeof im.mintCallTicketFor === 'function') {
+                        return JSON.stringify(await im.mintCallTicketFor({ agentKey: args.agentKey, callerSessionId }));
+                    }
                     const st = await im.getPublicState();
                     const key = st.agents?.find(a => a.isPrimary)?.agentKey || st.agents?.[0]?.agentKey || '';
                     return JSON.stringify(im.mintCallTicket(key));
                 }
-                if (args.action === 'send') return JSON.stringify(await im.proactiveSend(args));
+                if (args.action === 'send') return JSON.stringify(await im.proactiveSend({ ...args, callerSessionId }));
                 throw new Error('unknown marshal_im action');
             },
         });

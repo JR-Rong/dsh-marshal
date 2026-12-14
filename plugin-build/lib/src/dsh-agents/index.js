@@ -1297,7 +1297,10 @@ function isLoopbackAddress(address) {
 }
 function carriesBrowserAuthCookie(header) {
 	if (header === void 0) return false;
-	return header.split(";").some((segment) => segment.trim().startsWith(BROWSER_AUTH_COOKIE_PREFIX));
+	return header.split(";").some((segment) => {
+		const trimmed = segment.trim();
+		return trimmed.startsWith(BROWSER_AUTH_COOKIE_PREFIX) || trimmed.startsWith("dsh-desktop-session=");
+	});
 }
 /**
 * Whether the request carries a browser same-origin signal. This is a tripwire,
@@ -3166,4 +3169,26 @@ function apply(ctx, config) {
 	sync();
 }
 //#endregion
-export { AGENTS_TOOL_SECTION_NAME, Config, DEFAULT_ANNOUNCE_TO_AGENT, DEFAULT_ENABLED, SQUAD_CONTEXT_NAME, SQUAD_CONTEXT_ORDER, agentsHomeDirectory, apply, inject, registerSquadPromptContext, resolveAgents, resolveCommandDispatcher, resolveLlm, resolveTeamMode, resolveToolRegistry, resolveWorkspaceRegistry };
+function createMarshalAgentsService(ctx) {
+	const abort = new AbortController();
+	const workspaces = () => resolveWorkspaceRegistry(ctx);
+	const gateway = createHostRunGateway({
+		...resolveTypertGateway(ctx) === void 0 ? {} : { gateway: resolveTypertGateway(ctx) },
+		...resolveCommandDispatcher(ctx) === void 0 ? {} : { commands: resolveCommandDispatcher(ctx) },
+		...resolveAgents(ctx) === void 0 ? {} : { agents: resolveAgents(ctx) },
+		signal: abort.signal
+	});
+	const service = new AgentsHostService({
+		dir: agentsHomeDirectory(),
+		gateway,
+		workspaces,
+		describer: createLlmSquadDescriber(() => resolveLlm(ctx))
+	});
+	const rawDispose = service.dispose.bind(service);
+	service.dispose = () => {
+		abort.abort();
+		rawDispose();
+	};
+	return service;
+}
+export { AGENTS_TOOL_SECTION_NAME, Config, DEFAULT_ANNOUNCE_TO_AGENT, DEFAULT_ENABLED, SQUAD_CONTEXT_NAME, SQUAD_CONTEXT_ORDER, agentsHomeDirectory, apply, createMarshalAgentsService, gateMemberRequestBody, gateTeamRequestBody, inject, isAgentsError, parseDescribeRequestBody, parseMemberDeleteRequestBody, parseRunRequestBody, parseSquadRunRequestBody, parseTeamDeleteRequestBody, registerSquadPromptContext, resolveAgents, resolveCommandDispatcher, resolveLlm, resolveTeamMode, resolveToolRegistry, resolveWorkspaceRegistry, statusForCode };

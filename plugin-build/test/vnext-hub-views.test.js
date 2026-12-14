@@ -576,6 +576,30 @@ test('Agents opens WeChat & Feishu IM channels card, renders QR SVGs, and saves 
     assert.match(text(tree), /cli_test1/);
 });
 
+test('Each Agent card opens inline WeChat & Feishu binding panel scoped to that agentKey', async t => {
+    const hub = fixture(t, 'MarshalHubAgentsView');
+    hub.draw();
+    await hub.settle();
+    hub.click('配置微信/飞书');
+    let tree = await hub.settle();
+    assert.match(text(tree), /专属微信 & 飞书机器人绑定/);
+    hub.click('微信扫码绑定编写者');
+    tree = await hub.settle();
+    const wxReq = hub.requests.find(row => row.path === '/marshal/im/wechat/qr-start');
+    assert.ok(wxReq, 'started WeChat QR login from inline agent card');
+    assert.equal(wxReq.body.agentKey, 'host/team/coder');
+    hub.click('填入已有飞书应用');
+    await hub.settle();
+    hub.change('角色飞书 App ID', 'cli_agent_inline');
+    hub.change('角色飞书 App Secret', 'sec_agent_inline');
+    hub.click('保存并连接飞书');
+    await hub.settle();
+    const fsReq = hub.requests.find(row => row.path === '/marshal/im/feishu/bot-save');
+    assert.ok(fsReq, 'saved Feishu bot from inline agent card');
+    assert.equal(fsReq.body.agentKey, 'host/team/coder');
+    assert.equal(fsReq.body.appId, 'cli_agent_inline');
+});
+
 test('Hub shards contain no emoji icons, polling intervals or module-loader calls', () => {
     for (const name of ['00-core-bootstrap', '28-marshal-panel', '30-ui-kit', '35-cascade-picker', '52-hub-kanban', '54-hub-monitor', '55-im-channels', '56-hub-agents', '70-plugin-register']) {
         assert.doesNotMatch(read('src/' + name + '.js'), /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u20E3]|\b(?:setInterval|require)\s*\(/u, name);

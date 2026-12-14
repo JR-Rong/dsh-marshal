@@ -123,13 +123,18 @@
         const incidentCount = summary?.items
           ? affected.size : Math.max(0, (summary?.totalCount ?? 0) - (summary?.countsByKind?.['memory-proposal'] ?? 0));
         // Team display order is editable; the fixed primary follows member creation time.
-        const directory = new Map((overview?.agents?.items ?? []).map(agent => [agent.agentKey, agent]));
-        const agents = (library?.teams ?? []).filter(isAgentTeam).flatMap(team => (team.members ?? []).flatMap(member => {
+        const overviewAgents = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const directory = new Map(overviewAgents.map(agent => [agent.agentKey, agent]));
+        const libraryAgents = (library?.teams ?? []).filter(isAgentTeam).flatMap(team => (team.members ?? []).flatMap(member => {
           const agent = directory.get(`${overview?.host?.deviceId}/${team.id}/${member.id}`);
           return agent ? [{ ...agent, model: member.model, name: member.name || agent.name,
             createdAt: member.createdAt ?? team.createdAt }] : [];
-        })).sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity));
-        merge('core', results.some(result => result.status === 'rejected'), previous => ({
+        }));
+        const agents = (libraryAgents.length > 0 ? libraryAgents : overviewAgents.filter(agent => agent.resident !== false))
+          .sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity));
+        const coreIncomplete = results[0].status === 'rejected' || results[1].status === 'rejected'
+          || (results[2].status === 'rejected' && overviewAgents.length === 0);
+        merge('core', coreIncomplete, previous => ({
           loading: false,
           count: incidentCount + memory, agents,
           rooms: markRooms(previous.rooms),

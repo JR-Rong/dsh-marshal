@@ -911,12 +911,13 @@ export function createWechatIlinkService({
         return true;
     };
 
-    const startQrLogin = async ({ existingTokens = [] } = {}) => {
+    const startQrLogin = async ({ existingTokens = [], agentName = '丞相' } = {}) => {
         cancelQrLogin();
         const ctrl = new AbortController();
         loginAbort = ctrl;
         const signal = ctrl.signal;
         let pollHost = defaultBaseUrl;
+        const targetLabel = agentName ? ('「' + agentName + '」') : '智能体';
 
         const qr = await apiCall({
             baseUrl: pollHost,
@@ -935,7 +936,7 @@ export function createWechatIlinkService({
             qrUrl: qr.qrcode_img_content,
             qrSvg: renderSVG(qr.qrcode_img_content, { border: 1 }),
             qrcode: qr.qrcode,
-            message: '请使用手机微信扫描二维码确认绑定丞相',
+            message: '请使用手机微信扫描二维码确认绑定' + targetLabel,
         });
 
         void (async () => {
@@ -1026,7 +1027,7 @@ export function createWechatIlinkService({
                             userId: status.ilink_user_id || '',
                             boundAt: new Date().toISOString(),
                         };
-                        setLogin({ phase: 'confirmed', qrSvg: '', qrUrl: '', message: '微信绑定成功！现在可直接在微信里与丞相对话' });
+                        setLogin({ phase: 'confirmed', qrSvg: '', qrUrl: '', message: '微信绑定成功！现在可直接在微信里与' + targetLabel + '对话' });
                         await onAccountConfirmed?.(account);
                         return;
                     }

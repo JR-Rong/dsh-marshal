@@ -158,7 +158,7 @@
               if (!document.getElementById('marshal-consolidated-rows')) {
                 const style = document.createElement('style');
                 style.id = 'marshal-consolidated-rows';
-                style.textContent = 'button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
+                style.textContent = 'nav>div:has([data-dsh-panel-entry="agents"]),nav>div:has([data-dsh-panel-entry="task-board"]),button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
                 document.head.appendChild(style);
                 track(() => style.remove(), lifetime);
               }

@@ -1,4 +1,4 @@
-    const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed'];
+    const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed', 'im.changed'];
     async function mvHubAgentDirectory(signal) {
       const overview = await MV_HUB_OVERVIEW(signal);
       const rows = overview.agents?.items ?? [];
@@ -20,6 +20,7 @@
       rosters: signal => fetchJson('marshal/rosters/state', undefined, true, signal),
       workspaces: MV_HUB_KANBAN_READS.workspaces,
       library: signal => loadAgentLibrary(signal, true),
+      im: signal => fetchJson('marshal/im/state', undefined, true, signal).catch(() => null),
     };
 
     function MarshalHubAgentsView({ onOpenChats, onOpenMemory, openSession, mvOpenDirect, onStartVoice, initialSubTab = 'pool' }) {
@@ -39,6 +40,7 @@
         hasApiKey: false, apiKeyPreview: '', model: '', defaultVoice: '', voices: [],
       });
       const [editingVoiceKey, setEditingVoiceKey] = React.useState('');
+      const [editingImKey, setEditingImKey] = React.useState('');
       const [agentVoiceDraft, setAgentVoiceDraft] = React.useState({ provider: 'edge', voice: '', rate: '1', pitch: '0' });
       const [voiceNotice, setVoiceNotice] = React.useState('');
       const [previewBusy, setPreviewBusy] = React.useState(false);
@@ -384,6 +386,11 @@
                   + (vp.rate && vp.rate !== 1 ? ' · ' + vp.rate + 'x' : '')
                   + (vp.pitch ? ' · ' + (vp.pitch > 0 ? '+' + vp.pitch : vp.pitch) + 'Hz' : '')) : '';
                 const voiceEditing = editingVoiceKey === agent.agentKey;
+                const imEditing = editingImKey === agent.agentKey;
+                const wxBotsAll = mvExtractWechatBots(data.im?.wechat);
+                const fsBotsAll = Array.isArray(data.im?.feishu?.bots) ? data.im.feishu.bots : [];
+                const myWxBot = wxBotsAll.find(b => b.agentKey === agent.agentKey || (!b.agentKey && agent.isPrimary));
+                const myFsBot = fsBotsAll.find(b => b.agentKey === agent.agentKey || (!b.agentKey && agent.isPrimary));
                 const activeProviderObj = (voiceCaps?.tts?.providers ?? []).find(p => p.id === agentVoiceDraft.provider);
                 const activeVoices = activeProviderObj?.voices ?? [];
                 return h('article', { className: 'mv-agent-card', key: agent.agentKey },
@@ -391,10 +398,17 @@
                   h('div', { className: 'mv-actions' }, h('span', { className: 'mv-model' }, agent.model || '默认模型'),
                     h('span', { className: 'mv-model' }, TASK_PERMISSION_LABELS[agent.permission] || agent.permission || '默认权限'),
                     vpTag && h('span', { className: 'mv-model' }, vpTag),
+                    myWxBot && h('span', { className: 'mv-model' }, '微信：' + (myWxBot.state === 'online' ? '● 在线' : '○ 未连接')),
+                    myFsBot && h('span', { className: 'mv-model' }, '飞书：' + (myFsBot.state === 'online' ? '● 在线' : '○ 未连接')),
                     h('span', { className: 'mv-muted' }, '1:1 任务：' + (counts ? counts.done + ' / ' + counts.total + ' 已完成' : '未获取'))),
                   h('div', { className: 'mv-actions' },
                     h(MvButton, { label: '1:1 原生对话', disabled: !mvOpenDirect, onClick: () => mvOpenDirect(agent) }),
                     h(MvButton, { icon: 'phone', label: '语音通话', iconOnly: true, disabled: !onStartVoice, onClick: () => onStartVoice(agent) }),
+                    h(MvButton, {
+                      label: imEditing ? '收起微信/飞书' : '配置微信/飞书',
+                      'aria-expanded': imEditing,
+                      onClick: () => setEditingImKey(imEditing ? '' : agent.agentKey),
+                    }),
                     h(MvButton, {
                       label: voiceEditing ? '收起音色' : '配置音色',
                       'aria-expanded': voiceEditing,
@@ -413,6 +427,7 @@
                     }),
                     h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId) }),
                     agent.sessionId && openSession && h(MvButton, { label: '最近执行会话', onClick: () => openSession(agent.sessionId) })),
+                  imEditing && h(MarshalAgentImInlinePanel, { agent, imState: data.im, onRefreshIm: refresh }),
                   voiceEditing && h('div', { className: 'mv-stack', 'aria-label': '角色专属音色设置' },
                     h('div', { className: 'mv-actions' },
                       h('select', {
