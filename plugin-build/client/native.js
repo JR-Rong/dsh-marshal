@@ -82,10 +82,22 @@ function marshalNative() {
       if (typeof ctx.sessions?.retainAgentScope !== 'function') throw Error('当前 DSH 版本不支持原生会话适配');
       const id = 'marshal-view:' + encodeURIComponent(targetKey(target)) + ':' + crypto.randomUUID();
       if (ctx.sessions.binding(id)) throw Error('调度官会话仍在释放，请重试');
-      const reference = ctx.sessions.retainAgentScope(id);
-      const session = reference.binding.session;
+      const scopeRef = ctx.sessions.retainAgentScope(id);
+      const session = scopeRef.binding.session;
       if (!SUPPORTED_METHODS.every(name => typeof session[name] === 'function') || !('remote' in session) || !('openState' in session)) {
-        reference.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+        scopeRef.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+      }
+      let reference = scopeRef;
+      if (typeof ctx.sessions.retain === 'function') {
+        try {
+          const convRef = ctx.sessions.retain(id, { source: 'marshalBridge', facets: { conversation: true }, connection: false });
+          if (convRef?.binding?.session === session) {
+            scopeRef.release();
+            reference = convRef;
+          } else {
+            convRef?.release?.();
+          }
+        } catch { /* keep scopeRef on older DSH */ }
       }
       let frames = [], timer, closed = false, pending = false, allowed = true, unavailable = '';
       const publish = () => {

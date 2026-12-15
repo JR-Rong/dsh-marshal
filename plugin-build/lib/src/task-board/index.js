@@ -6,16 +6,14 @@
  * - Subtask completion treats `review` alongside `done`.
  * Deduplicated via mountOnce("@linxin666/dsh-client-ui-task-board") so co-installation is conflict-free.
  */
-import z from "@deepseek-ai/schemastery";
+import { z, Context, ReasoningEffortId, createUserMessage, defineTool } from "../dsh-host-deps.js";
 import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, win32 } from "node:path";
 import { homedir } from "node:os";
 import { isAbsolute as isAbsolute$1, join as join$1 } from "node:path/posix";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { Context } from "@deepseek-ai/cordis";
-import { ReasoningEffortId, createUserMessage } from "@deepseek-ai/dsh-llm";
-import { defineTool } from "@deepseek-ai/dsh-tools";
+// Host dependencies loaded via ../dsh-host-deps.js
 /**
 * Clamp a configured width into the supported range. A value the schema would
 * refuse (non-finite, below the floor, above the ceiling) still leaves the

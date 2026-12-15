@@ -188,7 +188,32 @@
     }
 
     async function loadAgentLibrary(signal, mvAllTeams = false) {
-      const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      let state;
+      try {
+        state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      } catch (err) {
+        if (signal?.aborted || ![401, 403, 404, 503].includes(err?.status)) throw err;
+        let overview;
+        try { overview = await fetchJson('marshal/overview', undefined, true, signal); }
+        catch { throw err; }
+        const items = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const fallbackAgents = items
+          .filter(item => mvAllTeams || item?.resident !== false)
+          .map(item => ({
+            id: item.agentId || item.id,
+            agentId: item.agentId || item.id,
+            agentKey: item.agentKey,
+            squadId: item.teamId,
+            teamId: item.teamId,
+            name: item.name,
+            model: item.model,
+            permission: item.permission,
+            brief: item.brief,
+            workspaceId: item.workspaceId,
+            isPrimary: Boolean(item.isPrimary),
+          }));
+        return { agents: fallbackAgents, workspaces: [], presets: [], models: [], runs: [] };
+      }
       const workspaces = state.workspaces || [];
       const agents = [];
       for (const team of state.teams || []) {

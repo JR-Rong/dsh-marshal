@@ -146,23 +146,46 @@
 
       React.useEffect(() => {
         const sid = sessionInfo?.sessionId;
-        if (!sid || typeof marshalContext?.sessions?.retainAgentScope !== 'function') return undefined;
+        const sessionsSvc = marshalContext?.sessions;
+        if (!sid || (typeof sessionsSvc?.retain !== 'function' && typeof sessionsSvc?.retainAgentScope !== 'function')) return undefined;
         // Bind directly to the real local DSH session when available so native
         // file/image upload (+ menu, drag-drop, clipboard paste), attachment
         // rendering, slash commands, and composer model controls all work.
+        // DSH 0.3.0+ gates BoundConversation transcript history on retainedFacets.conversation > 0.
         let directRef = null;
+        let openedByRetain = false;
         try {
-          const candidate = marshalContext.sessions.retainAgentScope(sid);
-          if (typeof candidate?.binding?.session?.open === 'function') {
-            directRef = candidate;
-          } else {
-            candidate?.release?.();
+          const scopeCandidate = typeof sessionsSvc.retainAgentScope === 'function'
+            ? sessionsSvc.retainAgentScope(sid)
+            : null;
+          if (typeof sessionsSvc.retain === 'function') {
+            try {
+              const retained = sessionsSvc.retain(sid, { source: 'marshalDirect', facets: { conversation: true } });
+              if (retained?.binding?.session) {
+                directRef = retained;
+                openedByRetain = true;
+                scopeCandidate?.release?.();
+              } else {
+                retained?.release?.();
+              }
+            } catch { /* fall back to scopeCandidate */ }
+          }
+          if (!directRef && scopeCandidate) {
+            if (typeof scopeCandidate?.binding?.session?.open === 'function') {
+              directRef = scopeCandidate;
+            } else {
+              scopeCandidate?.release?.();
+            }
           }
         } catch { /* fall back to synthetic bridge */ }
         if (directRef) {
           setIsNativeDirect(true);
           setBinding(directRef);
-          void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          if (!openedByRetain) {
+            void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          } else {
+            directRef.ready?.catch?.(() => {});
+          }
           return () => {
             try { directRef.release?.(); } catch {}
             setBinding(null);
@@ -318,7 +341,7 @@
               h('option', { value: '' }, '默认强度'),
               ...selectedModel.efforts.map(ef => h('option', { key: ef, value: ef }, ef))),
             onStartVoice && h(MvButton, { icon: 'phone', label: '语音通话', onClick: () => onStartVoice(agent) }),
-            onOpenMemory && h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.id || agent.agentId) }),
+            onOpenMemory && h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId || agent.id) }),
             h(MvButton, { label: '新开单聊', disabled: loading, onClick: () => void openTargetSession({ forceNew: true }) }),
             onShowHistory && h(MvButton, { label: '历史记录', onClick: onShowHistory }),
             h(MvButton, {
@@ -386,16 +409,14 @@
       const [pickedSessionId, setPickedSessionId] = React.useState('');
 
       const load = async () => {
-        try {
-          const [lib, sess] = await Promise.all([
-            loadAgentLibrary(),
-            fetchJson('marshal/agents/sessions'),
-          ]);
-          setLibrary(lib);
-          setSessions(Array.isArray(sess?.sessions) ? sess.sessions : []);
-          setError('');
-        }
-        catch (e) { setError(friendlyError(e, '智能体单聊')); }
+        const [libRes, sessRes] = await Promise.allSettled([
+          loadAgentLibrary(),
+          fetchJson('marshal/agents/sessions'),
+        ]);
+        if (libRes.status === 'fulfilled') setLibrary(libRes.value);
+        if (sessRes.status === 'fulfilled') setSessions(Array.isArray(sessRes.value?.sessions) ? sessRes.value.sessions : []);
+        const err = sessRes.status === 'rejected' ? sessRes.reason : (libRes.status === 'rejected' ? libRes.reason : null);
+        setError(err ? friendlyError(err, '智能体单聊') : '');
       };
       React.useEffect(() => { void load(); }, []);
       React.useEffect(() => {
@@ -408,7 +429,7 @@
       const selectedAgent = (foundAgent || fallbackAgent)
         ? { ...fallbackAgent, ...foundAgent, isPrimary: Boolean(foundAgent?.isPrimary || fallbackAgent?.isPrimary) }
         : undefined;
-      const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && typeof marshalContext?.sessions?.retainAgentScope === 'function');
+      const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && (typeof marshalContext?.sessions?.retain === 'function' || typeof marshalContext?.sessions?.retainAgentScope === 'function'));
       const countForAgent = agent => sessions.filter(s => s.memberId === agent.id || (s.teamId === agent.squadId && s.agentName === agent.name)).length;
 
       const filtered = React.useMemo(() => {

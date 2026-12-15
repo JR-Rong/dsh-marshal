@@ -758,38 +758,58 @@ export function createAgentMemoryService({ root, logger, deviceId, hubUrl, token
         for (const item of store.list('global', 'global', { visibility: 'all', limit: 24 })) {
             pushRow(item, 'global', '');
         }
-        if (includeScoped) {
-            const currentLedger = ledger ?? readLedger();
-            const memberToRoster = new Map();
-            for (const team of Array.isArray(currentLedger?.teams) ? currentLedger.teams : []) {
-                if (!isResidentAgentTeam(team)) continue;
-                for (const member of Array.isArray(team?.members) ? team.members : []) {
-                    if (!member?.id) continue;
-                    memberToRoster.set(member.id, team.id + '/' + member.id);
+        if (!includeScoped) return { entries };
+        const currentLedger = ledger ?? readLedger();
+        const memberToRoster = new Map();
+        const memberTargets = [];
+        for (const team of Array.isArray(currentLedger?.teams) ? currentLedger.teams : []) {
+            if (!isResidentAgentTeam(team)) continue;
+            for (const member of Array.isArray(team?.members) ? team.members : []) {
+                if (!member?.id) continue;
+                const rosterId = team.id + '/' + member.id;
+                memberToRoster.set(member.id, rosterId);
+                memberTargets.push({ memberId: member.id, rosterId });
+            }
+        }
+        for (const prop of store.listProposals('pending').slice(0, 16)) {
+            const rawAgent = prop.agentId ?? '';
+            pushRow(prop, 'global', memberToRoster.get(rawAgent) ?? rawAgent, { pending: true, status: 'pending' });
+        }
+        const wsTargets = currentWorkspaces().filter(ws => ws?.id && !isPseudoAgentWorkspace(ws));
+        const needsAsyncMnemon = memberTargets.some(t => useNative('agent', t.memberId))
+            || wsTargets.some(ws => useNative('workspace', ws.id));
+        if (!needsAsyncMnemon) {
+            for (const { memberId, rosterId } of memberTargets) {
+                for (const item of store.list('agent', memberId, { limit: 16 })) {
+                    pushRow(item, 'private', rosterId);
                 }
             }
-            for (const prop of store.listProposals('pending').slice(0, 16)) {
-                const rawAgent = prop.agentId ?? '';
-                pushRow(prop, 'global', memberToRoster.get(rawAgent) ?? rawAgent, { pending: true, status: 'pending' });
-            }
-            for (const team of Array.isArray(currentLedger?.teams) ? currentLedger.teams : []) {
-                if (!isResidentAgentTeam(team)) continue;
-                for (const member of Array.isArray(team?.members) ? team.members : []) {
-                    if (!member?.id) continue;
-                    const rosterId = team.id + '/' + member.id;
-                    for (const item of store.list('agent', member.id, { limit: 16 })) {
-                        pushRow(item, 'private', rosterId);
-                    }
-                }
-            }
-            for (const ws of currentWorkspaces()) {
-                if (!ws?.id || isPseudoAgentWorkspace(ws)) continue;
+            for (const ws of wsTargets) {
                 for (const item of store.list('workspace', ws.id, { limit: 12 })) {
                     pushRow(item, 'workspace', '', { tags: [...new Set([...(item.tags ?? []), ws.title || ws.id])].slice(0, 8) });
                 }
             }
+            return { entries };
         }
-        return { entries };
+        return (async () => {
+            for (const { memberId, rosterId } of memberTargets) {
+                let items;
+                try { items = await service.listScope({ scope: 'agent', ownerId: memberId }, 16); }
+                catch { items = store.list('agent', memberId, { limit: 16 }); }
+                for (const item of items) {
+                    pushRow(item, 'private', rosterId);
+                }
+            }
+            for (const ws of wsTargets) {
+                let items;
+                try { items = await service.listScope({ scope: 'workspace', ownerId: ws.id }, 12); }
+                catch { items = store.list('workspace', ws.id, { limit: 12 }); }
+                for (const item of items) {
+                    pushRow(item, 'workspace', '', { tags: [...new Set([...(item.tags ?? []), ws.title || ws.id])].slice(0, 8) });
+                }
+            }
+            return { entries };
+        })();
     };
     service.saveSettings = patch => {
         const next = { ...service.settings, ...(patch !== null && typeof patch === 'object' ? patch : {}) };

@@ -1624,3 +1624,91 @@ test('MarshalAgentEmbeddedPane binds directly to real local DSH session and Nati
     host.unmountReact();
     assert.equal(releasedCount, 1, 'releases retained native session reference on unmount');
 });
+
+test('DSH 0.3.0-rc.2 MarshalAgentEmbeddedPane retains conversation facet for history projection and routed direct view exposes onOpenMemory', async () => {
+    const host = harness({
+        fetchOverride: async url => {
+            if (url.pathname === '/marshal/agents/direct-open') {
+                return Response.json({
+                    ok: true,
+                    agentKey: 'squad/chancellor',
+                    agent: { agentKey: 'squad/chancellor', teamId: 'squad', agentId: 'chancellor', name: '丞相', isPrimary: true },
+                    mainSession: { id: 'session-rc2-history', sessionId: 'session-rc2-history', running: false, status: 'idle', title: '丞相' },
+                    subSessions: [],
+                    managedSessions: [],
+                    created: false,
+                });
+            }
+            if (url.pathname === '/marshal/agents/sessions') {
+                return Response.json({
+                    ok: true,
+                    sessions: [
+                        { sessionId: 'session-rc2-history', teamId: 'squad', memberId: 'chancellor', agentName: '丞相', title: '昨日奏折', createdAt: 1000, updatedAt: 2000 },
+                    ],
+                });
+            }
+            if (url.pathname === '/dsh-agents/api/state' || url.pathname === '/marshal/agents/state') {
+                return new Response(JSON.stringify({ ok: false, code: 'unauthorized' }), { status: 401 });
+            }
+        },
+    });
+    host.plugin.apply(host.ctx);
+
+    const known = new Set();
+    const facetCounts = new Map();
+    let bootstrapReleases = 0;
+    let convReleases = 0;
+    const marshalContext = {
+        sessions: {
+            binding() { return undefined; },
+            retainAgentScope(id) {
+                known.add(id);
+                return {
+                    sessionId: id,
+                    binding: { sessionId: id, session: { sessionId: id, open: () => Promise.resolve() } },
+                    release() { bootstrapReleases += 1; },
+                };
+            },
+            retain(id, opts = {}) {
+                if (!known.has(id)) throw new Error('unknown session ' + id);
+                if (opts.facets?.conversation) facetCounts.set(id, (facetCounts.get(id) ?? 0) + 1);
+                return {
+                    sessionId: id,
+                    ready: Promise.resolve(),
+                    binding: { sessionId: id, session: { sessionId: id, open: () => Promise.resolve() } },
+                    release() {
+                        convReleases += 1;
+                        if (opts.facets?.conversation) facetCounts.set(id, (facetCounts.get(id) ?? 1) - 1);
+                    },
+                };
+            },
+        },
+    };
+
+    let providerSession = null;
+    const SessionProvider = ({ session, children }) => { providerSession = session; return children; };
+    const renderSlot = name => ({ type: 'div', props: { 'data-slot': name } });
+    const memoryClicks = [];
+    const paneProps = {
+        agent: { teamId: 'squad', agentId: 'chancellor', agentKey: 'squad/chancellor', name: '丞相', isPrimary: true },
+        marshalContext,
+        SessionProvider,
+        renderSlot,
+        onOpenMemory: id => memoryClicks.push(id),
+    };
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+    for (let i = 0; i < 6; i++) await flush();
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+    for (let i = 0; i < 4; i++) await flush();
+    const tree = host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+
+    assert.equal(facetCounts.get('session-rc2-history'), 1, 'retains conversation facet so DSH 0.3.0-rc.2 BoundConversation renders history');
+    assert.equal(bootstrapReleases, 1, 'releases temporary retainAgentScope handle immediately after retain succeeds');
+    assert.equal(providerSession?.sessionId, 'session-rc2-history');
+    button(tree, '私有记忆').props.onClick();
+    assert.deepEqual(memoryClicks, ['chancellor'], 'passes member UUID to onOpenMemory even when agent comes from overview');
+
+    host.unmountReact();
+    assert.equal(convReleases, 1);
+    assert.equal(facetCounts.get('session-rc2-history'), 0);
+});

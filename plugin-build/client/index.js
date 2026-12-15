@@ -84,10 +84,22 @@ function marshalNative() {
       if (typeof ctx.sessions?.retainAgentScope !== 'function') throw Error('当前 DSH 版本不支持原生会话适配');
       const id = 'marshal-view:' + encodeURIComponent(targetKey(target)) + ':' + crypto.randomUUID();
       if (ctx.sessions.binding(id)) throw Error('调度官会话仍在释放，请重试');
-      const reference = ctx.sessions.retainAgentScope(id);
-      const session = reference.binding.session;
+      const scopeRef = ctx.sessions.retainAgentScope(id);
+      const session = scopeRef.binding.session;
       if (!SUPPORTED_METHODS.every(name => typeof session[name] === 'function') || !('remote' in session) || !('openState' in session)) {
-        reference.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+        scopeRef.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+      }
+      let reference = scopeRef;
+      if (typeof ctx.sessions.retain === 'function') {
+        try {
+          const convRef = ctx.sessions.retain(id, { source: 'marshalBridge', facets: { conversation: true }, connection: false });
+          if (convRef?.binding?.session === session) {
+            scopeRef.release();
+            reference = convRef;
+          } else {
+            convRef?.release?.();
+          }
+        } catch { /* keep scopeRef on older DSH */ }
       }
       let frames = [], timer, closed = false, pending = false, allowed = true, unavailable = '';
       const publish = () => {
@@ -231,6 +243,7 @@ window.__ModuleLoader__.load({
     const { Setup, readSetup } = marshalSetup(React);
     const h = React.createElement;
     let pendingTab = null;
+    let pendingMemoryTarget = null;
     function isPseudoAgentWorkspace(ws) {
       if (!ws) return false;
       const title = String(ws.title || ws.name || '').trim();
@@ -1223,12 +1236,15 @@ window.__ModuleLoader__.load({
       const [editVisibility, setEditVisibility] = React.useState('no-group');
 
       React.useEffect(() => {
-        if (initialAgentId) {
+        if (initialLayer === 'agent' || initialLayer === 'workspace' || initialLayer === 'global') {
+          setLayer(initialLayer);
+          setScope(initialLayer);
+        } else if (initialAgentId) {
           setLayer('agent');
-          setAgentId(initialAgentId);
           setScope('agent');
         }
-      }, [initialAgentId]);
+        if (initialAgentId) setAgentId(initialAgentId);
+      }, [initialAgentId, initialLayer]);
 
       const [cue, setCue] = React.useState('');
       const agents = library?.agents ?? [];
@@ -4264,23 +4280,46 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const sid = sessionInfo?.sessionId;
-        if (!sid || typeof marshalContext?.sessions?.retainAgentScope !== 'function') return undefined;
+        const sessionsSvc = marshalContext?.sessions;
+        if (!sid || (typeof sessionsSvc?.retain !== 'function' && typeof sessionsSvc?.retainAgentScope !== 'function')) return undefined;
         // Bind directly to the real local DSH session when available so native
         // file/image upload (+ menu, drag-drop, clipboard paste), attachment
         // rendering, slash commands, and composer model controls all work.
+        // DSH 0.3.0+ gates BoundConversation transcript history on retainedFacets.conversation > 0.
         let directRef = null;
+        let openedByRetain = false;
         try {
-          const candidate = marshalContext.sessions.retainAgentScope(sid);
-          if (typeof candidate?.binding?.session?.open === 'function') {
-            directRef = candidate;
-          } else {
-            candidate?.release?.();
+          const scopeCandidate = typeof sessionsSvc.retainAgentScope === 'function'
+            ? sessionsSvc.retainAgentScope(sid)
+            : null;
+          if (typeof sessionsSvc.retain === 'function') {
+            try {
+              const retained = sessionsSvc.retain(sid, { source: 'marshalDirect', facets: { conversation: true } });
+              if (retained?.binding?.session) {
+                directRef = retained;
+                openedByRetain = true;
+                scopeCandidate?.release?.();
+              } else {
+                retained?.release?.();
+              }
+            } catch { /* fall back to scopeCandidate */ }
+          }
+          if (!directRef && scopeCandidate) {
+            if (typeof scopeCandidate?.binding?.session?.open === 'function') {
+              directRef = scopeCandidate;
+            } else {
+              scopeCandidate?.release?.();
+            }
           }
         } catch { /* fall back to synthetic bridge */ }
         if (directRef) {
           setIsNativeDirect(true);
           setBinding(directRef);
-          void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          if (!openedByRetain) {
+            void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          } else {
+            directRef.ready?.catch?.(() => {});
+          }
           return () => {
             try { directRef.release?.(); } catch {}
             setBinding(null);
@@ -4436,7 +4475,7 @@ window.__ModuleLoader__.load({
               h('option', { value: '' }, '默认强度'),
               ...selectedModel.efforts.map(ef => h('option', { key: ef, value: ef }, ef))),
             onStartVoice && h(MvButton, { icon: 'phone', label: '语音通话', onClick: () => onStartVoice(agent) }),
-            onOpenMemory && h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.id || agent.agentId) }),
+            onOpenMemory && h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId || agent.id) }),
             h(MvButton, { label: '新开单聊', disabled: loading, onClick: () => void openTargetSession({ forceNew: true }) }),
             onShowHistory && h(MvButton, { label: '历史记录', onClick: onShowHistory }),
             h(MvButton, {
@@ -4504,16 +4543,14 @@ window.__ModuleLoader__.load({
       const [pickedSessionId, setPickedSessionId] = React.useState('');
 
       const load = async () => {
-        try {
-          const [lib, sess] = await Promise.all([
-            loadAgentLibrary(),
-            fetchJson('marshal/agents/sessions'),
-          ]);
-          setLibrary(lib);
-          setSessions(Array.isArray(sess?.sessions) ? sess.sessions : []);
-          setError('');
-        }
-        catch (e) { setError(friendlyError(e, '智能体单聊')); }
+        const [libRes, sessRes] = await Promise.allSettled([
+          loadAgentLibrary(),
+          fetchJson('marshal/agents/sessions'),
+        ]);
+        if (libRes.status === 'fulfilled') setLibrary(libRes.value);
+        if (sessRes.status === 'fulfilled') setSessions(Array.isArray(sessRes.value?.sessions) ? sessRes.value.sessions : []);
+        const err = sessRes.status === 'rejected' ? sessRes.reason : (libRes.status === 'rejected' ? libRes.reason : null);
+        setError(err ? friendlyError(err, '智能体单聊') : '');
       };
       React.useEffect(() => { void load(); }, []);
       React.useEffect(() => {
@@ -4526,7 +4563,7 @@ window.__ModuleLoader__.load({
       const selectedAgent = (foundAgent || fallbackAgent)
         ? { ...fallbackAgent, ...foundAgent, isPrimary: Boolean(foundAgent?.isPrimary || fallbackAgent?.isPrimary) }
         : undefined;
-      const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && typeof marshalContext?.sessions?.retainAgentScope === 'function');
+      const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && (typeof marshalContext?.sessions?.retain === 'function' || typeof marshalContext?.sessions?.retainAgentScope === 'function'));
       const countForAgent = agent => sessions.filter(s => s.memberId === agent.id || (s.teamId === agent.squadId && s.agentName === agent.name)).length;
 
       const filtered = React.useMemo(() => {
@@ -4862,7 +4899,14 @@ window.__ModuleLoader__.load({
       const [chatSection, setChatSection] = React.useState(initialNav.chatSection || '');
       const [groupSub, setGroupSub] = React.useState(initialNav.groupSub || 'local');
       const [agentSub, setAgentSub] = React.useState(initialNav.agentSub || 'pool');
-      const [memoryTarget, setMemoryTarget] = React.useState({ agentId: '', layer: '' });
+      const [memoryTarget, setMemoryTarget] = React.useState(() => {
+        if (pendingMemoryTarget) {
+          const next = pendingMemoryTarget;
+          pendingMemoryTarget = null;
+          return next;
+        }
+        return { agentId: '', layer: '' };
+      });
       const [roomTask, setRoomTask] = React.useState(null);
       const [focusedTask, focusTask] = React.useState('');
       const [deviceDrawerOpen, setDeviceDrawerOpen] = React.useState(false);
@@ -4882,8 +4926,19 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onTab = event => { if (event && typeof event.detail === 'string') chooseTab(event.detail); };
+        const onMemory = event => {
+          const detail = event?.detail;
+          if (detail && typeof detail === 'object') {
+            pendingMemoryTarget = null;
+            openAgentMemory(detail.agentId || '', detail.layer || 'agent');
+          }
+        };
         window.addEventListener('marshal:tab', onTab);
-        return () => { window.removeEventListener('marshal:tab', onTab); };
+        window.addEventListener('marshal:memory', onMemory);
+        return () => {
+          window.removeEventListener('marshal:tab', onTab);
+          window.removeEventListener('marshal:memory', onMemory);
+        };
       }, []);
 
       const [hub, refreshDeviceStatus] = mvUseHubSnapshot(MV_HUB_MONITOR_TOPICS, MV_HUB_CHROME_READS, attempt);
@@ -5385,7 +5440,32 @@ window.__ModuleLoader__.load({
     }
 
     async function loadAgentLibrary(signal, mvAllTeams = false) {
-      const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      let state;
+      try {
+        state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      } catch (err) {
+        if (signal?.aborted || ![401, 403, 404, 503].includes(err?.status)) throw err;
+        let overview;
+        try { overview = await fetchJson('marshal/overview', undefined, true, signal); }
+        catch { throw err; }
+        const items = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const fallbackAgents = items
+          .filter(item => mvAllTeams || item?.resident !== false)
+          .map(item => ({
+            id: item.agentId || item.id,
+            agentId: item.agentId || item.id,
+            agentKey: item.agentKey,
+            squadId: item.teamId,
+            teamId: item.teamId,
+            name: item.name,
+            model: item.model,
+            permission: item.permission,
+            brief: item.brief,
+            workspaceId: item.workspaceId,
+            isPrimary: Boolean(item.isPrimary),
+          }));
+        return { agents: fallbackAgents, workspaces: [], presets: [], models: [], runs: [] };
+      }
       const workspaces = state.workspaces || [];
       const agents = [];
       for (const team of state.teams || []) {
@@ -9992,10 +10072,24 @@ window.__ModuleLoader__.load({
             try { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: tab })); } catch (error) { /* host without window */ }
           }, 60);
         };
+        const goAgentMemory = (agentId = '', layer = 'agent') => {
+          const target = { agentId: String(agentId || ''), layer };
+          mvCancelNative?.();
+          pendingMemoryTarget = target;
+          pendingTab = 'memory';
+          routes.set(null);
+          openPanel(PANEL);
+          try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          clearTimeout(tabTimer);
+          tabTimer = setTimeout(() => {
+            try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          }, 60);
+        };
         const openRoom = (kind, item) => {
           mvCancelNative?.();
           clearTimeout(tabTimer);
           pendingTab = null;
+          pendingMemoryTarget = null;
           const route = { kind, item };
           routes.set(route);
           openPanel(PANEL);
@@ -10033,6 +10127,7 @@ window.__ModuleLoader__.load({
                   : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId ?? item.id, initialAgent: item,
                     marshalContext: props.marshalContext, SessionProvider: props.SessionProvider, renderSlot: props.renderSlot,
                     onStartVoice: props.mvStartVoice, openSession: props.openSession,
+                    onOpenMemory: id => goAgentMemory(id, 'agent'),
                     mvOpenDirect: props.mvOpenDirect, onOpenAgents: () => goTab('agents') })
                     : h(MarshalSidebarGroupRoom, { key, route, ownerSignal: routeLifetime.signal }))));
         };
@@ -10108,7 +10203,10 @@ window.__ModuleLoader__.load({
               mvNavigationAttempt?.abort();
               runtime.drawer.set(null);
             };
-            const canEmbedOfficialChat = () => typeof (desktopContext ?? nativeContext)?.sessions?.retainAgentScope === 'function';
+            const canEmbedOfficialChat = () => {
+              const s = (desktopContext ?? nativeContext)?.sessions;
+              return typeof s?.retain === 'function' || typeof s?.retainAgentScope === 'function';
+            };
             const canOpenNative = () => Boolean(openSessionRef.current || typeof service(ctx, 'uiWorkspace')?.openSession === 'function');
             const openNative = (agent, sessionId) => {
               if (routeLifetime.signal.aborted) return;

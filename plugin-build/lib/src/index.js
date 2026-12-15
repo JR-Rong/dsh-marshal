@@ -564,13 +564,16 @@ function applyNode(ctx, config) {
     if (config.groups) {
         try {
             ctx.inject(['systemPrompt', 'typertGateway', 'webServer'], (scoped) => {
+                const exactRoutes = scoped.webServer?.exact;
                 const origin = typeof scoped.webServer?.getOrigin === 'function'
                     ? scoped.webServer.getOrigin()
                     : typeof scoped.webServer?.port === 'number' ? 'http://127.0.0.1:' + scoped.webServer.port : '';
-                const probe = origin
-                    ? fetch(origin + '/dsh-agents/api/state', { signal: AbortSignal.timeout(600) })
-                        .then(res => res.status !== 404).catch(() => false)
-                    : Promise.resolve(false);
+                const probe = exactRoutes instanceof Map
+                    ? Promise.resolve(exactRoutes.has('/dsh-agents/api/state'))
+                    : origin
+                        ? fetch(origin + '/dsh-agents/api/state', { signal: AbortSignal.timeout(600) })
+                            .then(res => res.status !== 404 && res.status !== 401 && res.status !== 403).catch(() => false)
+                        : Promise.resolve(false);
                 void probe.then(async (alreadyMounted) => {
                     if (alreadyMounted) return;
                     const mod = await import('./dsh-agents/index.js');

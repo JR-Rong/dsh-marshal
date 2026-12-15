@@ -1,4 +1,5 @@
     let pendingTab = null;
+    let pendingMemoryTarget = null;
     function isPseudoAgentWorkspace(ws) {
       if (!ws) return false;
       const title = String(ws.title || ws.name || '').trim();

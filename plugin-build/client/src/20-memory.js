@@ -285,12 +285,15 @@
       const [editVisibility, setEditVisibility] = React.useState('no-group');
 
       React.useEffect(() => {
-        if (initialAgentId) {
+        if (initialLayer === 'agent' || initialLayer === 'workspace' || initialLayer === 'global') {
+          setLayer(initialLayer);
+          setScope(initialLayer);
+        } else if (initialAgentId) {
           setLayer('agent');
-          setAgentId(initialAgentId);
           setScope('agent');
         }
-      }, [initialAgentId]);
+        if (initialAgentId) setAgentId(initialAgentId);
+      }, [initialAgentId, initialLayer]);
 
       const [cue, setCue] = React.useState('');
       const agents = library?.agents ?? [];

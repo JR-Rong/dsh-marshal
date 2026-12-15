@@ -65,10 +65,24 @@
             try { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: tab })); } catch (error) { /* host without window */ }
           }, 60);
         };
+        const goAgentMemory = (agentId = '', layer = 'agent') => {
+          const target = { agentId: String(agentId || ''), layer };
+          mvCancelNative?.();
+          pendingMemoryTarget = target;
+          pendingTab = 'memory';
+          routes.set(null);
+          openPanel(PANEL);
+          try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          clearTimeout(tabTimer);
+          tabTimer = setTimeout(() => {
+            try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          }, 60);
+        };
         const openRoom = (kind, item) => {
           mvCancelNative?.();
           clearTimeout(tabTimer);
           pendingTab = null;
+          pendingMemoryTarget = null;
           const route = { kind, item };
           routes.set(route);
           openPanel(PANEL);
@@ -106,6 +120,7 @@
                   : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId ?? item.id, initialAgent: item,
                     marshalContext: props.marshalContext, SessionProvider: props.SessionProvider, renderSlot: props.renderSlot,
                     onStartVoice: props.mvStartVoice, openSession: props.openSession,
+                    onOpenMemory: id => goAgentMemory(id, 'agent'),
                     mvOpenDirect: props.mvOpenDirect, onOpenAgents: () => goTab('agents') })
                     : h(MarshalSidebarGroupRoom, { key, route, ownerSignal: routeLifetime.signal }))));
         };
@@ -181,7 +196,10 @@
               mvNavigationAttempt?.abort();
               runtime.drawer.set(null);
             };
-            const canEmbedOfficialChat = () => typeof (desktopContext ?? nativeContext)?.sessions?.retainAgentScope === 'function';
+            const canEmbedOfficialChat = () => {
+              const s = (desktopContext ?? nativeContext)?.sessions;
+              return typeof s?.retain === 'function' || typeof s?.retainAgentScope === 'function';
+            };
             const canOpenNative = () => Boolean(openSessionRef.current || typeof service(ctx, 'uiWorkspace')?.openSession === 'function');
             const openNative = (agent, sessionId) => {
               if (routeLifetime.signal.aborted) return;
