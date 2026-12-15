@@ -3015,7 +3015,10 @@ function resolveTeamMode(ctx) {
 }
 /** Read the injected typert gateway (the Host's own service call surface). */
 function resolveTypertGateway(ctx) {
-	return ctx.typertGateway;
+	try {
+		if (ctx?.typertGateway !== void 0) return ctx.typertGateway;
+	} catch {}
+	return readService(ctx, "typertGateway", false);
 }
 /**
 * Register the `team:squad` context with the host system-prompt registry.

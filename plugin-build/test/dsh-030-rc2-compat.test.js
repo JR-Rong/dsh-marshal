@@ -160,7 +160,90 @@ test('DSH 0.3.0-rc.2 compatibility guards are present in client and host bundles
     const tbHost = readFileSync(new URL('../lib/src/task-board/index.js', import.meta.url), 'utf8');
     assert.match(tbHost, /dsh-desktop-session=/, 'bundled task-board accepts DSH 0.3.0-rc.2 desktop session cookie');
     assert.doesNotMatch(tbHost, /from ["']@deepseek-ai\//, 'bundled task-board has no bare @deepseek-ai/* ESM imports');
+    assert.match(clientBundle, /marshal\/desktop\/overview/, 'loadAgentLibrary falls back to marshal/desktop/overview');
+    assert.doesNotMatch(clientBundle, /['"]marshal\/overview['"]/, 'no stale marshal/overview fallback route remains');
     const mountHost = readFileSync(new URL('../lib/src/groups/mount.js', import.meta.url), 'utf8');
     assert.match(mountHost, /admittedPeers\.set\(req, peer\)/, 'mount.js records dsh-host-webserver admitted peer');
     assert.match(mountHost, /domain\('GET', 'agents\/state'/, 'mount.js exposes authenticated /marshal/agents/state');
+});
+
+test('mountGroups GET /marshal/agents/state returns 200 with teams and workspaces without typertGateway or when foreign PID holds lock', async () => {
+    const { mountGroups } = await import('../lib/src/groups/mount.js');
+    const { createMarshalEventBus } = await import('../lib/src/groups/event-bus.js');
+    const root = mkdtempSync(join(tmpdir(), 'marshal-agents-state-route-'));
+    const savedHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = root;
+    const dispose = [];
+    try {
+        const agentsDir = join(root, 'dsh-agents');
+        const storagesDir = join(root, 'storages');
+        const { mkdirSync } = await import('node:fs');
+        mkdirSync(agentsDir, { recursive: true });
+        mkdirSync(storagesDir, { recursive: true });
+        writeFileSync(join(agentsDir, 'ledger.json'), JSON.stringify({
+            schemaVersion: 1,
+            revision: 1,
+            teams: [{ id: 'team-cx', name: 'marshal-agent:丞相-1', workspaceId: 'ws-marshal', createdAt: 1, updatedAt: 1, members: [{ id: 'agent-cx', teamId: 'team-cx', name: '丞相', createdAt: 1, updatedAt: 1 }] }],
+            runs: [{ id: 'run-cx', teamId: 'team-cx', memberId: 'agent-cx', sessionId: 'sess-cx', createdAt: 2, status: 'running' }],
+        }, null, 2));
+        writeFileSync(join(storagesDir, 'workspace.json'), JSON.stringify({
+            workspaces: [{ id: 'ws-marshal', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }],
+        }, null, 2));
+
+        const routes = new Map();
+        const origin = 'http://127.0.0.1:50377';
+        const effect = fn => dispose.push(fn());
+        const ctx = {
+            effect,
+            inject([name], register) {
+                if (name === 'webServer') {
+                    register({ effect, webServer: { getOrigin: () => origin, register(r) { routes.set(r.path, r); return () => routes.delete(r.path); } } });
+                }
+            },
+            get(name) {
+                if (name === 'workspaceRegistry') {
+                    return { list: () => [{ id: 'ws-marshal', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }] };
+                }
+                return undefined;
+            },
+            sessionController: {
+                async list() { return { items: [] }; },
+            },
+        };
+        const request = async (method, url, headers = {}) => {
+            const req = { method, url, headers: { host: '127.0.0.1:50377', origin: 'dsh-app://app', ...headers }, socket: { remoteAddress: '127.0.0.1' }, async *[Symbol.asyncIterator]() {} };
+            const res = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, writeHead(s, h) { this.status = s; Object.assign(this.headers, h); }, end(c) { this.body = JSON.parse(c); } };
+            await routes.get(url.split('?')[0]).handler(req, res, { kind: 'desktop-shell' });
+            return res;
+        };
+
+        mountGroups(ctx, { deviceId: 'host', agents: ['dsh'], groupsRoot: root, memoryRoot: join(root, 'memory') }, { eventBus: createMarshalEventBus() });
+        const authRes = await request('POST', '/marshal/memory/session', { 'x-marshal-memory': '1', 'x-marshal-desktop': '1' });
+        assert.equal(authRes.status, 200);
+        const headers = { 'x-marshal-desktop': '1', 'x-marshal-session': authRes.body.sessionToken };
+
+        const res1 = await request('GET', '/marshal/agents/state', headers);
+        assert.equal(res1.status, 200);
+        assert.equal(res1.body.teams.length, 1);
+        assert.equal(res1.body.teams[0].members[0].name, '丞相');
+        assert.ok(res1.body.workspaces.some(w => w.id === 'ws-marshal'));
+
+        for (const fn of dispose.splice(0).reverse()) fn?.();
+        routes.clear();
+
+        // Simulate a live foreign PID holding ledger.json.lock -> read-only fallback still serves 200
+        const foreignPid = process.ppid && process.ppid !== process.pid ? process.ppid : 1;
+        writeFileSync(join(agentsDir, 'ledger.json.lock'), JSON.stringify({ pid: foreignPid, token: 'foreign', startedAt: Date.now() }));
+        mountGroups(ctx, { deviceId: 'host', agents: ['dsh'], groupsRoot: root, memoryRoot: join(root, 'memory') }, { eventBus: createMarshalEventBus() });
+        const authRes2 = await request('POST', '/marshal/memory/session', { 'x-marshal-memory': '1', 'x-marshal-desktop': '1' });
+        const res2 = await request('GET', '/marshal/agents/state', { 'x-marshal-desktop': '1', 'x-marshal-session': authRes2.body.sessionToken });
+        assert.equal(res2.status, 200);
+        assert.equal(res2.body.teams.length, 1);
+        assert.ok(res2.body.workspaces.some(w => w.id === 'ws-marshal'));
+    } finally {
+        for (const fn of dispose.splice(0).reverse()) fn?.();
+        if (savedHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = savedHome;
+        rmSync(root, { recursive: true, force: true });
+    }
 });

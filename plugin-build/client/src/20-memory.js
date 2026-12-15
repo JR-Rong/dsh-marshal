@@ -383,20 +383,21 @@
       };
 
       const load = async signal => {
-        try {
-          const [data, wsData] = await Promise.all([
-            loadAgentLibrary(signal),
-            requestMemory('marshal/task-rooms/workspaces', undefined, signal).catch(() => ({ workspaces: [] })),
-          ]);
-          if (signal.aborted) return;
-          setLibrary(data);
-          setExtraWorkspaces(Array.isArray(wsData?.workspaces) ? wsData.workspaces : []);
-          setError('');
-          setAgentId(current => current || data.agents?.[0]?.id || '');
-          const firstReal = [...(data.workspaces || []), ...(wsData?.workspaces || [])].find(ws => ws && ws.id && !isPseudoAgentWorkspace(ws));
-          if (firstReal) setWorkspaceId(current => current || firstReal.id);
+        const [libRes, wsRes] = await Promise.allSettled([
+          loadAgentLibrary(signal),
+          requestMemory('marshal/task-rooms/workspaces', undefined, signal),
+        ]);
+        if (signal.aborted) return;
+        const data = libRes.status === 'fulfilled' ? libRes.value : null;
+        const wsData = wsRes.status === 'fulfilled' ? wsRes.value : { workspaces: [] };
+        if (data) setLibrary(data);
+        setExtraWorkspaces(Array.isArray(wsData?.workspaces) ? wsData.workspaces : []);
+        if (data?.agents?.length) setAgentId(current => current || data.agents[0].id || '');
+        const firstReal = [...(data?.workspaces || []), ...(wsData?.workspaces || [])].find(ws => ws && ws.id && !isPseudoAgentWorkspace(ws));
+        if (firstReal) setWorkspaceId(current => current || firstReal.id);
+        if (libRes.status === 'rejected' && wsRes.status === 'rejected') {
+          setError(friendlyError(libRes.reason, '记忆'));
         }
-        catch (e) { if (!signal.aborted) setError(friendlyError(e, '记忆')); }
       };
 
       const buildScopeQuery = domain => {

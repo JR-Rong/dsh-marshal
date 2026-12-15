@@ -1268,7 +1268,7 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
     };
     const requireAgentsBridge = async () => {
         const mod = await loadDshAgentsModule();
-        const svc = typeof getAgentsService === 'function' ? await getAgentsService() : undefined;
+        const svc = typeof getAgentsService === 'function' ? await getAgentsService({ allowHeadless: true }) : undefined;
         if (!svc) throw Object.assign(taskError('agents-unavailable', '智能体服务未就绪。'), { status: 503 });
         return { svc, mod };
     };
@@ -1289,8 +1289,19 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
         }
     };
     const agentProxyRoutes = [
-        domain('GET', 'agents/state', async (_req, res) => {
-            await replyAgentsRoute(res, svc => svc.stateView());
+        domain('GET', 'agents/state', async (_req, res, _access, ledger) => {
+            try {
+                await replyAgentsRoute(res, svc => svc.stateView());
+            }
+            catch {
+                write(res, 200, {
+                    teams: Array.isArray(ledger?.teams) ? ledger.teams : [],
+                    runs: Array.isArray(ledger?.runs) ? ledger.runs : [],
+                    workspaces: listRegisteredWorkspaces(),
+                    presets: [],
+                    models: [],
+                });
+            }
         }),
         domain('POST', 'agents/team', async (req, res) => {
             const raw = await readBody(req);
@@ -3995,13 +4006,46 @@ export function mountGroups(ctx, config, options = {}) {
         }
         return resolved;
     };
+    let injectedTypertGateway;
+    try {
+        ctx.inject?.(['typertGateway'], scoped => {
+            scoped.effect(() => {
+                try { injectedTypertGateway = scoped.typertGateway ?? scoped.get?.('typertGateway'); } catch { injectedTypertGateway = undefined; }
+                return () => { injectedTypertGateway = undefined; };
+            }, 'marshal: embedded agents typert');
+        });
+    }
+    catch { /* optional in standalone tests */ }
+    const readTypert = () => {
+        if (injectedTypertGateway !== undefined) return injectedTypertGateway;
+        try { if (ctx?.typertGateway !== undefined) return ctx.typertGateway; } catch {}
+        try { return ctx?.get?.('typertGateway'); } catch { return undefined; }
+    };
+    const agentsHostCtx = Object.create(ctx, {
+        typertGateway: { get: readTypert, enumerable: true, configurable: true },
+    });
     let embeddedAgentsService;
-    const getAgentsService = async () => {
+    let embeddedAgentsHeadless = false;
+    const getAgentsService = async (opts = {}) => {
+        const allowHeadless = opts?.allowHeadless === true;
+        const liveGatewayAvailable = readTypert() !== undefined;
+        if (embeddedAgentsService && embeddedAgentsHeadless && liveGatewayAvailable) {
+            try { embeddedAgentsService.dispose?.(); } catch {}
+            embeddedAgentsService = undefined;
+            embeddedAgentsHeadless = false;
+        }
+        if (embeddedAgentsService && embeddedAgentsHeadless && !allowHeadless && !liveGatewayAvailable) {
+            return undefined;
+        }
         if (!embeddedAgentsService) {
             try {
                 const mod = await loadDshAgentsModule();
                 if (typeof mod?.createMarshalAgentsService === 'function') {
-                    embeddedAgentsService = mod.createMarshalAgentsService(ctx);
+                    const created = mod.createMarshalAgentsService(agentsHostCtx, { allowHeadless });
+                    if (created) {
+                        embeddedAgentsService = created;
+                        embeddedAgentsHeadless = !liveGatewayAvailable;
+                    }
                 }
             }
             catch { return undefined; }
@@ -4011,6 +4055,7 @@ export function mountGroups(ctx, config, options = {}) {
     ctx.effect?.(() => () => {
         try { embeddedAgentsService?.dispose?.(); } catch {}
         embeddedAgentsService = undefined;
+        embeddedAgentsHeadless = false;
     }, 'marshal: embedded agents bridge');
     const agents = createAgentsHttpClient({
         directService: getAgentsService,

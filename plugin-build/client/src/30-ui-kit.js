@@ -193,9 +193,14 @@
         state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
       } catch (err) {
         if (signal?.aborted || ![401, 403, 404, 503].includes(err?.status)) throw err;
-        let overview;
-        try { overview = await fetchJson('marshal/overview', undefined, true, signal); }
-        catch { throw err; }
+        let overview, wsFallback;
+        try {
+          [overview, wsFallback] = await Promise.all([
+            fetchJson('marshal/desktop/overview', undefined, true, signal),
+            fetchJson('marshal/task-rooms/workspaces', undefined, true, signal).catch(() => ({ workspaces: [] })),
+          ]);
+        } catch { throw err; }
+        const fallbackWorkspaces = Array.isArray(wsFallback?.workspaces) ? wsFallback.workspaces : [];
         const items = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
         const fallbackAgents = items
           .filter(item => mvAllTeams || item?.resident !== false)
@@ -210,9 +215,10 @@
             permission: item.permission,
             brief: item.brief,
             workspaceId: item.workspaceId,
+            workspace: fallbackWorkspaces.find(w => w.id === item.workspaceId),
             isPrimary: Boolean(item.isPrimary),
           }));
-        return { agents: fallbackAgents, workspaces: [], presets: [], models: [], runs: [] };
+        return { agents: fallbackAgents, workspaces: fallbackWorkspaces, presets: [], models: [], runs: [] };
       }
       const workspaces = state.workspaces || [];
       const agents = [];

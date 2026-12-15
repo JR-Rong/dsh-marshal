@@ -1204,3 +1204,71 @@ test('global save response arriving after memory.changed preserves draft and det
     await page.settle();
     assert.equal(textarea().props.value, '另一窗口更新 B');
 });
+
+test('MemoryPage loads global, agent, and workspace memory via desktop/overview fallback when dsh-agents is 403 and marshal/agents/state is 503', async t => {
+    const hooks = pageHooks();
+    const h = harness(t, 'dsh-app://app/', {
+        React: hooks.React,
+        route(url) {
+            switch (url.pathname) {
+                case '/dsh-agents/api/state':
+                    return new Response(JSON.stringify({ ok: false, code: 'forbidden' }), { status: 403 });
+                case '/marshal/agents/state':
+                    return new Response(JSON.stringify({ ok: false, code: 'agents-unavailable' }), { status: 503 });
+                case '/marshal/desktop/overview':
+                    return Response.json({
+                        agents: {
+                            items: [{
+                                agentId: 'agent-chengxiang',
+                                teamId: 'team-1',
+                                name: '丞相',
+                                resident: true,
+                                workspaceId: 'ws-marshal',
+                            }],
+                        },
+                    });
+                case '/marshal/task-rooms/workspaces':
+                    return Response.json({
+                        workspaces: [{ id: 'ws-marshal', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }],
+                    });
+                case '/marshal/memory/graph': {
+                    const scope = url.searchParams.get('scope') || 'global';
+                    if (scope === 'agent') assert.equal(url.searchParams.get('agentId'), 'agent-chengxiang');
+                    if (scope === 'workspace') assert.equal(url.searchParams.get('workspaceId'), 'ws-marshal');
+                    return Response.json({ backend: 'mnemon', graph: { nodes: [{ id: scope + '-1', scope, title: scope + '-node', kind: 'fact' }], edges: [] } });
+                }
+                case '/marshal/memory/health':
+                    return Response.json({ backend: 'mnemon', health: [{ total: 1, vivid: 1, fuzzy: 0, archived: 0 }] });
+                case '/marshal/memory/proposals':
+                    return Response.json({ proposals: [] });
+                default:
+                    return Response.json({ settings: {} });
+            }
+        },
+    });
+    const page = hooks.mount(h.MemoryPage);
+    await page.settle();
+    assert.equal(
+        page.find(el => el.type === 'div' && el.children?.some(c => typeof c === 'string' && c.includes('记忆失败'))),
+        undefined,
+        'global memory tab must not display forbidden error'
+    );
+    const galaxy = () => page.find(el => el.type?.name === 'MemoryGalaxy').props;
+    const nodeIds = () => Array.from(galaxy().graph.nodes, n => n.id);
+    assert.deepEqual(nodeIds(), ['global-1']);
+
+    page.find(buttonNamed('智能体私有记忆')).props.onClick();
+    await page.settle();
+    const agentSelect = page.find(el => el.type === 'select' && el.props?.['aria-label'] === '智能体');
+    assert.ok(agentSelect, 'agent select is rendered');
+    assert.equal(agentSelect.props.value, 'agent-chengxiang');
+    assert.deepEqual(nodeIds(), ['agent-1']);
+
+    page.find(buttonNamed('工作区共享记忆')).props.onClick();
+    await page.settle();
+    const wsSelect = page.find(el => el.type === 'select' && el.props?.['aria-label'] === '项目工作区');
+    assert.ok(wsSelect, 'workspace select is rendered');
+    assert.equal(wsSelect.props.value, 'ws-marshal');
+    assert.deepEqual(nodeIds(), ['workspace-1']);
+    page.unmount();
+});
