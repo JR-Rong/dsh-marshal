@@ -1272,3 +1272,149 @@ test('MemoryPage loads global, agent, and workspace memory via desktop/overview 
     assert.deepEqual(nodeIds(), ['workspace-1']);
     page.unmount();
 });
+
+test('MemoryPage defaults to 2D view with directory list and spreads 168 same-kind pinned nodes without dot or label overlap', async t => {
+    const denseNodes = Array.from({ length: 168 }, (_, i) => ({
+        id: 'mem-' + i,
+        scope: 'workspace',
+        kind: 'handoff',
+        importance: 0.85,
+        pinned: true,
+        title: '编码交付与审查交接 · 工单 #' + (i + 1),
+    }));
+    const hooks = pageHooks();
+    const h = harness(t, 'dsh-app://app/', {
+        React: hooks.React,
+        route(url) {
+            switch (url.pathname) {
+                case '/dsh-agents/api/state':
+                    return Response.json({
+                        teams: [{ id: 't1', name: 'marshal-agent:丞相-1', members: [{ id: 'a1', name: '丞相' }] }],
+                        workspaces: [{ id: 'ws1', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }],
+                    });
+                case '/marshal/task-rooms/workspaces':
+                    return Response.json({ workspaces: [{ id: 'ws1', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }] });
+                case '/marshal/memory/graph':
+                    return Response.json({ backend: 'mnemon', graph: { nodes: denseNodes, edges: [{ source: 'mem-0', target: 'mem-1' }] } });
+                case '/marshal/memory/get':
+                    return Response.json({ item: { ...denseNodes[10], content: '详细交接内容' } });
+                case '/marshal/memory/proposals':
+                    return Response.json({ proposals: [] });
+                default:
+                    return Response.json({ settings: {} });
+            }
+        },
+    });
+    const page = hooks.mount(h.MemoryPage, { initialLayer: 'workspace' });
+    await page.settle();
+    const galaxyProps = () => page.find(el => el.type?.name === 'MemoryGalaxy').props;
+    assert.equal(galaxyProps().viewMode, '2d', 'defaults to 2D planar view');
+    const list = page.find(el => el.type === 'div' && el.props?.['aria-label'] === '记忆目录');
+    assert.ok(list, 'renders scannable memory directory list alongside canvas');
+    const tenthRow = page.find(el => el.type === 'button' && el.props?.className === 'mv-memory-row' && el.children?.[0]?.children?.includes('编码交付与审查交接 · 工单 #11'));
+    assert.ok(tenthRow, 'directory renders individual memory row titles clearly');
+    tenthRow.props.onClick();
+    await page.settle();
+    assert.equal(galaxyProps().selectedId, 'mem-10');
+    page.find(buttonNamed('3D 星系')).props.onClick();
+    await page.settle();
+    assert.equal(galaxyProps().viewMode, '3d');
+    page.find(buttonNamed('2D 平面')).props.onClick();
+    await page.settle();
+    assert.equal(galaxyProps().viewMode, '2d');
+    page.unmount();
+
+    // Verify actual 2D canvas geometry on 860x580 for 168 same-kind pinned nodes
+    const refs = [], listeners = new Map(), frames = new Map(), effects = [];
+    const arcs = [], labels = [];
+    let hook, effect, nextFrame = 0;
+    const ctx = {
+        font: '11.5px sans-serif',
+        setTransform() {}, clearRect() {}, beginPath() {}, fill() {}, stroke() {}, moveTo() {}, lineTo() {}, fillRect() {},
+        arc(x, y, r) { arcs.push({ x, y, r }); },
+        fillText(text, x, y) { labels.push({ text, x, y }); },
+    };
+    const canvas = {
+        clientWidth: 860, clientHeight: 580, width: 0, height: 0, style: {}, parentElement: null,
+        getContext: () => ctx,
+        getBoundingClientRect: () => ({ left: 0, top: 0 }),
+        addEventListener: (type, fn) => listeners.set(type, fn),
+        removeEventListener: type => listeners.delete(type),
+    };
+    const Galaxy = runInNewContext(readClient('src/20-memory') + '\nMemoryGalaxy', {
+        React: {
+            useRef(v) { return refs[hook++] ??= { current: v }; },
+            useMemo(fn) { return fn(); },
+            useEffect(fn, deps) {
+                const idx = effect++;
+                const prev = effects[idx];
+                if (prev && deps.every((d, i) => Object.is(d, prev.deps[i]))) return;
+                prev?.cleanup?.();
+                effects[idx] = { deps, cleanup: fn() };
+            },
+        },
+        h: () => null,
+        dswTheme: { layer: 'transparent', layer3: 'transparent' },
+        window: { getComputedStyle: () => ({ color: '#222', getPropertyValue: () => '#fff' }) },
+        requestAnimationFrame(fn) { frames.set(++nextFrame, fn); return nextFrame; },
+        cancelAnimationFrame(id) { frames.delete(id); },
+    });
+    const ctrlRef = { current: null };
+    refs[0] = { current: canvas };
+    hook = effect = 0;
+    Galaxy({ graph: { nodes: denseNodes, edges: [{ source: 'mem-0', target: 'mem-1' }] }, viewMode: '2d', paused: false, controlRef: ctrlRef });
+    const [[fid, paint]] = frames;
+    frames.delete(fid);
+    paint();
+    assert.equal(frames.size, 0, '2D view does not spin idle animation frames');
+    assert.equal(arcs.length, 168, '168 pinned nodes do not spam 168 radial halo arcs');
+    let minPairDist = Infinity, minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < arcs.length; i++) {
+        minX = Math.min(minX, arcs[i].x); maxX = Math.max(maxX, arcs[i].x);
+        minY = Math.min(minY, arcs[i].y); maxY = Math.max(maxY, arcs[i].y);
+        for (let j = i + 1; j < arcs.length; j++) {
+            minPairDist = Math.min(minPairDist, Math.hypot(arcs[i].x - arcs[j].x, arcs[i].y - arcs[j].y));
+        }
+    }
+    assert.ok(maxX - minX > 560 && maxY - minY > 380, `2D layout uses wide canvas area (${Math.round(maxX - minX)}x${Math.round(maxY - minY)})`);
+    assert.ok(minPairDist >= 22, `no two nodes stack on top of each other (minPairDist=${minPairDist.toFixed(1)}px)`);
+    const checkNoOverlap = list => {
+        for (let i = 0; i < list.length; i++) {
+            const wi = [...list[i].text].reduce((s, c) => s + (c.codePointAt(0) > 255 ? 11.5 : 6.6), 0);
+            for (let j = i + 1; j < list.length; j++) {
+                const wj = [...list[j].text].reduce((s, c) => s + (c.codePointAt(0) > 255 ? 11.5 : 6.6), 0);
+                const xOverlap = list[i].x < list[j].x + wj && list[i].x + wi > list[j].x;
+                const yOverlap = Math.abs(list[i].y - list[j].y) < 16;
+                assert.equal(xOverlap && yOverlap, false, `labels must never overlap: '${list[i].text}' vs '${list[j].text}'`);
+            }
+        }
+    };
+    const nodeLabels = labels.filter(l => !l.text.startsWith('2D 平面图谱'));
+    assert.ok(nodeLabels.length >= 20, `at least 20 non-overlapping titles visible at 1x overview (got ${nodeLabels.length})`);
+    checkNoOverlap(nodeLabels);
+
+    // Zooming in labels a much higher fraction of in-viewport nodes with longer titles and zero overlap
+    const inViewportCount = list => list.filter(a => a.x >= 12 && a.x <= 848 && a.y >= 46 && a.y <= 552).length;
+    const overviewCoverage = nodeLabels.length / inViewportCount(arcs);
+    labels.length = 0; arcs.length = 0;
+    ctrlRef.current.zoomBy(2.2);
+    const [[fid2, paint2]] = frames;
+    frames.delete(fid2);
+    paint2();
+    const zoomedLabels = labels.filter(l => !l.text.startsWith('2D 平面图谱'));
+    const zoomedCoverage = zoomedLabels.length / Math.max(1, inViewportCount(arcs));
+    assert.ok(zoomedCoverage > overviewCoverage * 1.8 && zoomedCoverage >= 0.6,
+        `zooming in 2.2x doubles in-viewport label coverage (${(overviewCoverage * 100).toFixed(0)}% -> ${(zoomedCoverage * 100).toFixed(0)}%)`);
+    checkNoOverlap(zoomedLabels);
+
+    labels.length = 0; arcs.length = 0;
+    ctrlRef.current.zoomBy(1.5);
+    const [[fid3, paint3]] = frames;
+    frames.delete(fid3);
+    paint3();
+    const deepLabels = labels.filter(l => !l.text.startsWith('2D 平面图谱'));
+    const deepCoverage = deepLabels.length / Math.max(1, inViewportCount(arcs));
+    assert.ok(deepCoverage >= 0.8, `deep zoom labels >=80% of in-viewport nodes (got ${(deepCoverage * 100).toFixed(0)}%)`);
+    checkNoOverlap(deepLabels);
+    for (const e of effects) e.cleanup?.();
+});
