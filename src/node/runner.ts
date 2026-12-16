@@ -594,7 +594,18 @@ export function runCommand(
       const create = ports.createSession
       if (typeof create !== 'function') return Promise.reject(new PreCallRejection('unsupported'))
       const cwd = 'cwd' in args ? args.cwd : undefined
-      return create({ requestId: frame.commandId, ...(cwd === undefined ? {} : { cwd }) }, signal)
+      const rosterAgentId = 'rosterAgentId' in args && typeof args.rosterAgentId === 'string' ? args.rosterAgentId : undefined
+      const forceNew = 'forceNew' in args && typeof args.forceNew === 'boolean' ? args.forceNew : undefined
+      const createAgent = 'createAgent' in args && typeof args.createAgent === 'object' && args.createAgent !== null
+        ? args.createAgent as NonNullable<CreateSessionRequest['createAgent']>
+        : undefined
+      return create({
+        requestId: frame.commandId,
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(rosterAgentId === undefined ? {} : { rosterAgentId }),
+        ...(forceNew === undefined ? {} : { forceNew }),
+        ...(createAgent === undefined ? {} : { createAgent }),
+      }, signal)
     }
     if (frame.op === 'fork') {
       const fork = ports.forkSession
@@ -634,13 +645,16 @@ export function runCommand(
     .then(result => {
       if (frame.op === 'create' || frame.op === 'fork') {
         // 新会话只回传 ID；runtimeEpoch 留在本机，不落 journal、不外发。
-        const created = result as { readonly sessionId?: unknown } | null
+        const created = result as { readonly sessionId?: unknown; readonly rosterAgentId?: unknown } | null
         if (typeof created !== 'object' || created === null
           || typeof created.sessionId !== 'string' || created.sessionId === '') {
           // 原生调用可能已发生：没有可用新 ID 只能按 unknown 结算，绝不重试或伪造。
           throw new Error('marshal: created session id missing')
         }
-        settleAndReply('accepted', undefined, { sessionId: created.sessionId })
+        settleAndReply('accepted', undefined, {
+          sessionId: created.sessionId,
+          ...(typeof created.rosterAgentId === 'string' && created.rosterAgentId !== '' ? { rosterAgentId: created.rosterAgentId } : {}),
+        })
         return
       }
       if (frame.op === 'configure') {

@@ -17,17 +17,24 @@ const TICKS_PER_SEC = 10000000n;
 
 const VOICE_NAME_RE = /^[a-z]{2,3}-[A-Z]{2,4}(?:-[a-z]{2,16})?-[A-Za-z0-9]+Neural$/;
 const RATE_RE = /^[+-]?\d{1,3}%$/;
+const PITCH_RE = /^[+-]?\d{1,3}(?:Hz|%|st)$/i;
 const AUDIO_SEPARATOR = Buffer.from('Path:audio\r\n');
 const MAX_EDGE_AUDIO_BYTES = 8 * 1024 * 1024;
 
 export const EDGE_DEFAULT_VOICE = 'zh-CN-XiaoxiaoNeural';
 export const EDGE_ZH_VOICES = Object.freeze([
+    { id: 'zh-CN-YunjianNeural', label: '云健（沉稳浑厚·男）', lang: 'zh-CN', gender: 'male' },
+    { id: 'zh-CN-YunyangNeural', label: '云扬（庄重播音·男）', lang: 'zh-CN', gender: 'male' },
+    { id: 'zh-CN-YunxiNeural', label: '云希（清朗青年·男）', lang: 'zh-CN', gender: 'male' },
+    { id: 'zh-CN-YunxiaNeural', label: '云夏（活力少年·男）', lang: 'zh-CN', gender: 'male' },
     { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖自然·女）', lang: 'zh-CN', gender: 'female' },
-    { id: 'zh-CN-YunxiNeural', label: '云希（清朗年轻·男）', lang: 'zh-CN', gender: 'male' },
-    { id: 'zh-CN-YunjianNeural', label: '云健（沉稳大气·男）', lang: 'zh-CN', gender: 'male' },
     { id: 'zh-CN-XiaoyiNeural', label: '晓伊（轻快灵动·女）', lang: 'zh-CN', gender: 'female' },
-    { id: 'zh-CN-YunyangNeural', label: '云扬（专业播音·男）', lang: 'zh-CN', gender: 'male' },
     { id: 'zh-CN-liaoning-XiaobeiNeural', label: '晓北（东北亲切·女）', lang: 'zh-CN', gender: 'female' },
+    { id: 'zh-CN-shaanxi-XiaoniNeural', label: '晓妮（陕西韵味·女）', lang: 'zh-CN', gender: 'female' },
+    { id: 'zh-HK-WanLungNeural', label: '云龙（粤语沉稳·男）', lang: 'zh-HK', gender: 'male' },
+    { id: 'zh-HK-HiuGaaiNeural', label: '晓佳（粤语自然·女）', lang: 'zh-HK', gender: 'female' },
+    { id: 'zh-TW-YunJheNeural', label: '云哲（台湾温润·男）', lang: 'zh-TW', gender: 'male' },
+    { id: 'zh-TW-HsiaoChenNeural', label: '晓臻（台湾温柔·女）', lang: 'zh-TW', gender: 'female' },
 ]);
 
 // --- Sec-MS-GEC v2 (CS64 + modified SHA-256) ---
@@ -235,7 +242,27 @@ export function normalizeEdgeRate(rate) {
     return '+0%';
 }
 
-function synthesizeOnce({ text, voice, rate, signal, timeoutMs, WebSocketImpl }) {
+export function normalizeEdgePitch(pitch) {
+    if (typeof pitch === 'number' && Number.isFinite(pitch)) {
+        const hz = Math.max(-50, Math.min(50, Math.round(pitch)));
+        return (hz >= 0 ? '+' : '') + hz + 'Hz';
+    }
+    const value = typeof pitch === 'string' ? pitch.trim() : '';
+    if (!value) return '+0Hz';
+    if (/^[+-]?\d{1,3}$/.test(value)) {
+        const hz = Math.max(-50, Math.min(50, Number.parseInt(value, 10)));
+        return (hz >= 0 ? '+' : '') + hz + 'Hz';
+    }
+    if (PITCH_RE.test(value)) {
+        const unitMatch = value.match(/(Hz|%|st)$/i);
+        const unit = unitMatch[1].toLowerCase() === 'hz' ? 'Hz' : unitMatch[1].toLowerCase();
+        const num = Math.max(-50, Math.min(50, Number.parseInt(value, 10)));
+        return (num >= 0 ? '+' : '') + num + unit;
+    }
+    return '+0Hz';
+}
+
+function openEdgeSocket({ timeoutMs = 8_000, signal, WebSocketImpl = WebSocket }) {
     return new Promise((resolve, reject) => {
         if (signal?.aborted) {
             reject(Object.assign(new Error('edge-tts-aborted'), { code: 'aborted' }));
@@ -256,29 +283,49 @@ function synthesizeOnce({ text, voice, rate, signal, timeoutMs, WebSocketImpl })
             },
             handshakeTimeout: Math.min(timeoutMs, 8000),
         });
-        const chunks = [];
-        let totalBytes = 0;
         let settled = false;
-        const finish = (err, value) => {
-            if (settled) return;
-            settled = true;
+        const cleanup = () => {
             clearTimeout(timer);
             signal?.removeEventListener('abort', onAbort);
-            try {
-                if (err || ws.readyState !== 1) ws.terminate?.();
-                else ws.close();
-            } catch { /* ignore */ }
-            if (err) reject(err);
-            else resolve(value);
+            ws.off?.('open', onOpen);
+            ws.off?.('error', onError);
+            ws.off?.('close', onClose);
+            ws.off?.('unexpected-response', onUnexpected);
+        };
+        const finish = (err, sock) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (err) {
+                ws.on?.('error', () => {});
+                try { ws.terminate?.(); } catch { /* ignore */ }
+                reject(err);
+            } else {
+                const early = [];
+                const onEarlyMsg = (d, b) => early.push(['message', d, b]);
+                const onEarlyErr = e => early.push(['error', e]);
+                const onEarlyClose = () => early.push(['close']);
+                sock.on?.('message', onEarlyMsg);
+                sock.on?.('error', onEarlyErr);
+                sock.on?.('close', onEarlyClose);
+                sock.__edgeEarly = {
+                    early,
+                    detach() {
+                        sock.__edgeEarly = undefined;
+                        sock.off?.('message', onEarlyMsg);
+                        sock.off?.('error', onEarlyErr);
+                        sock.off?.('close', onEarlyClose);
+                        return early;
+                    },
+                };
+                resolve(sock);
+            }
         };
         const onAbort = () => finish(Object.assign(new Error('edge-tts-aborted'), { code: 'aborted' }));
-        signal?.addEventListener('abort', onAbort, { once: true });
-        const timer = setTimeout(() => {
-            finish(Object.assign(new Error('edge-tts-timeout'), { code: 'timeout' }));
-        }, timeoutMs);
-        timer.unref?.();
-
-        ws.on('unexpected-response', (_req, res) => {
+        const onOpen = () => finish(null, ws);
+        const onError = err => finish(Object.assign(err instanceof Error ? err : new Error(String(err)), { code: 'edge-network' }));
+        const onClose = () => finish(Object.assign(new Error('edge-tts-closed'), { code: 'closed' }));
+        const onUnexpected = (_req, res) => {
             const status = res?.statusCode ?? 0;
             const dateHeader = res?.headers?.date;
             try { res?.resume?.(); } catch { /* ignore */ }
@@ -287,28 +334,71 @@ function synthesizeOnce({ text, voice, rate, signal, timeoutMs, WebSocketImpl })
                 status,
                 serverDate: typeof dateHeader === 'string' ? dateHeader : undefined,
             }));
-        });
-        ws.on('open', () => {
-            if (settled) return;
-            const stamp = new Date().toUTCString();
-            const requestId = randomUUID().replace(/-/g, '');
-            const lang = voice.split('-').slice(0, 2).join('-') || 'zh-CN';
-            const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${lang}'><voice name='${voice}'><prosody pitch='+0Hz' rate='${rate}' volume='+0%'>${escapeSsml(text)}</prosody></voice></speak>`;
-            try {
-                ws.send(
-                    `X-Timestamp:${stamp}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
-                    '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n',
-                );
-                ws.send(
-                    `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${stamp}Z\r\nPath:ssml\r\n\r\n${ssml}`,
-                );
-            } catch (err) {
-                finish(Object.assign(err instanceof Error ? err : new Error(String(err)), { code: 'edge-send-failed' }));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const timer = setTimeout(() => {
+            finish(Object.assign(new Error('edge-tts-timeout'), { code: 'timeout' }));
+        }, timeoutMs);
+        timer.unref?.();
+        ws.on('unexpected-response', onUnexpected);
+        ws.on('open', onOpen);
+        ws.on('error', onError);
+        ws.on('close', onClose);
+    });
+}
+
+async function openEdgeSocketCalibrated({ timeoutMs = 8_000, signal, WebSocketImpl = WebSocket }) {
+    const startedAt = Date.now();
+    try {
+        return await openEdgeSocket({ timeoutMs, signal, WebSocketImpl });
+    } catch (error) {
+        if (error?.code === 'edge-403' && error.serverDate && !signal?.aborted) {
+            const parsed = Date.parse(error.serverDate);
+            if (Number.isFinite(parsed)) {
+                clockSkewSeconds = parsed / 1000 - Date.now() / 1000;
+                const remainingMs = Math.max(2_000, timeoutMs - (Date.now() - startedAt));
+                return await openEdgeSocket({ timeoutMs: remainingMs, signal, WebSocketImpl });
             }
-        });
-        ws.on('message', (data, isBinary) => {
+        }
+        throw error;
+    }
+}
+
+function sendSsmlOnOpenSocket(ws, { text, voice, rate, pitch = '+0Hz', signal, timeoutMs }) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(Object.assign(new Error('edge-tts-aborted'), { code: 'aborted' }));
+            return;
+        }
+        const chunks = [];
+        let totalBytes = 0;
+        let receivedAny = false;
+        let settled = false;
+        const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            ws.off?.('message', onMessage);
+            ws.off?.('error', onError);
+            ws.off?.('close', onClose);
+        };
+        const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (err) {
+                err.beforeFirstByte = !receivedAny;
+                reject(err);
+            } else {
+                resolve(value);
+            }
+        };
+        const onAbort = () => finish(Object.assign(new Error('edge-tts-aborted'), { code: 'aborted' }));
+        const onError = err => finish(Object.assign(err instanceof Error ? err : new Error(String(err)), { code: 'edge-network' }));
+        const onClose = () => finish(Object.assign(new Error('edge-tts-closed'), { code: 'closed' }));
+        const onMessage = (data, isBinary) => {
             if (settled) return;
             if (isBinary) {
+                receivedAny = true;
                 const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
                 const idx = buf.indexOf(AUDIO_SEPARATOR);
                 if (idx >= 0) {
@@ -331,33 +421,172 @@ function synthesizeOnce({ text, voice, rate, signal, timeoutMs, WebSocketImpl })
                     finish(null, { mime: 'audio/mpeg', audio, provider: 'edge', voice });
                 }
             }
-        });
-        ws.on('error', err => finish(Object.assign(err instanceof Error ? err : new Error(String(err)), { code: 'edge-network' })));
-        ws.on('close', () => {
-            if (!settled) {
-                finish(Object.assign(new Error('edge-tts-closed'), { code: 'closed' }));
-            }
-        });
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const timer = setTimeout(() => {
+            finish(Object.assign(new Error('edge-tts-timeout'), { code: 'timeout' }));
+        }, timeoutMs);
+        timer.unref?.();
+        const buffered = ws.__edgeEarly?.detach?.() ?? [];
+        ws.on('message', onMessage);
+        ws.on('error', onError);
+        ws.on('close', onClose);
+
+        const stamp = new Date().toUTCString();
+        const requestId = randomUUID().replace(/-/g, '');
+        const lang = voice.split('-').slice(0, 2).join('-') || 'zh-CN';
+        const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${lang}'><voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${escapeSsml(text)}</prosody></voice></speak>`;
+        try {
+            ws.send(
+                `X-Timestamp:${stamp}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+                '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n',
+            );
+            ws.send(
+                `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${stamp}Z\r\nPath:ssml\r\n\r\n${ssml}`,
+            );
+        } catch (err) {
+            finish(Object.assign(err instanceof Error ? err : new Error(String(err)), { code: 'edge-send-failed' }));
+            return;
+        }
+        for (const ev of buffered) {
+            if (settled) break;
+            if (ev[0] === 'message') onMessage(ev[1], ev[2]);
+            else if (ev[0] === 'error') onError(ev[1]);
+            else if (ev[0] === 'close') onClose();
+        }
     });
 }
 
-export async function synthesizeEdgeTts({ text, voice, rate, signal, timeoutMs = 10_000, WebSocketImpl = WebSocket }) {
+export function createEdgeWsPool({ WebSocketImpl = WebSocket, maxIdle = 4, idleMs = 20_000 } = {}) {
+    const idle = [];
+    const warming = new Set();
+
+    const dropIdle = entry => {
+        const idx = idle.indexOf(entry);
+        if (idx >= 0) idle.splice(idx, 1);
+        clearTimeout(entry.timer);
+        entry.ws.off?.('close', entry.onDrop);
+        entry.ws.off?.('error', entry.onDrop);
+    };
+
+    const release = ws => {
+        ws?.__edgeEarly?.detach?.();
+        if (!ws || ws.readyState !== 1 || idle.length >= maxIdle) {
+            try { ws?.close?.(); } catch { /* ignore */ }
+            return;
+        }
+        const entry = {
+            ws,
+            timer: null,
+            onDrop: () => {
+                dropIdle(entry);
+                try { ws.terminate?.(); } catch { /* ignore */ }
+            },
+        };
+        entry.timer = setTimeout(() => {
+            dropIdle(entry);
+            try { ws.close?.(); } catch { /* ignore */ }
+        }, idleMs);
+        entry.timer.unref?.();
+        ws._socket?.unref?.();
+        ws.on?.('close', entry.onDrop);
+        ws.on?.('error', entry.onDrop);
+        idle.push(entry);
+    };
+
+    const warmOne = () => {
+        if (idle.length + warming.size >= maxIdle) return null;
+        const job = openEdgeSocketCalibrated({ timeoutMs: 8_000, WebSocketImpl })
+            .then(ws => { release(ws); return ws; })
+            .catch(() => null)
+            .finally(() => { warming.delete(job); });
+        warming.add(job);
+        return job;
+    };
+
+    return {
+        warmup(count = maxIdle) {
+            const target = Math.max(1, Math.min(maxIdle, count));
+            const tasks = [];
+            while (idle.length + warming.size < target) {
+                const job = warmOne();
+                if (!job) break;
+                tasks.push(job);
+            }
+            return Promise.allSettled([...warming, ...tasks]);
+        },
+        async synthesize({ text, voice, rate, pitch = '+0Hz', signal, timeoutMs = 10_000 }) {
+            const startedAt = Date.now();
+            let ws = null;
+            let fromWarmPool = false;
+            while (idle.length > 0) {
+                const entry = idle.shift();
+                dropIdle(entry);
+                if (entry.ws.readyState === 1) {
+                    ws = entry.ws;
+                    ws._socket?.ref?.();
+                    fromWarmPool = true;
+                    break;
+                }
+                try { entry.ws.terminate?.(); } catch { /* ignore */ }
+            }
+            if (idle.length === 0) warmOne();
+
+            if (!ws) {
+                ws = await openEdgeSocketCalibrated({ timeoutMs, signal, WebSocketImpl });
+            }
+            try {
+                const remaining = Math.max(2_000, timeoutMs - (Date.now() - startedAt));
+                const result = await sendSsmlOnOpenSocket(ws, { text, voice, rate, pitch, signal, timeoutMs: remaining });
+                release(ws);
+                return result;
+            } catch (err) {
+                try { ws.terminate?.(); } catch { /* ignore */ }
+                // If an idle keepalive socket closed right at send time before streaming any bytes, transparently retry once on a fresh socket.
+                if (fromWarmPool && err?.beforeFirstByte && !signal?.aborted && err?.code !== 'aborted') {
+                    const retryTimeout = Math.max(3_000, timeoutMs - (Date.now() - startedAt));
+                    const fresh = await openEdgeSocketCalibrated({ timeoutMs: retryTimeout, signal, WebSocketImpl });
+                    try {
+                        const result = await sendSsmlOnOpenSocket(fresh, { text, voice, rate, pitch, signal, timeoutMs: retryTimeout });
+                        release(fresh);
+                        return result;
+                    } catch (retryErr) {
+                        try { fresh.terminate?.(); } catch { /* ignore */ }
+                        throw retryErr;
+                    }
+                }
+                throw err;
+            }
+        },
+        dispose() {
+            for (const entry of [...idle]) {
+                dropIdle(entry);
+                try { entry.ws.close?.(); } catch { /* ignore */ }
+            }
+        },
+        get idleCount() { return idle.length; },
+    };
+}
+
+const defaultEdgePool = createEdgeWsPool();
+
+export function warmupEdgeTts(count = 3) {
+    return defaultEdgePool.warmup(count);
+}
+
+export async function synthesizeEdgeTts({ text, voice, rate, pitch, signal, timeoutMs = 10_000, WebSocketImpl = WebSocket, pool = true }) {
     const clean = escapeSsml(text);
     if (!clean) throw Object.assign(new Error('empty-text'), { code: 'invalid-text' });
     const resolvedVoice = normalizeEdgeVoice(voice);
     const resolvedRate = normalizeEdgeRate(rate);
-    const startedAt = Date.now();
+    const resolvedPitch = normalizeEdgePitch(pitch);
+    if (WebSocketImpl === WebSocket && pool !== false) {
+        return await defaultEdgePool.synthesize({ text, voice: resolvedVoice, rate: resolvedRate, pitch: resolvedPitch, signal, timeoutMs });
+    }
+    const ws = await openEdgeSocketCalibrated({ timeoutMs, signal, WebSocketImpl });
     try {
-        return await synthesizeOnce({ text, voice: resolvedVoice, rate: resolvedRate, signal, timeoutMs, WebSocketImpl });
-    } catch (error) {
-        if (error?.code === 'edge-403' && error.serverDate && !signal?.aborted) {
-            const parsed = Date.parse(error.serverDate);
-            if (Number.isFinite(parsed)) {
-                clockSkewSeconds = parsed / 1000 - Date.now() / 1000;
-                const remainingMs = Math.max(2_000, timeoutMs - (Date.now() - startedAt));
-                return await synthesizeOnce({ text, voice: resolvedVoice, rate: resolvedRate, signal, timeoutMs: remainingMs, WebSocketImpl });
-            }
-        }
-        throw error;
+        return await sendSsmlOnOpenSocket(ws, { text, voice: resolvedVoice, rate: resolvedRate, pitch: resolvedPitch, signal, timeoutMs });
+    } finally {
+        try { ws.close?.(); } catch { /* ignore */ }
     }
 }

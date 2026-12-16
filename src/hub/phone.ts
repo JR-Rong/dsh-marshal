@@ -51,12 +51,41 @@ export interface MemoryEntry {
   readonly layer: 'private' | 'workspace' | 'global'
   readonly agent: string
   readonly text: string
+  readonly title?: string
+  readonly kind?: string
+  readonly clarity?: string
+  readonly importance?: number
+  readonly pinned?: boolean
+  readonly pending?: boolean
+  readonly status?: string
+  readonly tags?: string[]
+  readonly cue?: string
+  readonly sourceSession?: string
+}
+
+export interface MemoryDecisionCommand {
+  readonly id: string
+  readonly deviceId: string
+  readonly proposalId: string
+  readonly decision: 'approve' | 'reject'
 }
 
 export interface RosterAgent {
   readonly deviceId: string
   readonly id: string
   readonly name: string
+  readonly agentId?: string
+  readonly isPrimary?: boolean
+  readonly model?: string
+  readonly permission?: string
+  readonly brief?: string
+  readonly directSessionId?: string
+  readonly status?: string
+  readonly managedCount?: number
+  readonly managedRunningCount?: number
+  readonly managedSessionIds?: string[]
+  readonly excludedSessionIds?: string[]
+  readonly sessionWorkspaces?: Record<string, string>
 }
 
 export type PhoneAuth =
@@ -149,6 +178,7 @@ export function createPhoneHub(options: {
   const memory = new Map<string, {
     entries: MemoryEntry[]; connectionId: string; accountHash: string; policyRevision: number; expiresAt: number
   }>()
+  const memoryDecisions = new Map<string, Array<{ cmd: MemoryDecisionCommand; expiresAt: number }>>()
   const roster = new Map<string, RosterAgent[]>()
   const streams = new Map<string, Set<() => void>>()
   const boardRevision = new Map<string, number>()
@@ -480,12 +510,45 @@ export function createPhoneHub(options: {
       const { device, connectionId } = grant
       if (device.tokenDigest !== auth.device.tokenDigest || device.policyRevision !== auth.device.policyRevision
         || snapshot.connectionId !== connectionId || snapshot.policyRevision !== device.policyRevision) return
+      if (Array.isArray(snapshot.settledDecisions)) {
+        const settled = new Set(snapshot.settledDecisions.filter((x): x is string => typeof x === 'string'))
+        const rest = (memoryDecisions.get(id) ?? []).filter(item => item.expiresAt > now() && !settled.has(item.cmd.id))
+        if (rest.length === 0) memoryDecisions.delete(id)
+        else memoryDecisions.set(id, rest)
+      }
       if (snapshot.code === undefined && Array.isArray(snapshot.entries)) {
         memory.set(id, {
           entries: normalizeMemory(snapshot.entries, id), connectionId, accountHash: grant.accountHash,
           policyRevision: device.policyRevision, expiresAt: now() + MEMORY_TTL_MS,
         })
       }
+      const pending = (memoryDecisions.get(id) ?? []).filter(item => item.expiresAt > now())
+      if (pending.length === 0) memoryDecisions.delete(id)
+      else memoryDecisions.set(id, pending)
+      return { decisions: pending.map(item => item.cmd) }
+    },
+    queueMemoryDecision(auth: PhoneAuth, body: Record<string, unknown>) {
+      if (!auth.ok) throw Object.assign(new Error('unauthorized'), { code: 'unauthorized' })
+      const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : ''
+      const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : ''
+      const decision = body.decision
+      if (!DEVICE_ID.test(deviceId) || !proposalId || proposalId.length > 120 || (decision !== 'approve' && decision !== 'reject')) {
+        throw Object.assign(new Error('invalid'), { code: 'invalid' })
+      }
+      const grant = memoryGrant(deviceId)
+      if (!grant || grant.accountHash !== auth.phone.accountHash) {
+        throw Object.assign(new Error('forbidden'), { code: 'forbidden' })
+      }
+      const list = (memoryDecisions.get(deviceId) ?? []).filter(item => item.expiresAt > now())
+      if (list.length >= MAX_COMMANDS) throw Object.assign(new Error('size-limit'), { code: 'size-limit' })
+      const cmd: MemoryDecisionCommand = { id: randomBytes(12).toString('hex'), deviceId, proposalId, decision }
+      memoryDecisions.set(deviceId, [...list, { cmd, expiresAt: now() + COMMAND_TTL_MS }])
+      // Optimistically remove the pending proposal from cached Hub snapshot so Mobile UI reflects immediately
+      const current = memory.get(deviceId)
+      if (current) {
+        memory.set(deviceId, { ...current, entries: current.entries.filter(e => !(e.pending && e.id === proposalId)) })
+      }
+      return { commandId: cmd.id }
     },
     readRoster(deviceId?: string) {
       return deviceId ? (roster.get(deviceId) ?? []) : [...roster.values()].flat()
@@ -548,8 +611,18 @@ function normalizeMemory(raw: unknown, deviceId: string): MemoryEntry[] {
       id: typeof item.id === 'string' ? item.id.slice(0, 80) : 'mem-' + String(entries.length),
       deviceId,
       layer: item.layer === 'workspace' || item.layer === 'global' ? item.layer : 'private',
-      agent: typeof item.agent === 'string' ? item.agent.slice(0, 80) : '',
+      agent: typeof item.agent === 'string' ? item.agent.slice(0, 120) : '',
       text,
+      ...(typeof item.title === 'string' && item.title ? { title: item.title.slice(0, 120) } : {}),
+      ...(typeof item.kind === 'string' && item.kind ? { kind: item.kind.slice(0, 32) } : {}),
+      ...(typeof item.clarity === 'string' && item.clarity ? { clarity: item.clarity.slice(0, 32) } : {}),
+      ...(typeof item.importance === 'number' && Number.isFinite(item.importance) ? { importance: item.importance } : {}),
+      ...(item.pinned === true ? { pinned: true } : {}),
+      ...(item.pending === true ? { pending: true } : {}),
+      ...(typeof item.status === 'string' && item.status ? { status: item.status.slice(0, 32) } : {}),
+      ...(Array.isArray(item.tags) ? { tags: item.tags.filter((t): t is string => typeof t === 'string' && t.length > 0).slice(0, 8).map(t => t.slice(0, 40)) } : {}),
+      ...(typeof item.cue === 'string' && item.cue ? { cue: item.cue.slice(0, 160) } : {}),
+      ...(typeof item.sourceSession === 'string' && item.sourceSession ? { sourceSession: item.sourceSession.slice(0, 120) } : {}),
     })
   }
   return entries
@@ -564,9 +637,41 @@ function normalizeRoster(raw: unknown, deviceId: string): RosterAgent[] {
     const item = row as Record<string, unknown>
     if (typeof item.name !== 'string' || !item.name.trim()) continue
     const id = typeof item.id === 'string' ? item.id : item.agent === 'dsh' ? undefined : item.agent
-    if (typeof id !== 'string' || id.trim() === '' || id.length > 80 || seen.has(id)) continue
+    if (typeof id !== 'string' || id.trim() === '' || id.length > 120 || seen.has(id)) continue
     seen.add(id)
-    agents.push({ deviceId, id, name: item.name.trim().slice(0, 80) })
+    const managedSessionIds = Array.isArray(item.managedSessionIds)
+      ? item.managedSessionIds.filter((s): s is string => typeof s === 'string' && s.length > 0 && s.length <= 120).slice(0, 50)
+      : undefined
+    const excludedSessionIds = Array.isArray(item.excludedSessionIds)
+      ? item.excludedSessionIds.filter((s): s is string => typeof s === 'string' && s.length > 0 && s.length <= 120).slice(0, 100)
+      : undefined
+    let sessionWorkspaces: Record<string, string> | undefined
+    if (typeof item.sessionWorkspaces === 'object' && item.sessionWorkspaces !== null && !Array.isArray(item.sessionWorkspaces)) {
+      const map: Record<string, string> = {}
+      let count = 0
+      for (const [k, v] of Object.entries(item.sessionWorkspaces as Record<string, unknown>)) {
+        if (count >= 60) break
+        if (k && k.length <= 120 && typeof v === 'string' && v.trim()) { map[k] = v.trim().slice(0, 80); count++ }
+      }
+      if (count > 0) sessionWorkspaces = map
+    }
+    agents.push({
+      deviceId,
+      id,
+      name: item.name.trim().slice(0, 80),
+      ...(typeof item.agentId === 'string' && item.agentId ? { agentId: item.agentId.slice(0, 80) } : {}),
+      ...(item.isPrimary === true ? { isPrimary: true } : {}),
+      ...(typeof item.model === 'string' && item.model ? { model: item.model.slice(0, 120) } : {}),
+      ...(typeof item.permission === 'string' && item.permission ? { permission: item.permission.slice(0, 40) } : {}),
+      ...(typeof item.brief === 'string' && item.brief ? { brief: item.brief.slice(0, 500) } : {}),
+      ...(typeof item.directSessionId === 'string' && item.directSessionId ? { directSessionId: item.directSessionId.slice(0, 120) } : {}),
+      ...(typeof item.status === 'string' && item.status ? { status: item.status.slice(0, 32) } : {}),
+      ...(typeof item.managedCount === 'number' && Number.isFinite(item.managedCount) ? { managedCount: Math.max(0, Math.floor(item.managedCount)) } : {}),
+      ...(typeof item.managedRunningCount === 'number' && Number.isFinite(item.managedRunningCount) ? { managedRunningCount: Math.max(0, Math.floor(item.managedRunningCount)) } : {}),
+      ...(managedSessionIds ? { managedSessionIds } : {}),
+      ...(excludedSessionIds ? { excludedSessionIds } : {}),
+      ...(sessionWorkspaces ? { sessionWorkspaces } : {}),
+    })
   }
   return agents
 }

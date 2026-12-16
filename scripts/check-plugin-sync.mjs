@@ -10,6 +10,7 @@ const packedName = readdirSync(plugin).find((name) => name.endsWith('.tgz'))
 if (!packedName) throw new Error('plugin-build is missing its tgz')
 const pkg = JSON.parse(readFileSync(join(plugin, 'package.json'), 'utf8'))
 if (!pkg.dependencies?.uqr) throw new Error('plugin-build package.json is missing uqr')
+if (!pkg.dependencies?.['silk-wasm']) throw new Error('plugin-build package.json is missing silk-wasm')
 if (!packedName.includes(pkg.version)) throw new Error('tgz name does not include ' + pkg.version)
 
 const phone = readFileSync(join(plugin, 'lib/src/hub/phone.js'), 'utf8')

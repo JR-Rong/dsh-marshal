@@ -70,6 +70,43 @@ describe('native session adapter', () => {
     expect(() => native.createSessionBridge({ sessions: { binding() {}, retainAgentScope: () => ({ binding: { session: {} }, release }) } }, target, vi.fn())).toThrow('接口已变化')
     expect(release).toHaveBeenCalledOnce()
   })
+  it('forwards inline pasted/selected images through createSessionBridge and createDshSurface.prompt', async () => {
+    const session: any = { remote: {}, openState: 'idle', installWindow: vi.fn(), handleRunning() {}, handleBlank() {}, getSnapshot() {}, beginSubmission() {} }
+    const invoke = vi.fn(async () => ({ ok: true, status: 'accepted' }))
+    const ctx = { sessions: { binding() {}, retainAgentScope: () => ({ binding: { session }, release() {} }) } }
+    const bridge = native.createSessionBridge(ctx, target, invoke)
+    const res = await session.remote.session.prompt({
+      requestId: 'img-req',
+      content: [
+        { type: 'image', mediaType: 'image/png', name: 'diagram.png', data: 'aGVsbG8=' },
+        { type: 'text', text: '帮我看下这张架构图' },
+      ],
+    })
+    expect(res).toEqual({ ok: true, value: { accepted: true } })
+    expect(invoke).toHaveBeenCalledWith('prompt', {
+      text: '帮我看下这张架构图',
+      images: [{ mediaType: 'image/png', name: 'diagram.png', data: 'aGVsbG8=' }],
+      requestId: 'img-req',
+    })
+    bridge.dispose()
+
+    const controllerPrompt = vi.fn(async () => ({ accepted: true }))
+    const surface = createDshSurface({ list: async () => ({ items: [] }), prompt: controllerPrompt })
+    await surface.prompt({
+      sessionId: 's-1',
+      text: '看图说话',
+      requestId: 'r-img',
+      images: [{ mediaType: 'image/png', name: 'diagram.png', data: 'aGVsbG8=' }],
+    })
+    expect(controllerPrompt.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: 's-1',
+      requestId: 'r-img',
+      content: [
+        { type: 'text', text: '看图说话' },
+        { type: 'image', mediaType: 'image/png', name: 'diagram.png', data: 'aGVsbG8=' },
+      ],
+    })
+  })
 })
 
 describe('read-only history transport', () => {

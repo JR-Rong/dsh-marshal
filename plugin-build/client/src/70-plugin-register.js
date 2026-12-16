@@ -65,10 +65,24 @@
             try { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: tab })); } catch (error) { /* host without window */ }
           }, 60);
         };
+        const goAgentMemory = (agentId = '', layer = 'agent') => {
+          const target = { agentId: String(agentId || ''), layer };
+          mvCancelNative?.();
+          pendingMemoryTarget = target;
+          pendingTab = 'memory';
+          routes.set(null);
+          openPanel(PANEL);
+          try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          clearTimeout(tabTimer);
+          tabTimer = setTimeout(() => {
+            try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          }, 60);
+        };
         const openRoom = (kind, item) => {
           mvCancelNative?.();
           clearTimeout(tabTimer);
           pendingTab = null;
+          pendingMemoryTarget = null;
           const route = { kind, item };
           routes.set(route);
           openPanel(PANEL);
@@ -103,7 +117,10 @@
             h(MarshalErrorBoundary, { resetKey: kind === 'taskRooms' ? 'taskRooms-' + (item.taskId || 'archive') : key },
               h('div', { className: 'mv-room-fill' },
                 kind === 'taskRooms' ? h(MarshalTicketRoomView, { key, task: { id: item.taskId, title: item.title, taskRoom: item }, openBoard: () => goTab('tasks') })
-                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId, openSession: props.openSession,
+                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId ?? item.id, initialAgent: item,
+                    marshalContext: props.marshalContext, SessionProvider: props.SessionProvider, renderSlot: props.renderSlot,
+                    onStartVoice: props.mvStartVoice, openSession: props.openSession,
+                    onOpenMemory: id => goAgentMemory(id, 'agent'),
                     mvOpenDirect: props.mvOpenDirect, onOpenAgents: () => goTab('agents') })
                     : h(MarshalSidebarGroupRoom, { key, route, ownerSignal: routeLifetime.signal }))));
         };
@@ -156,7 +173,7 @@
               if (!document.getElementById('marshal-consolidated-rows')) {
                 const style = document.createElement('style');
                 style.id = 'marshal-consolidated-rows';
-                style.textContent = 'button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
+                style.textContent = 'nav>div:has([data-dsh-panel-entry="agents"]),nav>div:has([data-dsh-panel-entry="task-board"]),button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
                 document.head.appendChild(style);
                 track(() => style.remove(), lifetime);
               }
@@ -178,6 +195,10 @@
             mvCancelNative = () => {
               mvNavigationAttempt?.abort();
               runtime.drawer.set(null);
+            };
+            const canEmbedOfficialChat = () => {
+              const s = (desktopContext ?? nativeContext)?.sessions;
+              return typeof s?.retain === 'function' || typeof s?.retainAgentScope === 'function';
             };
             const canOpenNative = () => Boolean(openSessionRef.current || typeof service(ctx, 'uiWorkspace')?.openSession === 'function');
             const openNative = (agent, sessionId) => {
@@ -201,13 +222,21 @@
                 },
               });
             };
-            mvNativeDirect = agent => openNative({
-              ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
-              teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
-            });
+            mvNativeDirect = agent => {
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat()) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
+            };
             const openSidebarAgent = (agent, fromPrimary) => {
-              if (!canOpenNative() && !fromPrimary) { openRoom('direct', agent); return; }
-              return mvNativeDirect(agent);
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat() || (!canOpenNative() && !fromPrimary)) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
             };
             const navigation = {
               openAgent: agent => mvNativeDirect?.(agent),
@@ -299,7 +328,7 @@
               return h(React.Fragment, null, voice && h(MarshalVoiceCallOverlay, { voice,
                 guidanceRuntime: mvTasksTabRegistered || guidance ? runtime : undefined }),
                 guidance && h(mvSyncGuidanceModal, { runtime, data: guidance }),
-                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent }));
+                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent, onGoTab: goTab }));
             };
             const SessionAction = props => {
               const voice = useMvSnapshot(voiceLayer);

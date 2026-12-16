@@ -14,6 +14,7 @@ import { createHubSync } from "./sync.js";
 import { createAccountLogin } from "./account.js";
 import { accountOwnerForDevice, createHubMemorySync } from "./memory-sync.js";
 import { createPhoneHub } from "./phone.js";
+import { createHubVoiceRelay, VOICE_UPLINK_PATH } from "./voice-relay.js";
 import { deliverPush, noticeForEvent } from "./push-send.js";
 import { readFileSync } from 'node:fs';
 /** Shared Hub composition for the desktop host and the standalone cloud service. */
@@ -141,6 +142,12 @@ export function mountHub(webServer, config, logger) {
             },
         });
         disposers.push(() => socket.dispose());
+        const voiceRelay = createHubVoiceRelay({ deviceStore: install.store, logger });
+        disposers.push(() => voiceRelay.dispose());
+        if (typeof webServer.registerUpgrade === 'function') {
+            disposers.push(webServer.registerUpgrade({ path: VOICE_UPLINK_PATH, handler: voiceRelay.handleUpgrade }));
+        }
+        disposers.push(webServer.register({ kind: 'prefix', path: '/marshal/voice/', handler: voiceRelay.handleHttp }));
         for (const desktopEmbed of [false, true]) {
             disposers.push(registerMarshalRoutes({
                 webServer, registry, relay, sync, deviceStore: install.store, phone, inventories, ...(discussions === undefined ? {} : { discussions }), crossGroups, taskRooms, memorySync, desktopEmbed, requireToken: config.dashboardToken,

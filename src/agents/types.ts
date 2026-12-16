@@ -184,6 +184,14 @@ export interface OwnershipPort {
 export interface CreateSessionRequest {
   readonly requestId: string
   readonly cwd?: string
+  readonly rosterAgentId?: string
+  readonly forceNew?: boolean
+  readonly createAgent?: {
+    readonly name: string
+    readonly brief?: string
+    readonly model?: string
+    readonly permission?: 'read-only' | 'workspace-write' | 'danger-full-access'
+  }
 }
 
 /** fork 指向父会话；新会话获得独立身份，不是原会话接管。 */
@@ -196,6 +204,7 @@ export interface CreatedSession {
   readonly sessionId: string
   readonly runtimeEpoch: RuntimeEpoch
   readonly parentSessionId?: string
+  readonly rosterAgentId?: string
 }
 
 /**

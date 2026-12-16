@@ -84,10 +84,22 @@ function marshalNative() {
       if (typeof ctx.sessions?.retainAgentScope !== 'function') throw Error('当前 DSH 版本不支持原生会话适配');
       const id = 'marshal-view:' + encodeURIComponent(targetKey(target)) + ':' + crypto.randomUUID();
       if (ctx.sessions.binding(id)) throw Error('调度官会话仍在释放，请重试');
-      const reference = ctx.sessions.retainAgentScope(id);
-      const session = reference.binding.session;
+      const scopeRef = ctx.sessions.retainAgentScope(id);
+      const session = scopeRef.binding.session;
       if (!SUPPORTED_METHODS.every(name => typeof session[name] === 'function') || !('remote' in session) || !('openState' in session)) {
-        reference.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+        scopeRef.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+      }
+      let reference = scopeRef;
+      if (typeof ctx.sessions.retain === 'function') {
+        try {
+          const convRef = ctx.sessions.retain(id, { source: 'marshalBridge', facets: { conversation: true }, connection: false });
+          if (convRef?.binding?.session === session) {
+            scopeRef.release();
+            reference = convRef;
+          } else {
+            convRef?.release?.();
+          }
+        } catch { /* keep scopeRef on older DSH */ }
       }
       let frames = [], timer, closed = false, pending = false, allowed = true, unavailable = '';
       const publish = () => {
@@ -103,15 +115,26 @@ function marshalNative() {
         session: new Proxy({
           async prompt(request) {
             if (closed || pending || !allowed) return errorResult(unavailable || '会话不可用或正在发送');
-            if (!Array.isArray(request.content) || request.content.some(part => part.type !== 'text')) return errorResult('此会话目前支持文本输入');
+            if (!Array.isArray(request.content) || request.content.length === 0) return errorResult('消息内容不能为空');
+            if (request.content.some(part => part.type !== 'text' && part.type !== 'image')) return errorResult('远端跨设备桥接暂仅支持文本与图片，文件附件请在本机直连会话中发送');
+            if (request.content.some(part => part.type === 'image' && (typeof part.data !== 'string' || !part.data || typeof part.mediaType !== 'string' || !part.mediaType.startsWith('image/')))) {
+              return errorResult('图片附件数据不完整或格式不支持');
+            }
             pending = true;
             try {
-              const text = request.content.map(part => part.text).join('\n');
+              const text = request.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+              const images = request.content
+                .filter(part => part.type === 'image' && typeof part.data === 'string' && typeof part.mediaType === 'string')
+                .map(part => ({ mediaType: part.mediaType, data: part.data, ...(part.name ? { name: part.name } : {}) }));
               const insertion = frames.length;
-              const result = await invoke('prompt', { text, requestId: request.requestId });
+              const payloadArgs = images.length > 0
+                ? { text, images, requestId: request.requestId }
+                : { text, requestId: request.requestId };
+              const result = await invoke('prompt', payloadArgs);
               if (closed) return errorResult('会话已切换，请回原会话核对发送结果');
               if (!result?.ok || !['accepted', 'confirmed'].includes(result.status)) return errorResult(result?.code || '发送结果未确认，请查看调度官状态后再操作');
-              const frame = { kind: 'user.message', ts: Date.now(), payload: { itemId: request.requestId, rpcId: request.requestId, text } };
+              const echoText = [text, ...images.map(img => '[图片' + (img.name ? ': ' + img.name : '') + ']')].filter(Boolean).join('\n');
+              const frame = { kind: 'user.message', ts: Date.now(), payload: { itemId: request.requestId, rpcId: request.requestId, text: echoText } };
               frames.splice(insertion, 0, frame); onLocal(frame);
               publish();
               return { ok: true, value: { accepted: true } };
@@ -220,12 +243,13 @@ window.__ModuleLoader__.load({
     const { Setup, readSetup } = marshalSetup(React);
     const h = React.createElement;
     let pendingTab = null;
+    let pendingMemoryTarget = null;
     function isPseudoAgentWorkspace(ws) {
       if (!ws) return false;
       const title = String(ws.title || ws.name || '').trim();
       const path = String(ws.path || '').trim();
       if (title.startsWith('Agent · ')) return true;
-      if (path.includes('/.dsh-marshal/agents/Agent · ') || /\/Agent · [^/]+$/.test(path)) return true;
+      if (/[\\/]\.dsh-marshal[\\/]agents(?:[\\/]|$)/.test(path) || /\/Agent · [^/]+$/.test(path)) return true;
       return false;
     }
     function resolveNavTarget(raw) {
@@ -281,9 +305,14 @@ window.__ModuleLoader__.load({
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
       url.pathname += '/desktop'; return { url: url.href, accountLogin: data.accountLogin === true };
     }
-    function NativeBody({ renderFactorySlot }) {
-      return h('div', { className: 'marshal-native-conversation', style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, position: 'relative' } },
-        h('style', null, '.marshal-native-conversation button[aria-haspopup],.marshal-native-conversation button[aria-label^="访问模式"],.marshal-native-conversation button[aria-label^="计划模式"],.marshal-native-conversation button[aria-label*="分支"],.marshal-native-conversation button[aria-label="好的回答"],.marshal-native-conversation button[aria-label="有问题的回答"] { display:none }'),
+    function NativeBody({ renderFactorySlot, nativeSession, sessionId }) {
+      const isDirectNative = nativeSession === true
+        || (typeof sessionId === 'string' && sessionId.length > 0 && !sessionId.startsWith('marshal-view:'));
+      return h('div', {
+        className: 'marshal-native-conversation' + (isDirectNative ? ' marshal-native-conversation--direct' : ' marshal-native-conversation--bridge'),
+        style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, position: 'relative' },
+      },
+        !isDirectNative && h('style', null, '.marshal-native-conversation--bridge button[aria-haspopup]:not([aria-haspopup="listbox"]),.marshal-native-conversation--bridge button[aria-label^="访问模式"],.marshal-native-conversation--bridge button[aria-label^="计划模式"],.marshal-native-conversation--bridge button[aria-label*="分支"],.marshal-native-conversation--bridge button[aria-label="好的回答"],.marshal-native-conversation--bridge button[aria-label="有问题的回答"] { display:none }'),
         renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false }));
     }
 
@@ -365,6 +394,17 @@ window.__ModuleLoader__.load({
 .mv-memory-body{margin:0;white-space:pre-wrap;font-size:var(--mv-font);line-height:1.7;overflow-wrap:anywhere}
 .mv-memory-conflict{display:grid;gap:var(--mv-sm);padding:var(--mv-sm);border-radius:var(--mv-radius);background:color-mix(in srgb,#d08a2a 12%,var(--dsw-alias-marshal-surface));border:1px solid color-mix(in srgb,#d08a2a 38%,transparent)}
 .mv-memory-conflict p{margin:0;font-size:var(--mv-font-small)}
+.mv-memory-list{flex:none;display:flex;flex-direction:column;width:min(268px,34%);min-height:0;box-sizing:border-box;overflow:hidden;border:1px solid var(--dsw-alias-marshal-border);border-radius:var(--mv-radius);background:var(--dsw-alias-marshal-surface)}
+.mv-memory-list-head{display:flex;align-items:center;justify-content:space-between;gap:var(--mv-xs);padding:var(--mv-sm) var(--mv-md);border-block-end:1px solid var(--dsw-alias-marshal-border);font-size:var(--mv-font-small);color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
+.mv-memory-list-body{flex:1;min-height:0;overflow:auto;padding:var(--mv-xs);display:flex;flex-direction:column;gap:2px}
+.mv-memory-row{display:grid;gap:3px;width:100%;box-sizing:border-box;text-align:left;font:inherit;color:inherit;cursor:pointer;padding:7px var(--mv-sm);border-radius:calc(var(--mv-radius) - 4px);border:1px solid transparent;background:transparent;transition:background .12s,border-color .12s}
+.mv-memory-row:hover{background:var(--dsw-alias-marshal-hover)}
+.mv-memory-row[data-active="true"]{background:var(--dsw-alias-marshal-tint);border-color:color-mix(in srgb,var(--dsw-alias-marshal-accent) 45%,transparent)}
+.mv-memory-row-title{font-size:var(--mv-font-small);font-weight:var(--mv-weight);line-height:1.38;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.mv-memory-row-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
+.mv-memory-canvas-shell{flex:1;min-width:0;min-height:0;position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-marshal-border)}
+.mv-memory-hud{position:absolute;inset-block-start:10px;inset-inline:10px;display:flex;align-items:center;justify-content:space-between;gap:var(--mv-sm);flex-wrap:wrap;pointer-events:none;z-index:2}
+.mv-memory-hud-bar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;pointer-events:auto;padding:4px 6px;border-radius:10px;background:color-mix(in srgb,var(--dsw-alias-marshal-surface) 88%,transparent);backdrop-filter:blur(8px);border:1px solid var(--dsw-alias-marshal-border);box-shadow:0 2px 8px #0001}
 .mv-stack,.mv-sections,.mv-agent-card{display:grid;gap:var(--mv-sm);min-width:0}
 .mv-sections{padding:var(--mv-sm) var(--mv-md)}
 .mv-session-actions{flex:1;min-width:0}.mv-native-session{display:flex;align-items:center;gap:var(--mv-xs);min-width:0}
@@ -409,6 +449,14 @@ window.__ModuleLoader__.load({
 .mv-voice-ptt{width:100%;justify-content:center;font-weight:var(--mv-weight)}
 .mv-voice-ptt[aria-pressed="true"]{background:var(--dsw-alias-marshal-tint);border-color:var(--dsw-alias-marshal-accent);color:var(--dsw-alias-marshal-accent)}
 .mv-voice-banner{padding:var(--mv-xs) var(--mv-sm);border-radius:var(--mv-sm);background:var(--dsw-alias-marshal-layer);border:1px solid var(--dsw-alias-marshal-border);display:flex;align-items:center;justify-content:space-between;gap:var(--mv-sm);font-size:var(--mv-font-small)}
+.mv-voice-task-bar{display:grid;gap:2px;padding:var(--mv-xs) var(--mv-sm);border-radius:var(--mv-sm);background:var(--dsw-alias-marshal-layer);border:1px solid var(--dsw-alias-marshal-border);border-inline-start:3px solid var(--dsw-alias-marshal-accent);font-size:var(--mv-font-small)}
+.mv-voice-task-bar[data-status="completed"]{border-inline-start-color:var(--dsw-alias-marshal-success)}
+.mv-voice-task-bar[data-status="failed"]{border-inline-start-color:var(--dsw-alias-marshal-danger)}
+.mv-voice-task-dot{flex:none;width:8px;height:8px;border-radius:var(--mv-pill);background:var(--dsw-alias-marshal-accent)}
+.mv-voice-task-bar[data-status="running"] .mv-voice-task-dot{animation:mv-breath var(--mv-breath) ease-in-out infinite}
+.mv-voice-task-bar[data-status="completed"] .mv-voice-task-dot{background:var(--dsw-alias-marshal-success)}
+.mv-voice-task-bar[data-status="failed"] .mv-voice-task-dot{background:var(--dsw-alias-marshal-danger)}
+.mv-voice-task-desc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mv-field,.mv-transcript{box-sizing:border-box;width:100%;padding:var(--mv-sm);border-radius:var(--mv-radius);border:1px solid var(--dsw-alias-marshal-border);background:var(--dsw-alias-marshal-layer);color:inherit;font:inherit}
 .mv-field{resize:vertical}.mv-transcript{max-height:calc(5 * var(--mv-xl));overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
 .mv-actions{flex-wrap:wrap}.mv-drawer{max-width:var(--mv-float-width);height:100%}.mv-dialog{max-width:var(--mv-float-width)}
@@ -514,6 +562,8 @@ window.__ModuleLoader__.load({
       send: 'm22 2-7 20-4-9-9-4 20-7ZM22 2 11 13',
       back: 'm10 5-7 7 7 7M3 12h18',
       refresh: 'M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-1l3 4M4 14l3 4a7 7 0 0 0 11-1',
+      plus: 'M12 5v14M5 12h14',
+      external: 'M14 4h6v6M20 4l-9 9M10 6H5v13h13v-5',
     };
     function MvIcon({ name, className = '', size = 16 }) {
       return h('svg', { className: 'mv-svg ' + className, width: size, height: size, viewBox: '0 0 24 24',
@@ -621,13 +671,18 @@ window.__ModuleLoader__.load({
         const incidentCount = summary?.items
           ? affected.size : Math.max(0, (summary?.totalCount ?? 0) - (summary?.countsByKind?.['memory-proposal'] ?? 0));
         // Team display order is editable; the fixed primary follows member creation time.
-        const directory = new Map((overview?.agents?.items ?? []).map(agent => [agent.agentKey, agent]));
-        const agents = (library?.teams ?? []).filter(isAgentTeam).flatMap(team => (team.members ?? []).flatMap(member => {
+        const overviewAgents = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const directory = new Map(overviewAgents.map(agent => [agent.agentKey, agent]));
+        const libraryAgents = (library?.teams ?? []).filter(isAgentTeam).flatMap(team => (team.members ?? []).flatMap(member => {
           const agent = directory.get(`${overview?.host?.deviceId}/${team.id}/${member.id}`);
           return agent ? [{ ...agent, model: member.model, name: member.name || agent.name,
             createdAt: member.createdAt ?? team.createdAt }] : [];
-        })).sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity));
-        merge('core', results.some(result => result.status === 'rejected'), previous => ({
+        }));
+        const agents = (libraryAgents.length > 0 ? libraryAgents : overviewAgents.filter(agent => agent.resident !== false))
+          .sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity));
+        const coreIncomplete = results[0].status === 'rejected' || results[1].status === 'rejected'
+          || (results[2].status === 'rejected' && overviewAgents.length === 0);
+        merge('core', coreIncomplete, previous => ({
           loading: false,
           count: incidentCount + memory, agents,
           rooms: markRooms(previous.rooms),
@@ -681,7 +736,8 @@ window.__ModuleLoader__.load({
         count > 0 && h('span', { className: 'mv-badge' }, count > 99 ? '99+' : count));
     }
     function MarshalSessionActionHoc({ wide, children, sidebar, voice, onOpenAgentDirect, voiceAvailable }) {
-      const agent = useMvSnapshot(sidebar).agents[0];
+      const snapAgents = useMvSnapshot(sidebar).agents;
+      const agent = snapAgents.find(row => row.isPrimary) ?? snapAgents[0];
       const call = useMvSnapshot(voice);
       const compact = wide === false;
       const [direct, setDirect] = React.useState(null);
@@ -711,7 +767,9 @@ window.__ModuleLoader__.load({
                     h(MvIcon, { name: 'dot', size: 12 })),
                   h('strong', { className: 'mv-truncate', title: agent.name }, agent.name),
                   h('span', { className: 'mv-muted' }, '主智能体')),
-                h('span', { className: 'mv-model mv-truncate', title: agent.model }, agent.model || '默认模型'))),
+                h('span', { className: 'mv-model mv-truncate', title: agent.model },
+                  [agent.managedRunningCount > 0 ? agent.managedRunningCount + ' 运行中' : (agent.managedCount > 0 ? '统管 ' + agent.managedCount + ' 会话' : ''),
+                    agent.model || '默认模型'].filter(Boolean).join(' · ')))),
             voiceAvailable && h(MvButton, { icon: 'phone', label: '语音通话 · ' + agent.name, iconOnly: true,
               onClick: () => { if (call.status === 'idle') void voice.start(agent); else voice.setExpanded(true); } })),
           directState?.message && h('div', { className: 'mv-danger', role: 'status' }, directState.message)),
@@ -724,7 +782,7 @@ window.__ModuleLoader__.load({
     function readMvFold() {
       try { return JSON.parse(window.localStorage?.getItem(mvFoldKey)) ?? {}; } catch { return {}; }
     }
-    function MarshalSidebarSections({ sidebar, openRoom, onOpenAgentDirect }) {
+    function MarshalSidebarSections({ sidebar, openRoom, onOpenAgentDirect, onGoTab }) {
       const { rooms, groups, agents, loading, incomplete } = useMvSnapshot(sidebar);
       const [folded, setFolded] = React.useState(readMvFold);
       const [directError, setDirectError] = React.useState('');
@@ -739,15 +797,17 @@ window.__ModuleLoader__.load({
         try { window.localStorage?.setItem(mvFoldKey, JSON.stringify(next)); } catch {}
       };
       const sections = [
-        ['taskRooms', '工单群', 'room', rooms, room => openRoom('taskRooms', room)],
-        ['groups', '群聊', 'chat', groups, group => openRoom(group.kind, group)],
-        ['agents', '智能体', 'agent', agents, openDirect],
+        ['agents', '智能体', 'agent', agents, openDirect, onGoTab ? { label: '管理或新建智能体', tab: 'agents' } : null],
+        ['groups', '群聊', 'chat', groups, group => openRoom(group.kind, group), onGoTab ? { label: '发起多智能体群聊', tab: 'groups' } : null],
+        ['taskRooms', '工单群', 'room', rooms, room => openRoom('taskRooms', room), onGoTab ? { label: '查看工单看板', tab: 'tasks' } : null],
       ];
       return h('nav', { className: 'mv-scope mv-sections', 'aria-label': '调度官会话快捷入口' },
-        ...sections.map(([key, label, icon, rows, open]) => h('section', { key },
-          h('button', { className: 'mv-row mv-section-label', type: 'button', 'aria-expanded': !folded[key],
-            'aria-controls': 'mv-sidebar-' + key, onClick: () => toggle(key) },
-            h(MvIcon, { name: folded[key] ? 'chevron' : 'down' }), label, h('span', { className: 'mv-muted' }, rows.length)),
+        ...sections.map(([key, label, icon, rows, open, quick]) => h('section', { key },
+          h('div', { className: 'mv-line', style: { display: 'flex', alignItems: 'center' } },
+            h('button', { className: 'mv-row mv-section-label', style: { flex: 1 }, type: 'button', 'aria-expanded': !folded[key],
+              'aria-controls': 'mv-sidebar-' + key, onClick: () => toggle(key) },
+              h(MvIcon, { name: folded[key] ? 'chevron' : 'down' }), label, h('span', { className: 'mv-muted' }, rows.length)),
+            quick && h(MvButton, { icon: 'plus', label: quick.label, iconOnly: true, onClick: () => onGoTab(quick.tab) })),
           h('ul', { id: 'mv-sidebar-' + key, className: 'mv-row-list', hidden: Boolean(folded[key]) },
             rows.length === 0 ? h('li', { className: 'mv-muted' }, loading ? '正在读取…' : incomplete ? '暂无可显示的内容' : '暂无' + label)
               : rows.map(row => h('li', { key: row.agentKey ?? (row.kind ?? key) + ':' + row.id },
@@ -900,42 +960,147 @@ window.__ModuleLoader__.load({
           h('textarea', { className: 'mv-field', rows: 2, 'aria-label': '群聊消息', value: text, onChange: event => setText(event.target.value) }),
           h('div', null, h(MvButton, { icon: 'send', label: busy ? '正在发送…' : '发送消息', type: 'submit', disabled: !group || !text.trim() || busy }))));
     }
-    function MemoryGalaxy({ graph, selectedId, onSelect, paused }) {
+    function MemoryGalaxy({ graph, selectedId, onSelect, paused, viewMode = '3d', focusKind = '', controlRef, onZoomChange }) {
       const canvasRef = React.useRef(null);
       const pausedRef = React.useRef(paused);
       pausedRef.current = paused;
-      const cameraRef = React.useRef({ yaw: 0.35, pitch: -0.16, zoom: 1 });
+      const cameraRef = React.useRef({ yaw: 0.35, pitch: -0.16, zoom: 1, panX: 0, panY: 0 });
       const selectRef = React.useRef(onSelect);
       selectRef.current = onSelect;
       const selectedRef = React.useRef(selectedId);
       selectedRef.current = selectedId;
+      const modeRef = React.useRef(viewMode);
+      modeRef.current = viewMode;
+      const focusKindRef = React.useRef(focusKind);
+      focusKindRef.current = focusKind;
+      const zoomCbRef = React.useRef(onZoomChange);
+      zoomCbRef.current = onZoomChange;
       const kinds = ['profile', 'decision', 'fact', 'episode', 'handoff', 'scene'];
       const layout = React.useMemo(() => {
-        const domains = new Set((graph.nodes || []).map(node => node.scope));
+        const rawNodes = (graph.nodes || []).slice(0, 420);
+        const domains = new Set(rawNodes.map(node => node.scope));
         const hash = value => {
-          let h = 2166136261;
-          for (const character of value) h = Math.imul(h ^ character.codePointAt(0), 16777619);
-          return h >>> 0;
+          let hVal = 2166136261;
+          for (const character of value) hVal = Math.imul(hVal ^ character.codePointAt(0), 16777619);
+          return hVal >>> 0;
         };
-        const nodes = (graph.nodes || []).slice(0, 420).map((node, index) => {
-          const seed = hash(String(node.id ?? index));
-          const domain = ({ global: 0, workspace: 1, agent: 2 })[node.scope] ?? 0;
-          const orbit = Math.max(0, kinds.indexOf(node.kind)) * Math.PI / 3;
-          const angle = seed / 0x100000000 * Math.PI * 2;
-          const radius = 12 + (hash('radius:' + seed) % 1000) / 1000 * 42;
-          return { ...node,
-            x: (domains.size > 1 ? (domain - 1) * 160 : 0) + Math.cos(orbit) * 78 + Math.cos(angle) * radius,
-            y: Math.sin(orbit) * 78 + Math.sin(angle) * radius,
-            z: (hash('depth:' + seed) % 1000) / 1000 * 140 - 70,
-          };
-        });
-        const ids = new Set(nodes.map(node => node.id));
+        if (rawNodes.length === 0) {
+          return { nodes: [], edges: [], neighbors: new Map(), labelIds: new Set(), pinnedCount: 0, spanX: 360, spanY: 260, span3d: 260 };
+        }
+        if (rawNodes.length === 1) {
+          const only = { ...rawNodes[0], x2d: 0, y2d: 0, x: 0, y: 0, z: 0 };
+          return { nodes: [only], edges: [], neighbors: new Map(), labelIds: new Set([only.id]), pinnedCount: only.pinned ? 1 : 0, spanX: 360, spanY: 260, span3d: 260 };
+        }
+        const groupOrder = ['global', 'workspace', 'agent'];
+        const buckets = new Map();
+        for (const node of rawNodes) {
+          const dIdx = Math.max(0, groupOrder.indexOf(node.scope));
+          const kIdx = kinds.includes(node.kind) ? kinds.indexOf(node.kind) : kinds.length;
+          const key = (domains.size > 1 ? dIdx + ':' : '') + kIdx;
+          if (!buckets.has(key)) buckets.set(key, []);
+          buckets.get(key).push(node);
+        }
+        const sortedKeys = [...buckets.keys()].sort();
+        const total = rawNodes.length;
+        const golden = 2.399963229728653;
+        const placed = [];
+        let cursorAngle = -Math.PI / 2;
+        for (const key of sortedKeys) {
+          const group = buckets.get(key).slice().sort((a, b) =>
+            (Number(b.pinned) - Number(a.pinned)) || ((Number(b.importance) || 0) - (Number(a.importance) || 0)) || String(a.id).localeCompare(String(b.id)));
+          const span = (group.length / total) * Math.PI * 2;
+          const singleGroup = sortedKeys.length === 1;
+          const pad = singleGroup ? 0 : Math.min(0.16, span * 0.12);
+          for (let k = 0; k < group.length; k++) {
+            const node = group[k];
+            const seed = hash(String(node.id ?? k));
+            let theta, r;
+            if (singleGroup) {
+              theta = k * golden + ((seed % 1000) / 1000) * 0.08;
+              r = 92 * Math.sqrt(k + 0.7);
+            } else {
+              const u = ((k * 0.618033988749895) + ((seed % 997) / 997) * 0.14) % 1;
+              theta = cursorAngle + pad * 0.5 + u * Math.max(0.06, span - pad);
+              r = 58 + 90 * Math.sqrt((k + 0.6) * (Math.PI * 2 / Math.max(0.45, span))) * 0.56;
+            }
+            placed.push({
+              ...node,
+              _seed: seed,
+              x2d: Math.cos(theta) * r * 1.36,
+              y2d: Math.sin(theta) * r * 0.92,
+            });
+          }
+          cursorAngle += span;
+        }
+        const byId = new Map(placed.map((n, i) => [n.id, i]));
+        const ids = new Set(placed.map(n => n.id));
         const edges = (graph.edges || []).filter(edge => ids.has(edge.source) && ids.has(edge.target) && edge.source !== edge.target).slice(0, 1400);
-        // Keep a few landmark titles readable without labelling every node.
+        const neighbors = new Map();
+        for (const edge of edges) {
+          if (!neighbors.has(edge.source)) neighbors.set(edge.source, new Set());
+          if (!neighbors.has(edge.target)) neighbors.set(edge.target, new Set());
+          neighbors.get(edge.source).add(edge.target);
+          neighbors.get(edge.target).add(edge.source);
+        }
+        const edgePairs = edges.map(e => [byId.get(e.source), byId.get(e.target)]).filter(p => p[0] !== undefined && p[1] !== undefined);
+        const minRx = 152, minRy = 86;
+        for (let iter = 0; iter < 26; iter++) {
+          for (let eIdx = 0; eIdx < edgePairs.length; eIdx++) {
+            const a = placed[edgePairs[eIdx][0]], b = placed[edgePairs[eIdx][1]];
+            const dx = b.x2d - a.x2d, dy = b.y2d - a.y2d;
+            const dist = Math.hypot(dx, dy) || 1;
+            if (dist > 170) {
+              const pull = (dist - 170) * 0.024 / dist;
+              a.x2d += dx * pull; a.y2d += dy * pull;
+              b.x2d -= dx * pull; b.y2d -= dy * pull;
+            }
+          }
+          for (let i = 0; i < placed.length; i++) {
+            const a = placed[i];
+            for (let j = i + 1; j < placed.length; j++) {
+              const b = placed[j];
+              let dx = b.x2d - a.x2d, dy = b.y2d - a.y2d;
+              if (dx === 0 && dy === 0) { dx = 0.5; dy = ((i + j) % 2 ? 0.5 : -0.5); }
+              const nx = dx / minRx, ny = dy / minRy;
+              const norm = Math.hypot(nx, ny) || 0.001;
+              if (norm < 1) {
+                const push = (1 - norm) * 0.44 / norm;
+                const px = nx * minRx * push, py = ny * minRy * push;
+                a.x2d -= px; a.y2d -= py;
+                b.x2d += px; b.y2d += py;
+              } else if (norm < 1.45) {
+                const soft = (1.45 - norm) * 0.04 / norm;
+                const px = nx * minRx * soft, py = ny * minRy * soft;
+                a.x2d -= px; a.y2d -= py;
+                b.y2d += py; b.x2d += px;
+              }
+            }
+          }
+        }
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, pinnedCount = 0;
+        for (const n of placed) {
+          if (n.x2d < minX) minX = n.x2d;
+          if (n.x2d > maxX) maxX = n.x2d;
+          if (n.y2d < minY) minY = n.y2d;
+          if (n.y2d > maxY) maxY = n.y2d;
+          if (n.pinned) pinnedCount++;
+        }
+        const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+        const spanX = Math.max(360, (maxX - minX) + 180);
+        const spanY = Math.max(260, (maxY - minY) + 120);
+        const zSpread = Math.min(260, Math.max(110, Math.sqrt(placed.length) * 22));
+        const nodes = placed.map(n => {
+          const x2d = n.x2d - cx;
+          const y2d = n.y2d - cy;
+          const z = ((hash('depth:' + n._seed) % 1000) / 1000 - 0.5) * zSpread;
+          const { _seed, ...rest } = n;
+          return { ...rest, x2d, y2d, x: x2d * 0.58, y: y2d * 0.68, z };
+        });
+        const span3d = Math.max(280, Math.hypot(spanX * 0.58, spanY * 0.68) * 0.62);
         const labelIds = new Set([...nodes]
           .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (Number(b.importance) || 0) - (Number(a.importance) || 0))
-          .slice(0, nodes.length > 40 ? 5 : 8).map(node => node.id));
-        return { nodes, edges, labelIds };
+          .slice(0, nodes.length > 40 ? 18 : 24).map(node => node.id));
+        return { nodes, edges, neighbors, labelIds, pinnedCount, spanX, spanY, span3d };
       }, [graph]);
       const layoutRef = React.useRef(layout);
       layoutRef.current = layout;
@@ -956,7 +1121,23 @@ window.__ModuleLoader__.load({
         if (!ctx) return undefined;
         let raf = null;
         let disposed = false;
-        const toScreen = (node, width, height) => {
+        const fit2dScale = (w, h) => {
+          const cur = layoutRef.current;
+          return Math.max(0.12, Math.min((w - 136) / (cur.spanX || 360), (h - 92) / (cur.spanY || 260), 1.3));
+        };
+        const toScreen = (node, w, h) => {
+          if (modeRef.current === '2d') {
+            const fit = fit2dScale(w, h);
+            const ws = fit * camera.zoom;
+            const dotScale = Math.min(1.38, Math.max(0.64, Math.pow(camera.zoom, 0.32) * 0.86));
+            return {
+              x: w / 2 + (camera.panX || 0) + (node.x2d || 0) * ws,
+              y: h / 2 + (camera.panY || 0) + (node.y2d || 0) * ws,
+              scale: dotScale,
+              depth: 0,
+            };
+          }
+          const cur = layoutRef.current;
           const cy = Math.cos(rotY), sy = Math.sin(rotY);
           const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
           let x = node.x * cy - node.z * sy;
@@ -964,11 +1145,22 @@ window.__ModuleLoader__.load({
           let y = node.y * cp - z * sp;
           z = node.y * sp + z * cp;
           const focal = 900;
-          const scale = focal / (focal + z) * camera.zoom * Math.min(1.2, width / 560, height / 340);
-          return { x: width / 2 + x * scale, y: height / 2 + y * scale, scale, depth: z };
+          const denomX = Math.max(560, (cur.span3d || 260) * 1.35);
+          const denomY = Math.max(340, (cur.span3d || 260) * 0.95);
+          const scale = focal / (focal + z) * camera.zoom * Math.min(1.2, w / denomX, h / denomY);
+          return { x: w / 2 + x * scale, y: h / 2 + y * scale, scale, depth: z };
+        };
+        const estimateWidth = (str, bold) => {
+          if (typeof ctx.measureText === 'function') {
+            try { return ctx.measureText(str).width; } catch {}
+          }
+          let w = 0;
+          for (const ch of str) w += ch.codePointAt(0) > 255 ? 11.5 : 6.6;
+          return bold ? w * 1.06 : w;
         };
         const draw = () => {
-          if (disposed) return;
+          if (disposed) return false;
+          const is2d = modeRef.current === '2d';
           const dpr = Math.min(2, window.devicePixelRatio || 1);
           width = canvas.clientWidth || 600; height = canvas.clientHeight || 480;
           if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
@@ -978,83 +1170,189 @@ window.__ModuleLoader__.load({
           ctx.clearRect(0, 0, width, height);
           const theme = window.getComputedStyle(canvas);
           const ink = theme.color;
-          const colors = tokens.map((token, index) => theme.getPropertyValue('--dsw-alias-' + token).trim() || 'hsl(' + fallbackHues[index] + ' 48% 48%)');
-          // A very soft vignette keeps the canvas from reading as a flat empty box.
+          const surfaceBg = theme.getPropertyValue('--dsw-alias-marshal-surface').trim();
+          const colors = tokens.map((token, index) => theme.getPropertyValue('--dsw-alias-' + token).trim() || 'hsl(' + fallbackHues[index] + ' 56% 50%)');
           if (typeof ctx.createRadialGradient === 'function' && typeof ctx.fillRect === 'function') {
             try {
               const vignette = ctx.createRadialGradient(width / 2, height * 0.46, Math.min(width, height) * 0.12,
                 width / 2, height / 2, Math.max(width, height) * 0.72);
               vignette.addColorStop(0, ink);
               vignette.addColorStop(1, 'transparent');
-              ctx.globalAlpha = 0.06; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
+              ctx.globalAlpha = is2d ? 0.035 : 0.06; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
             } catch { /* A host colour the canvas cannot parse simply skips the wash. */ }
           }
-          ctx.globalAlpha = 0.16; ctx.fillStyle = ink;
-          for (const star of stars) {
-            ctx.beginPath(); ctx.arc(star.x * width, star.y * height, star.r, 0, Math.PI * 2); ctx.fill();
+          if (is2d && typeof ctx.fillRect === 'function') {
+            const step = Math.max(28, Math.min(72, Math.round(38 * Math.pow(camera.zoom, 0.35))));
+            const ox = (((width / 2 + (camera.panX || 0)) % step) + step) % step;
+            const oy = (((height / 2 + (camera.panY || 0)) % step) + step) % step;
+            ctx.globalAlpha = 0.09; ctx.fillStyle = ink;
+            for (let gx = ox; gx < width; gx += step) {
+              for (let gy = oy; gy < height; gy += step) ctx.fillRect(gx, gy, 1.3, 1.3);
+            }
+          } else {
+            ctx.globalAlpha = 0.16; ctx.fillStyle = ink;
+            for (const star of stars) {
+              ctx.beginPath(); ctx.arc(star.x * width, star.y * height, star.r, 0, Math.PI * 2); ctx.fill();
+            }
           }
-          const { nodes, edges, labelIds } = layoutRef.current;
+          const { nodes, edges, neighbors, labelIds, pinnedCount } = layoutRef.current;
           if (!dragging && hover !== undefined && !nodes.some(node => node.id === hover)) {
             hover = undefined;
             canvas.style.cursor = 'grab';
           }
-          const target = hover !== undefined || dragging ? 0 : 1;
-          drift += (target - drift) * 0.09;
-          if (Math.abs(drift - target) < 0.001) drift = target;
-          if (!pausedRef.current) {
-            if (drift === 1) rotY += 0.00028;
-            else rotY += 0.00028 * drift;
-          }
-          camera.yaw = rotY;
-          const projected = nodes.map(node => ({ node, ...toScreen(node, width, height) })).sort((a, b) => b.depth - a.depth);
-          const points = new Map(projected.map(entry => [entry.node.id, entry]));
-          ctx.lineWidth = 0.7;
-          for (const edge of edges) {
-            const a = points.get(edge.source), b = points.get(edge.target);
-            if (!a || !b) continue;
-            const depth = Math.max(0.12, Math.min(1, 1 - (a.depth + 350) / 900));
-            ctx.globalAlpha = 0.05 + depth * 0.12;
-            ctx.strokeStyle = ink;
-            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+          if (!is2d) {
+            const target = hover !== undefined || dragging ? 0 : 1;
+            drift += (target - drift) * 0.09;
+            if (Math.abs(drift - target) < 0.001) drift = target;
+            if (!pausedRef.current) {
+              if (drift === 1) rotY += 0.00028;
+              else rotY += 0.00028 * drift;
+            }
+            camera.yaw = rotY;
           }
           const focusId = hover ?? selectedRef.current;
+          const focusNeighbors = focusId && neighbors ? neighbors.get(focusId) : undefined;
+          const kindFilter = focusKindRef.current;
+          const projected = nodes.map(node => ({ node, ...toScreen(node, width, height) }));
+          if (!is2d) projected.sort((a, b) => b.depth - a.depth);
+          const points = new Map(projected.map(entry => [entry.node.id, entry]));
+          if (typeof ctx.moveTo === 'function' && typeof ctx.stroke === 'function') {
+            const dense = edges.length > 90;
+            for (const edge of edges) {
+              const a = points.get(edge.source), b = points.get(edge.target);
+              if (!a || !b) continue;
+              const isFocusEdge = focusId !== undefined && focusId !== null && (edge.source === focusId || edge.target === focusId);
+              if (is2d) {
+                ctx.lineWidth = isFocusEdge ? 1.6 : 0.8;
+                ctx.globalAlpha = isFocusEdge ? 0.58 : (focusId ? 0.035 : (dense ? 0.065 : 0.14));
+              } else {
+                const depth = Math.max(0.12, Math.min(1, 1 - (a.depth + 350) / 900));
+                ctx.lineWidth = isFocusEdge ? 1.4 : 0.7;
+                ctx.globalAlpha = isFocusEdge ? 0.55 : (0.04 + depth * 0.1);
+              }
+              ctx.strokeStyle = isFocusEdge ? (colors[1] || ink) : ink;
+              ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+            }
+          }
+          const sparsePinned = (pinnedCount || 0) <= 12;
+          const entryRadii = new Map();
           for (const entry of projected) {
             const node = entry.node;
-            const base = 3.2 + Math.sqrt(Math.max(0.01, (Number(node.importance) || 0))) * 8 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 1.6;
-            const radius = Math.max(2, base * entry.scale);
-            const clarityAlpha = node.clarity === 'fuzzy' ? 0.5 : node.clarity === 'trace' ? 0.28 : node.clarity === 'clear' ? 0.85 : 1;
-            const alpha = Math.max(0.12, Math.min(1, 1 - (entry.depth + 350) / 900)) * clarityAlpha;
-            const color = colors[kinds.indexOf(node.kind)] || ink;
+            const base = is2d
+              ? (4.2 + Math.sqrt(Math.max(0.05, Number(node.importance) || 0.5)) * 4.6 + Math.min(2.4, Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 0.9))
+              : (3.2 + Math.sqrt(Math.max(0.01, Number(node.importance) || 0)) * 8 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 1.6);
+            const radius = Math.max(is2d ? 3.8 : 2, base * entry.scale);
+            entryRadii.set(node.id, radius);
+            const clarityAlpha = node.clarity === 'fuzzy' ? 0.55 : node.clarity === 'trace' ? 0.34 : node.clarity === 'clear' ? 0.88 : 1;
+            let alpha = is2d ? clarityAlpha : Math.max(0.14, Math.min(1, 1 - (entry.depth + 350) / 900)) * clarityAlpha;
             const active = focusId === node.id;
-            // Landmarks and the focused node glow; the rest stay flat so a dense
-            // workspace graph never turns into a bloom storm.
-            if ((active || node.pinned || labelIds.has(node.id)) && typeof ctx.createRadialGradient === 'function' && radius > 3) {
+            const isNeighbor = Boolean(focusNeighbors?.has(node.id));
+            if (kindFilter && node.kind !== kindFilter && !active) alpha *= 0.2;
+            else if (focusId && !active && !isNeighbor) alpha *= is2d ? 0.48 : 0.6;
+            const color = colors[kinds.indexOf(node.kind)] || ink;
+            if ((active || isNeighbor || (sparsePinned && node.pinned)) && typeof ctx.createRadialGradient === 'function' && radius > 3) {
               try {
-                const halo = ctx.createRadialGradient(entry.x, entry.y, radius * 0.6, entry.x, entry.y, radius * 3.4);
+                const haloR = active ? radius * 3.2 : radius * 2.3;
+                const halo = ctx.createRadialGradient(entry.x, entry.y, radius * 0.5, entry.x, entry.y, haloR);
                 halo.addColorStop(0, color);
                 halo.addColorStop(1, 'transparent');
-                ctx.globalAlpha = Math.min(0.42, alpha * 0.5); ctx.fillStyle = halo;
-                ctx.beginPath(); ctx.arc(entry.x, entry.y, radius * 3.4, 0, Math.PI * 2); ctx.fill();
+                ctx.globalAlpha = Math.min(0.45, alpha * (active ? 0.55 : 0.34)); ctx.fillStyle = halo;
+                ctx.beginPath(); ctx.arc(entry.x, entry.y, haloR, 0, Math.PI * 2); ctx.fill();
               } catch { /* Unparsable host colour: fall back to the solid node. */ }
             }
-            if (selectedRef.current === node.id || node.pinned) {
-              ctx.globalAlpha = 0.85; ctx.strokeStyle = ink; ctx.lineWidth = 1.2;
-              ctx.beginPath(); ctx.arc(entry.x, entry.y, radius + 4, 0, Math.PI * 2); ctx.stroke();
+            if ((selectedRef.current === node.id || active || (sparsePinned && node.pinned)) && typeof ctx.stroke === 'function') {
+              ctx.globalAlpha = active ? 0.95 : 0.8; ctx.strokeStyle = ink; ctx.lineWidth = active ? 1.8 : 1.2;
+              ctx.beginPath(); ctx.arc(entry.x, entry.y, radius + 3.5, 0, Math.PI * 2); ctx.stroke();
             }
             ctx.globalAlpha = alpha; ctx.fillStyle = color;
             ctx.beginPath(); ctx.arc(entry.x, entry.y, radius, 0, Math.PI * 2); ctx.fill();
-            if (active || labelIds.has(node.id)) {
-              const label = String(node.title || '').slice(0, 42);
-              if (label) {
-                ctx.globalAlpha = active ? 1 : Math.min(0.72, alpha + 0.18);
-                ctx.fillStyle = ink; ctx.font = active ? '600 12px sans-serif' : '11px sans-serif';
-                ctx.fillText(label, entry.x + radius + 7, entry.y + 4);
-              }
+          }
+          const boxes = [];
+          if (focusId) {
+            const fp = points.get(focusId);
+            if (fp) {
+              const fr = (entryRadii.get(focusId) || 6) + 3;
+              boxes.push({ owner: focusId, x0: fp.x - fr, y0: fp.y - fr, x1: fp.x + fr, y1: fp.y + fr });
             }
           }
-          ctx.globalAlpha = 1;
+          const candidates = projected.slice().sort((a, b) => {
+            const aAct = focusId === a.node.id ? 1 : 0, bAct = focusId === b.node.id ? 1 : 0;
+            if (aAct !== bAct) return bAct - aAct;
+            const aNei = focusNeighbors?.has(a.node.id) ? 1 : 0, bNei = focusNeighbors?.has(b.node.id) ? 1 : 0;
+            if (aNei !== bNei) return bNei - aNei;
+            if (kindFilter) {
+              const aK = a.node.kind === kindFilter ? 1 : 0, bK = b.node.kind === kindFilter ? 1 : 0;
+              if (aK !== bK) return bK - aK;
+            }
+            const aLab = labelIds.has(a.node.id) ? 1 : 0, bLab = labelIds.has(b.node.id) ? 1 : 0;
+            if (aLab !== bLab) return bLab - aLab;
+            return ((Number(b.node.importance) || 0) - (Number(a.node.importance) || 0));
+          });
+          const collides = (x0, y0, x1, y1, selfId) => {
+            for (let i = 0; i < boxes.length; i++) {
+              const b = boxes[i];
+              if (b.owner === selfId) continue;
+              if (x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0) return true;
+            }
+            return false;
+          };
+          const topSafeY = is2d ? 46 : 24;
+          for (const entry of candidates) {
+            const node = entry.node;
+            const active = focusId === node.id;
+            const isNeighbor = Boolean(focusNeighbors?.has(node.id));
+            if (!is2d && !active && !isNeighbor && !labelIds.has(node.id)) continue;
+            if (kindFilter && node.kind !== kindFilter && !active) continue;
+            if (entry.x < 12 || entry.x > width - 12 || entry.y < topSafeY || entry.y > height - 28) continue;
+            const rawTitle = String(node.title || '').trim();
+            if (!rawTitle) continue;
+            const maxChars = active ? 46 : (camera.zoom >= 3.2 ? 32 : (camera.zoom >= 2.0 ? 22 : (nodes.length > 60 ? 16 : 22)));
+            const label = rawTitle.length > maxChars ? rawTitle.slice(0, maxChars - 1) + '…' : rawTitle;
+            ctx.font = active ? '600 12px sans-serif' : '11.5px sans-serif';
+            const tw = estimateWidth(label, active);
+            const r = entryRadii.get(node.id) || 5;
+            const midX = Math.max(10, Math.min(width - 12 - tw, entry.x - tw / 2));
+            const anchors = [
+              [entry.x + r + 6, entry.y + 4],
+              [entry.x - r - 6 - tw, entry.y + 4],
+              [midX, entry.y + r + 14],
+              [midX, entry.y - r - 6],
+            ];
+            let picked = null;
+            for (let aIdx = 0; aIdx < anchors.length; aIdx++) {
+              const ax = anchors[aIdx][0], ay = anchors[aIdx][1];
+              if (ax < 8 || ax + tw + 8 > width - 6 || ay - 12 < topSafeY - 8 || ay + 6 > height - 22) {
+                if (!active) continue;
+              }
+              const cx0 = ax - 5, cy0 = ay - 12, cx1 = ax + tw + 7, cy1 = ay + 5;
+              if (active || !collides(cx0, cy0, cx1, cy1, node.id)) {
+                picked = [ax, ay, cx0, cy0, cx1, cy1];
+                break;
+              }
+            }
+            if (!picked) continue;
+            const lx = picked[0], ly = picked[1], bx0 = picked[2], by0 = picked[3], bx1 = picked[4], by1 = picked[5];
+            boxes.push({ owner: node.id, x0: entry.x - r - 2, y0: entry.y - r - 2, x1: entry.x + r + 2, y1: entry.y + r + 2 });
+            boxes.push({ owner: null, x0: bx0 - 6, y0: by0 - 4, x1: bx1 + 6, y1: by1 + 4 });
+            if (is2d && surfaceBg && typeof ctx.fillRect === 'function') {
+              ctx.globalAlpha = active ? 0.94 : 0.78;
+              ctx.fillStyle = surfaceBg;
+              ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+              if (active) {
+                ctx.globalAlpha = 0.9;
+                ctx.fillStyle = colors[kinds.indexOf(node.kind)] || ink;
+                ctx.fillRect(bx0, by0, 2.5, by1 - by0);
+              }
+            }
+            ctx.globalAlpha = active ? 1 : (isNeighbor ? 0.92 : (focusId ? 0.62 : 0.86));
+            ctx.fillStyle = ink;
+            ctx.fillText(label, lx, ly);
+          }
+          ctx.globalAlpha = 0.76;
           ctx.fillStyle = ink; ctx.font = '12px sans-serif';
-          ctx.fillText('拖拽旋转 · 滚轮缩放 · 点击查看记忆', 14, height - 14);
+          ctx.fillText(is2d ? '2D 平面图谱 · 拖拽平移 · 滚轮放大展开更多标题 · 点击节点查看记忆' : '拖拽旋转 · 滚轮缩放 · 点击查看记忆', 14, height - 14);
+          ctx.globalAlpha = 1;
+          if (is2d) return false;
           return !pausedRef.current && ((hover === undefined && !dragging) || drift > 0.001);
         };
         const schedule = () => {
@@ -1066,7 +1364,7 @@ window.__ModuleLoader__.load({
         };
         const hit = event => {
           const rect = canvas.getBoundingClientRect();
-          let best, distance = 18;
+          let best, distance = modeRef.current === '2d' ? 20 : 18;
           for (const node of layoutRef.current.nodes) {
             const p = toScreen(node, width, height);
             const d = Math.hypot(p.x - (event.clientX - rect.left), p.y - (event.clientY - rect.top));
@@ -1074,6 +1372,42 @@ window.__ModuleLoader__.load({
           }
           return best;
         };
+        const notifyZoom = () => { zoomCbRef.current?.(Math.round(camera.zoom * 100)); };
+        if (controlRef) {
+          controlRef.current = {
+            zoomBy(factor) {
+              const prev = camera.zoom;
+              const next = Math.max(0.25, Math.min(modeRef.current === '2d' ? 5.5 : 2.8, prev * factor));
+              if (modeRef.current === '2d') {
+                const ratio = next / prev;
+                camera.panX = (camera.panX || 0) * ratio;
+                camera.panY = (camera.panY || 0) * ratio;
+              }
+              camera.zoom = next;
+              notifyZoom();
+              schedule();
+            },
+            reset() {
+              camera.zoom = 1; camera.panX = 0; camera.panY = 0;
+              rotY = camera.yaw = 0.35; camera.pitch = -0.16;
+              notifyZoom();
+              schedule();
+            },
+            centerOn(nodeId) {
+              if (modeRef.current !== '2d' || !nodeId) { schedule(); return; }
+              const target = layoutRef.current.nodes.find(n => n.id === nodeId);
+              if (!target) return;
+              const w = canvas.clientWidth || width || 600, h = canvas.clientHeight || height || 480;
+              const fit = fit2dScale(w, h);
+              if (camera.zoom < 1.35 && layoutRef.current.nodes.length > 45) camera.zoom = 1.5;
+              const ws = fit * camera.zoom;
+              camera.panX = -(target.x2d || 0) * ws;
+              camera.panY = -(target.y2d || 0) * ws;
+              notifyZoom();
+              schedule();
+            },
+          };
+        }
         const onPointerDown = event => {
           if (pointerId !== null || event.button !== 0) return;
           pointerId = event.pointerId; dragging = true; moved = false;
@@ -1087,9 +1421,14 @@ window.__ModuleLoader__.load({
             if (event.pointerId !== pointerId) return;
             moved ||= Math.hypot(event.clientX - startX, event.clientY - startY) > 3;
             if (!moved) return;
-            rotY += (event.clientX - lastX) * 0.008;
-            camera.yaw = rotY;
-            camera.pitch = Math.max(-1.2, Math.min(1.2, camera.pitch + (event.clientY - lastY) * 0.008));
+            if (modeRef.current === '2d') {
+              camera.panX = (camera.panX || 0) + (event.clientX - lastX);
+              camera.panY = (camera.panY || 0) + (event.clientY - lastY);
+            } else {
+              rotY += (event.clientX - lastX) * 0.008;
+              camera.yaw = rotY;
+              camera.pitch = Math.max(-1.2, Math.min(1.2, camera.pitch + (event.clientY - lastY) * 0.008));
+            }
             lastX = event.clientX; lastY = event.clientY;
           } else {
             hover = hit(event)?.id;
@@ -1106,7 +1445,24 @@ window.__ModuleLoader__.load({
           if (!moved && node) selectRef.current?.(node);
         };
         const onPointerLeave = () => { hover = undefined; if (!dragging) canvas.style.cursor = 'grab'; schedule(); };
-        const onWheel = event => { event.preventDefault(); camera.zoom = Math.max(0.35, Math.min(2.8, camera.zoom * (event.deltaY > 0 ? 0.92 : 1.08))); schedule(); };
+        const onWheel = event => {
+          event.preventDefault();
+          const prev = camera.zoom;
+          const maxZ = modeRef.current === '2d' ? 5.5 : 2.8;
+          const minZ = modeRef.current === '2d' ? 0.25 : 0.35;
+          const next = Math.max(minZ, Math.min(maxZ, prev * (event.deltaY > 0 ? 0.9 : 1.11)));
+          if (modeRef.current === '2d') {
+            const rect = canvas.getBoundingClientRect();
+            const mx = event.clientX - rect.left - (width || canvas.clientWidth || 600) / 2;
+            const my = event.clientY - rect.top - (height || canvas.clientHeight || 480) / 2;
+            const ratio = next / prev;
+            camera.panX = mx - (mx - (camera.panX || 0)) * ratio;
+            camera.panY = my - (my - (camera.panY || 0)) * ratio;
+          }
+          camera.zoom = next;
+          notifyZoom();
+          schedule();
+        };
         const listeners = { pointerdown: onPointerDown, pointermove: onPointerMove, pointerup: finishPointer,
           pointercancel: finishPointer, lostpointercapture: finishPointer, pointerleave: onPointerLeave, wheel: onWheel };
         for (const [type, listener] of Object.entries(listeners)) canvas.addEventListener(type, listener, type === 'wheel' ? { passive: false } : undefined);
@@ -1125,6 +1481,7 @@ window.__ModuleLoader__.load({
         return () => {
           disposed = true;
           scheduleRef.current = null;
+          if (controlRef) controlRef.current = null;
           if (raf !== null) cancelAnimationFrame(raf);
           observer?.disconnect();
           themeObserver?.disconnect();
@@ -1134,8 +1491,8 @@ window.__ModuleLoader__.load({
           canvas.style.cursor = 'grab';
         };
       }, []);
-      React.useEffect(() => { scheduleRef.current?.(); }, [graph, selectedId, paused]);
-      return h('canvas', { ref: canvasRef, 'aria-label': '3D 记忆星系', role: 'img', style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, background: 'radial-gradient(ellipse at center, ' + dswTheme.layer + ', ' + dswTheme.layer3 + ')', cursor: 'grab', touchAction: 'none' } });
+      React.useEffect(() => { scheduleRef.current?.(); }, [graph, selectedId, paused, viewMode, focusKind]);
+      return h('canvas', { ref: canvasRef, 'aria-label': viewMode === '2d' ? '2D 记忆图谱' : '3D 记忆星系', role: 'img', style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, background: 'radial-gradient(ellipse at center, ' + dswTheme.layer + ', ' + dswTheme.layer3 + ')', cursor: 'grab', touchAction: 'none' } });
     }
 
     const MV_MEMORY_SCOPES = { global: ['全局', '#4e93e8'], agent: ['智能体私有', '#2ea36a'], workspace: ['工作区共享', '#d08a2a'] };
@@ -1187,12 +1544,15 @@ window.__ModuleLoader__.load({
       const [editVisibility, setEditVisibility] = React.useState('no-group');
 
       React.useEffect(() => {
-        if (initialAgentId) {
+        if (initialLayer === 'agent' || initialLayer === 'workspace' || initialLayer === 'global') {
+          setLayer(initialLayer);
+          setScope(initialLayer);
+        } else if (initialAgentId) {
           setLayer('agent');
-          setAgentId(initialAgentId);
           setScope('agent');
         }
-      }, [initialAgentId]);
+        if (initialAgentId) setAgentId(initialAgentId);
+      }, [initialAgentId, initialLayer]);
 
       const [cue, setCue] = React.useState('');
       const agents = library?.agents ?? [];
@@ -1231,6 +1591,31 @@ window.__ModuleLoader__.load({
         const ids = new Set(visibleResults.map(item => item.id));
         return { nodes: visibleResults, edges: graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)) };
       }, [graph, visibleResults]);
+      const [viewMode, setViewMode] = React.useState('2d');
+      const [listOpen, setListOpen] = React.useState(true);
+      const [focusKind, setFocusKind] = React.useState('');
+      const [zoomPct, setZoomPct] = React.useState(100);
+      const galaxyCtrlRef = React.useRef(null);
+      React.useEffect(() => {
+        setFocusKind('');
+        galaxyCtrlRef.current?.reset();
+      }, [view]);
+      const kindSummary = React.useMemo(() => {
+        const counts = new Map();
+        for (const node of visibleGraph.nodes || []) {
+          const k = node.kind || 'fact';
+          counts.set(k, (counts.get(k) || 0) + 1);
+        }
+        const order = ['profile', 'decision', 'fact', 'episode', 'handoff', 'scene'];
+        return [...counts.entries()]
+          .sort((a, b) => (order.indexOf(a[0]) === -1 ? 99 : order.indexOf(a[0])) - (order.indexOf(b[0]) === -1 ? 99 : order.indexOf(b[0])))
+          .map(([kind, count]) => ({ kind, count, label: mvMemoryKindLabel(kind)[0], color: mvMemoryKindLabel(kind)[1] }));
+      }, [visibleGraph.nodes]);
+      const directoryNodes = React.useMemo(() => {
+        const base = focusKind ? (visibleGraph.nodes || []).filter(n => (n.kind || 'fact') === focusKind) : (visibleGraph.nodes || []);
+        return base.slice().sort((a, b) =>
+          (Number(b.pinned) - Number(a.pinned)) || ((Number(b.importance) || 0) - (Number(a.importance) || 0)));
+      }, [visibleGraph.nodes, focusKind]);
       const lifetime = React.useRef(null);
       const refreshRef = React.useRef(null);
       const detailSelection = React.useRef(0);
@@ -1282,20 +1667,21 @@ window.__ModuleLoader__.load({
       };
 
       const load = async signal => {
-        try {
-          const [data, wsData] = await Promise.all([
-            loadAgentLibrary(signal),
-            requestMemory('marshal/task-rooms/workspaces', undefined, signal).catch(() => ({ workspaces: [] })),
-          ]);
-          if (signal.aborted) return;
-          setLibrary(data);
-          setExtraWorkspaces(Array.isArray(wsData?.workspaces) ? wsData.workspaces : []);
-          setError('');
-          setAgentId(current => current || data.agents?.[0]?.id || '');
-          const firstReal = [...(data.workspaces || []), ...(wsData?.workspaces || [])].find(ws => ws && ws.id && !isPseudoAgentWorkspace(ws));
-          if (firstReal) setWorkspaceId(current => current || firstReal.id);
+        const [libRes, wsRes] = await Promise.allSettled([
+          loadAgentLibrary(signal),
+          requestMemory('marshal/task-rooms/workspaces', undefined, signal),
+        ]);
+        if (signal.aborted) return;
+        const data = libRes.status === 'fulfilled' ? libRes.value : null;
+        const wsData = wsRes.status === 'fulfilled' ? wsRes.value : { workspaces: [] };
+        if (data) setLibrary(data);
+        setExtraWorkspaces(Array.isArray(wsData?.workspaces) ? wsData.workspaces : []);
+        if (data?.agents?.length) setAgentId(current => current || data.agents[0].id || '');
+        const firstReal = [...(data?.workspaces || []), ...(wsData?.workspaces || [])].find(ws => ws && ws.id && !isPseudoAgentWorkspace(ws));
+        if (firstReal) setWorkspaceId(current => current || firstReal.id);
+        if (libRes.status === 'rejected' && wsRes.status === 'rejected') {
+          setError(friendlyError(libRes.reason, '记忆'));
         }
-        catch (e) { if (!signal.aborted) setError(friendlyError(e, '记忆')); }
       };
 
       const buildScopeQuery = domain => {
@@ -1616,7 +2002,11 @@ window.__ModuleLoader__.load({
           layer !== 'global' && privateBackend === 'mnemon' && h('span', { style: { color: '#10b981', fontSize: 11, padding: '2px 8px', borderRadius: 999, border: '1px solid color-mix(in srgb, #10b981 35%, transparent)', background: 'color-mix(in srgb, #10b981 12%, transparent)' } }, 'Mnemon · 意图图谱 + 推索引引擎'),
           h('input', { value: query, onChange: event => setQuery(event.target.value), onKeyDown: event => { if (event.key === 'Enter') submitSearch(); }, placeholder: fullCanvas ? '搜索全域记忆…' : '搜索当前层级记忆…', style: { ...uiInput, width: 190 } }),
           h('button', { type: 'button', style: uiButton(false), onClick: submitSearch }, '搜索'),
+          h('div', { className: 'mv-actions mv-toolbar-group', role: 'group', 'aria-label': '视图维度' },
+            h('button', { type: 'button', style: uiButton(viewMode === '2d'), onClick: () => { setViewMode('2d'); galaxyCtrlRef.current?.reset(); } }, '2D 平面'),
+            h('button', { type: 'button', style: uiButton(viewMode === '3d'), onClick: () => { setViewMode('3d'); galaxyCtrlRef.current?.reset(); } }, '3D 星系')),
           h('div', { className: 'mv-actions mv-toolbar-group' },
+            !fullCanvas && h('button', { type: 'button', style: uiButton(listOpen), onClick: () => setListOpen(v => !v) }, listOpen ? '收起列表' : '记忆列表'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => setPaused(value => !value) }, paused ? '恢复漂移' : '暂停漂移'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => {
               if (!fullCanvas) { closeSidebar(); setFormOpen(false); setSettingsOpen(false); }
@@ -1676,7 +2066,50 @@ window.__ModuleLoader__.load({
         visibleResults !== null && h('div', { style: { maxHeight: 180, overflow: 'auto', borderBottom: '1px solid #8883', padding: '8px 18px', display: 'grid', gap: 4 } },
           visibleResults.length === 0 ? h('div', { style: { fontSize: 12, color: dswTheme.dim } }, '没有匹配的记忆') : visibleResults.map(item => h('button', { key: item.id, type: 'button', onClick: () => { void selectMemory(item); }, style: { textAlign: 'left', border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '5px 0' } }, '[' + item.scope + '] ' + item.title))),
         h('div', { style: { flex: 1, minHeight: 0, display: 'flex', padding: 14, gap: 14 } },
-          h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, borderRadius: 14, overflow: 'hidden', border: '1px solid #8883' } }, h(MemoryGalaxy, { graph: visibleGraph, paused, selectedId: selected?.id, onSelect: selectMemory })),
+          !fullCanvas && listOpen && visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-list', 'aria-label': '记忆目录' },
+            h('div', { className: 'mv-memory-list-head' },
+              h('span', { style: { fontWeight: 600, color: dswTheme.text } }, '记忆目录'),
+              h('span', null, directoryNodes.length + (focusKind ? ' / ' + visibleGraph.nodes.length : '') + ' 条')),
+            h('div', { className: 'mv-memory-list-body' },
+              directoryNodes.map(item => {
+                const [kindText, kindColor] = mvMemoryKindLabel(item.kind);
+                const isSel = selected?.id === item.id && selected?.scope === item.scope;
+                return h('button', {
+                  key: (item.scope || '') + ':' + item.id,
+                  type: 'button',
+                  className: 'mv-memory-row',
+                  'data-active': isSel ? 'true' : undefined,
+                  onClick: () => { void selectMemory(item); galaxyCtrlRef.current?.centerOn(item.id); },
+                },
+                  h('div', { className: 'mv-memory-row-title' }, item.title || '未命名记忆'),
+                  h('div', { className: 'mv-memory-row-meta' },
+                    h('span', { style: { width: 7, height: 7, borderRadius: 99, background: kindColor, flex: 'none' } }),
+                    h('span', null, kindText),
+                    domains.length > 1 && h('span', null, '· ' + mvMemoryScopeLabel(item.scope)[0]),
+                    Number.isFinite(Number(item.importance)) && Number(item.importance) > 0 && h('span', { style: { marginLeft: 'auto' } }, Math.round(Number(item.importance) * 100) + '%')));
+              }))),
+          h('div', { className: 'mv-memory-canvas-shell' },
+            visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-hud' },
+              h('div', { className: 'mv-memory-hud-bar' },
+                kindSummary.length > 1 && h('button', {
+                  type: 'button',
+                  style: { ...uiButton(focusKind === ''), padding: '2px 8px', fontSize: 11, minHeight: 24 },
+                  onClick: () => setFocusKind(''),
+                }, '全部 ' + visibleGraph.nodes.length),
+                kindSummary.map(entry => h('button', {
+                  key: entry.kind,
+                  type: 'button',
+                  style: { ...uiButton(focusKind === entry.kind), padding: '2px 8px', fontSize: 11, minHeight: 24, display: 'inline-flex', alignItems: 'center', gap: 5 },
+                  onClick: () => setFocusKind(cur => cur === entry.kind ? '' : entry.kind),
+                },
+                  h('span', { style: { width: 7, height: 7, borderRadius: 99, background: entry.color, flex: 'none' } }),
+                  entry.label + ' ' + entry.count))),
+              h('div', { className: 'mv-memory-hud-bar' },
+                h('button', { type: 'button', 'aria-label': '缩小视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1 / 1.25) }, '-'),
+                h('span', { style: { fontSize: 11, padding: '0 4px', color: dswTheme.dim, fontVariantNumeric: 'tabular-nums', minWidth: 38, textAlign: 'center' } }, zoomPct + '%'),
+                h('button', { type: 'button', 'aria-label': '放大视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1.25) }, '+'),
+                h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 8px', fontSize: 11, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.reset() }, '居中'))),
+            h(MemoryGalaxy, { graph: visibleGraph, paused, viewMode, focusKind, controlRef: galaxyCtrlRef, onZoomChange: setZoomPct, selectedId: selected?.id, onSelect: selectMemory })),
           selected && h('aside', { className: 'mv-memory-detail', 'aria-label': '记忆详情' },
             h('div', { className: 'mv-memory-head' },
               h('div', { className: 'mv-tag-row' },
@@ -1724,6 +2157,59 @@ window.__ModuleLoader__.load({
       notes: '本地笔记模式',
     };
     const mvVoiceNow = () => performance.now();
+
+    /** Prepend a sub-audible warm-up cushion (default 240ms) so macOS CoreAudio / Bluetooth / AEC never clips the first syllable. */
+    function mvPrependLeadInBuffer(ctx, srcBuffer, leadSec = 0.24) {
+      if (!ctx || !srcBuffer || typeof ctx.createBuffer !== 'function' || !(leadSec > 0)) return srcBuffer;
+      try {
+        const channels = Math.max(1, srcBuffer.numberOfChannels || 1);
+        const rate = srcBuffer.sampleRate || ctx.sampleRate || 24000;
+        const leadFrames = Math.max(1, Math.round(rate * leadSec));
+        const totalFrames = leadFrames + srcBuffer.length;
+        const padded = ctx.createBuffer(channels, totalFrames, rate);
+        for (let ch = 0; ch < channels; ch += 1) {
+          const dst = padded.getChannelData(ch);
+          for (let i = 0; i < leadFrames; i += 1) {
+            dst[i] = 0.00014 * Math.sin((2 * Math.PI * 30 * i) / rate);
+          }
+          dst.set(srcBuffer.getChannelData(ch), leadFrames);
+        }
+        return padded;
+      } catch {
+        return srcBuffer;
+      }
+    }
+
+    function mvStripTrailingPunct(raw) {
+      return String(raw || '').trim().replace(/[。，、！？；：,.!?;:…~～\s]+$/g, '').trim();
+    }
+
+    /** Detect mid-sentence pause fragments (e.g. '我让你查的是。', '帮我查一下本地的') so VAD waits to merge the rest of the sentence. */
+    function mvIsIncompleteUtterance(raw) {
+      const clean = mvStripTrailingPunct(raw);
+      if (!clean) return false;
+      if (/^(?:好|好的|行|可以|是的|对|对的|没错|嗯|明白|收到|不用|算了|没有|装了|有的|在吗|你好|喂|继续|停|停下|打住|谢谢)$/u.test(clean)) {
+        return false;
+      }
+      if (/(?:的是|查的是|说的是|指的是|问的是|看的是|找的是|叫做|名叫|本地的|本机的|关于|对于|但是|不过|因为|所以|如果|要是|还有|以及|或者|[的地得着把被给向往跟和与])$/u.test(clean)) {
+        return true;
+      }
+      if (clean.length <= 8 && /^(?:我?(?:想|要|准备|打算)?(?:问|查|看|找|说)(?:一下|看看)?|(?:帮我|请你|麻烦)?(?:看看|查查|查一下|看一下|找一下|搜一下)|那个|这个|就是(?:说)?|比如(?:说)?)$/u.test(clean)) {
+        return true;
+      }
+      return false;
+    }
+
+    function mvBase64ToBlob(b64, mime = 'audio/mpeg') {
+      try {
+        const bin = globalThis.atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new globalThis.Blob([bytes], { type: mime });
+      } catch {
+        return null;
+      }
+    }
 
     function mvBytesToBase64(bytes) {
       let binary = '';
@@ -2001,7 +2487,11 @@ window.__ModuleLoader__.load({
           store.set({
             status: 'connecting', agent, targetTicketId, ticketNo, expanded: true, muted: false,
             notes: '', transcript: [], phase: adapter.local ? 'notes' : 'listening',
-            mode: 'vad', pttActive: false, level: 0, ttsProvider: 'edge', ttsVoice: '',
+            mode: 'vad', pttActive: false, level: 0,
+            ttsProvider: agent?.voiceProfile?.provider || 'edge',
+            ttsVoice: agent?.voiceProfile?.voice || '',
+            ttsRate: agent?.voiceProfile?.rate ?? 1,
+            ttsPitch: agent?.voiceProfile?.pitch ?? 0,
             sttNeedsPrepare: false, preparingStt: false, fallbackLocal: adapter.local === true,
           });
           if (session !== call) return;
@@ -2059,12 +2549,29 @@ window.__ModuleLoader__.load({
           patch({ pttActive: next });
           adapter.setPttActive?.(next);
         },
-        setTts(providerId, voice) {
-          if (get().status !== 'active' || !providerId) return;
-          const changedProvider = providerId !== get().ttsProvider;
-          const nextVoice = voice !== undefined ? voice : (changedProvider ? '' : undefined);
-          patch({ ttsProvider: providerId, ...(nextVoice !== undefined ? { ttsVoice: nextVoice } : {}) });
-          adapter.setTts?.({ provider: providerId, voice: nextVoice });
+        setTts(providerOrPatch, voiceArg, extra) {
+          if (get().status !== 'active') return;
+          const cur = get();
+          const input = (providerOrPatch && typeof providerOrPatch === 'object')
+            ? providerOrPatch
+            : { provider: providerOrPatch, voice: voiceArg, ...(extra || {}) };
+          const providerId = input.provider || cur.ttsProvider;
+          if (!providerId) return;
+          const changedProvider = providerId !== cur.ttsProvider;
+          const nextVoice = input.voice !== undefined ? input.voice : (changedProvider ? '' : undefined);
+          const nextRate = input.rate !== undefined ? Number(input.rate) || 1 : cur.ttsRate;
+          const nextPitch = input.pitch !== undefined ? Number(input.pitch) || 0 : cur.ttsPitch;
+          patch({
+            ttsProvider: providerId,
+            ...(nextVoice !== undefined ? { ttsVoice: nextVoice } : {}),
+            ttsRate: nextRate,
+            ttsPitch: nextPitch,
+          });
+          adapter.setTts?.({ provider: providerId, voice: nextVoice, rate: nextRate, pitch: nextPitch, persist: Boolean(input.persist) });
+        },
+        previewVoice(sampleText) {
+          if (get().status !== 'active') return;
+          void adapter.previewVoice?.(sampleText);
         },
         interrupt() {
           if (get().status !== 'active') return;
@@ -2132,17 +2639,26 @@ window.__ModuleLoader__.load({
       let localFallback = false;
       let ttsProvider = 'edge';
       let ttsVoice = '';
+      let ttsRate = 1;
+      let ttsPitch = 0;
+      let userPinnedTts = false;
       let history = [];
       let stream = null;
       let audioCtx = null;
       let sourceNode = null;
       let processorNode = null;
       let sinkGain = null;
+      let keepAliveOsc = null;
+      let keepAliveGain = null;
       let sampleRate = 16000;
+      let sttAbort = null;
       let turnAbort = null;
       let ttsAbort = null;
       let callAbort = null;
       let prepareTimer = null;
+      let continuationTimer = null;
+      let pendingUtterancePrefix = '';
+      let pendingHoldCount = 0;
       let disposed = false;
       let activeAudio = null;
       let stopActiveAudio = null;
@@ -2151,7 +2667,7 @@ window.__ModuleLoader__.load({
       let ttsInflight = 0;
       const MAX_TTS_INFLIGHT = 2;
       let drainingSeq = 0;
-      let playbackSeq = 0;
+      let playbackSeq = 1;
       let utteranceSeq = 0;
       let connectSeq = 0;
 
@@ -2164,7 +2680,9 @@ window.__ModuleLoader__.load({
       let silenceMs = 0;
       let bargeMs = 0;
       let lastLevelEmit = 0;
-      const PRE_ROLL_MAX = 4;
+      const PRE_ROLL_MAX = 5;
+      const callbackBundles = new Map();
+      let deferredCallbacks = [];
 
       const getFetch = () => env.fetch ?? fetch;
       const liveFetchJson = async (path, body, signal) => {
@@ -2208,18 +2726,29 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const clearPendingContinuation = () => {
+        if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
+        pendingUtterancePrefix = '';
+        pendingHoldCount = 0;
+      };
+
       const cancelTurn = () => {
+        if (sttAbort) { try { sttAbort.abort(); } catch {} sttAbort = null; }
         if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
         if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        clearPendingContinuation();
         stopAudioPlayback();
       };
 
       const releaseCapture = () => {
+        clearPendingContinuation();
         if (prepareTimer) { clearTimeout(prepareTimer); prepareTimer = null; }
         if (processorNode) {
           try { processorNode.onaudioprocess = null; processorNode.disconnect(); } catch {}
           processorNode = null;
         }
+        if (keepAliveOsc) { try { keepAliveOsc.stop?.(); keepAliveOsc.disconnect?.(); } catch {} keepAliveOsc = null; }
+        if (keepAliveGain) { try { keepAliveGain.disconnect?.(); } catch {} keepAliveGain = null; }
         if (sourceNode) { try { sourceNode.disconnect(); } catch {} sourceNode = null; }
         if (sinkGain) { try { sinkGain.disconnect(); } catch {} sinkGain = null; }
         if (stream) {
@@ -2237,8 +2766,51 @@ window.__ModuleLoader__.load({
         pttRecording = false;
       };
 
-      const playBlob = (blob, seq) => new Promise(resolve => {
-        if (disposed || seq !== playbackSeq) { resolve(); return; }
+      const predecodeAudioBlob = blob => {
+        if (!blob) return Promise.resolve(null);
+        if (audioCtx && typeof audioCtx.decodeAudioData === 'function' && typeof audioCtx.createBufferSource === 'function' && typeof blob.arrayBuffer === 'function') {
+          return blob.arrayBuffer()
+            .then(ab => audioCtx.decodeAudioData(ab.slice(0)))
+            .then(audioBuffer => ({ blob, audioBuffer }))
+            .catch(() => blob);
+        }
+        return Promise.resolve(blob);
+      };
+
+      const playBlob = (item, seq, opts = {}) => new Promise(resolve => {
+        if (disposed || seq !== playbackSeq || !item) { resolve(); return; }
+        if (item.audioBuffer && audioCtx && typeof audioCtx.createBufferSource === 'function') {
+          let done = false;
+          let source = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (stopActiveAudio === abortBufferPlayback) stopActiveAudio = null;
+            resolve();
+          };
+          const abortBufferPlayback = () => {
+            try { source?.stop?.(); } catch {}
+            try { source?.disconnect?.(); } catch {}
+            finish();
+          };
+          try {
+            if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+              void audioCtx.resume().catch(() => {});
+            }
+            const targetBuffer = opts.leadIn
+              ? mvPrependLeadInBuffer(audioCtx, item.audioBuffer, 0.24)
+              : item.audioBuffer;
+            source = audioCtx.createBufferSource();
+            source.buffer = targetBuffer;
+            source.onended = finish;
+            source.connect(audioCtx.destination);
+            stopActiveAudio = abortBufferPlayback;
+            const startAt = typeof audioCtx.currentTime === 'number' ? audioCtx.currentTime + 0.02 : 0;
+            source.start(startAt);
+          } catch { finish(); }
+          return;
+        }
+        const blob = item.blob || item;
         const AudioCtor = getAudioCtor();
         const urlApi = getUrlApi();
         if (!AudioCtor || typeof urlApi?.createObjectURL !== 'function') { resolve(); return; }
@@ -2272,14 +2844,17 @@ window.__ModuleLoader__.load({
       const drainPlayQueue = async seq => {
         if (drainingSeq === seq) return;
         drainingSeq = seq;
+        let burstStarted = phase === 'speaking';
         try {
           while (!disposed && seq === playbackSeq && playQueue.length > 0) {
             const job = playQueue.shift();
             const blob = await job;
             if (disposed || seq !== playbackSeq) break;
             if (blob) {
+              const needLeadIn = !burstStarted;
+              burstStarted = true;
               setPhase('speaking');
-              await playBlob(blob, seq);
+              await playBlob(blob, seq, { leadIn: needLeadIn });
             }
           }
         } finally {
@@ -2303,12 +2878,14 @@ window.__ModuleLoader__.load({
               const response = await mvVoiceAuthFetch('marshal/voice/tts', {
                 provider: ttsProvider,
                 voice: ttsVoice || undefined,
+                ...(ttsRate !== 1 ? { rate: ttsRate } : {}),
+                ...(ttsPitch !== 0 ? { pitch: ttsPitch } : {}),
                 text: item.sentence,
               }, item.signal, getFetch());
               if (!response.ok || item.signal.aborted || item.seq !== playbackSeq) return null;
               const fallback = response.headers?.get?.('x-marshal-tts-fallback');
               if (fallback) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
-              return await response.blob();
+              return await predecodeAudioBlob(await response.blob());
             } catch {
               return null;
             }
@@ -2331,51 +2908,292 @@ window.__ModuleLoader__.load({
         void drainPlayQueue(seq);
       };
 
+      const getCallbackBundle = taskId => {
+        const key = String(taskId || 'default');
+        let bundle = callbackBundles.get(key);
+        if (!bundle) {
+          bundle = {
+            taskId: key,
+            slots: new Map(),
+            textParts: new Map(),
+            sawServerAudio: false,
+            deferred: false,
+            fullText: '',
+            done: false,
+          };
+          callbackBundles.set(key, bundle);
+        }
+        return bundle;
+      };
+
+      const ensureCallbackSlot = (bundle, idx) => {
+        let slot = bundle.slots.get(idx);
+        if (!slot) {
+          let resolve;
+          const promise = new Promise(r => { resolve = r; });
+          slot = { promise, resolve, settled: false, enqueued: false, text: '' };
+          bundle.slots.set(idx, slot);
+        }
+        return slot;
+      };
+
+      const orderedBundleText = bundle => [...bundle.textParts.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(entry => entry[1])
+        .join('');
+
+      const isUserSpeakingOrMidSentence = () => Boolean(inSpeech || pttRecording || sttAbort || turnAbort || pendingUtterancePrefix);
+
+      const flushDeferredCallbacks = () => {
+        if (disposed || localFallback || isUserSpeakingOrMidSentence()) return;
+        while (deferredCallbacks.length > 0) {
+          const bundle = deferredCallbacks.shift();
+          const text = (bundle.fullText || orderedBundleText(bundle)).trim();
+          if (text) {
+            emitUpdateTranscript('agent-cb-' + bundle.taskId, text, activeAgent?.name || '智能体');
+            history = [...history.slice(-10), { role: 'assistant', text }];
+          }
+          const curSeq = playbackSeq;
+          const orderedSlots = [...bundle.slots.entries()].sort((a, b) => a[0] - b[0]);
+          for (const [, slot] of orderedSlots) {
+            if (!slot.enqueued) {
+              slot.enqueued = true;
+              playQueue.push(slot.promise);
+            }
+          }
+          if (orderedSlots.length > 0) void drainPlayQueue(curSeq);
+        }
+      };
+
+      const startVoiceEventsLoop = (agentKey, loopSignal) => {
+        if (!agentKey || !loopSignal) return;
+        const delays = [800, 2000, 4000];
+        let retry = 0;
+        void (async () => {
+          while (!disposed && !loopSignal.aborted) {
+            try {
+              const res = await mvVoiceAuthFetch(
+                'marshal/voice/events?' + new URLSearchParams({ agentKey }),
+                undefined,
+                loopSignal,
+                getFetch(),
+              );
+              if (loopSignal.aborted || disposed) return;
+              if (res.ok && res.body) {
+                retry = 0;
+                for await (const { event, data } of mvReadSseEvents(res, loopSignal)) {
+                  if (loopSignal.aborted || disposed) return;
+                  if (event === 'task-status' && data && typeof data === 'object') {
+                    emitState({ bgTask: data });
+                  } else if (event === 'callback-sentence' && typeof data?.text === 'string') {
+                    const bundle = getCallbackBundle(data.taskId);
+                    const idx = typeof data.index === 'number' ? data.index : bundle.textParts.size;
+                    bundle.textParts.set(idx, data.text);
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    slot.text = data.text;
+                    const userBusy = isUserSpeakingOrMidSentence();
+                    if (userBusy || bundle.deferred) {
+                      bundle.deferred = true;
+                    } else {
+                      const preview = orderedBundleText(bundle);
+                      if (preview) emitUpdateTranscript('agent-cb-' + bundle.taskId, preview, activeAgent?.name || '智能体');
+                      if (!slot.enqueued) {
+                        slot.enqueued = true;
+                        playQueue.push(slot.promise);
+                        void drainPlayQueue(playbackSeq);
+                      }
+                    }
+                  } else if (event === 'callback-audio') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.sawServerAudio = true;
+                    if (data?.fallbackFrom) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
+                    const idx = typeof data?.index === 'number' ? data.index : 0;
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    if (!slot.settled) {
+                      slot.settled = true;
+                      const rawBlob = typeof data?.audioBase64 === 'string' && data.audioBase64
+                        ? mvBase64ToBlob(data.audioBase64, data.mime || 'audio/mpeg')
+                        : null;
+                      slot.resolve(predecodeAudioBlob(rawBlob));
+                    }
+                    if (!bundle.deferred && !isUserSpeakingOrMidSentence() && !slot.enqueued) {
+                      slot.enqueued = true;
+                      playQueue.push(slot.promise);
+                      void drainPlayQueue(playbackSeq);
+                    }
+                  } else if (event === 'callback-audio-error') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.sawServerAudio = true;
+                    const idx = typeof data?.index === 'number' ? data.index : 0;
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+                  } else if (event === 'callback-done') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.done = true;
+                    bundle.fullText = (typeof data?.text === 'string' && data.text.trim())
+                      ? data.text.trim()
+                      : orderedBundleText(bundle).trim();
+                    for (const slot of bundle.slots.values()) {
+                      if (!slot.settled) {
+                        slot.settled = true;
+                        if (!bundle.sawServerAudio && slot.text && callAbort && !callAbort.signal.aborted) {
+                          pendingTts.push({ sentence: slot.text, seq: playbackSeq, signal: callAbort.signal, resolve: slot.resolve });
+                          pumpTtsQueue();
+                        } else {
+                          slot.resolve(null);
+                        }
+                      }
+                    }
+                    if (bundle.deferred) {
+                      deferredCallbacks.push(bundle);
+                      flushDeferredCallbacks();
+                    } else if (bundle.fullText) {
+                      emitUpdateTranscript('agent-cb-' + bundle.taskId, bundle.fullText, activeAgent?.name || '智能体');
+                      history = [...history.slice(-10), { role: 'assistant', text: bundle.fullText }];
+                    }
+                  }
+                }
+              } else if (res.status === 403 || res.status === 404) {
+                return;
+              }
+            } catch {
+              if (loopSignal.aborted || disposed) return;
+            }
+            if (loopSignal.aborted || disposed) return;
+            const wait = delays[Math.min(retry++, delays.length - 1)];
+            await new Promise(resolve => {
+              const t = setTimeout(resolve, wait);
+              loopSignal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+          }
+        })();
+      };
+
       const processUtterance = async wavBytes => {
         if (disposed || localFallback || !wavBytes || wavBytes.length <= 44) return;
+        if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
+        if (sttAbort) { try { sttAbort.abort(); } catch {} sttAbort = null; }
+        if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
+        if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        stopAudioPlayback();
         const myUtterance = ++utteranceSeq;
-        cancelTurn();
-        const mySeq = playbackSeq;
-        const ctrl = new AbortController();
-        const myTtsAbort = new AbortController();
-        turnAbort = ctrl;
-        ttsAbort = myTtsAbort;
-        setPhase('transcribing');
-        emitState({ message: '' });
+        const sttCtrl = new AbortController();
+        sttAbort = sttCtrl;
+        if (!inSpeech) setPhase('transcribing');
         let recognized = '';
         try {
           const sttRes = await liveFetchJson('marshal/voice/transcribe', {
             audioBase64: mvBytesToBase64(wavBytes),
             language: 'auto',
-          }, ctrl.signal);
+            ttsProvider,
+          }, sttCtrl.signal);
           recognized = typeof sttRes?.text === 'string' ? sttRes.text.trim() : '';
         } catch (error) {
-          if (ctrl.signal.aborted || disposed) return;
+          if (sttAbort === sttCtrl) sttAbort = null;
+          if (sttCtrl.signal.aborted || disposed) return;
           if (error?.code === 'stt-not-ready') {
             emitState({ sttNeedsPrepare: true, message: 'SenseVoice 模型尚未就绪，请先点击「准备本地语音识别模型」。' });
           } else {
             emitState({ message: error?.message || '语音识别失败，请重试。' });
           }
-          if (turnAbort === ctrl) turnAbort = null;
           setPhase(mode === 'ptt' ? 'ptt' : 'listening');
           return;
         }
-        if (ctrl.signal.aborted || disposed || myUtterance !== utteranceSeq) return;
+        if (sttAbort === sttCtrl) sttAbort = null;
+        if (sttCtrl.signal.aborted || disposed || myUtterance !== utteranceSeq) return;
         if (!recognized) {
-          if (turnAbort === ctrl) turnAbort = null;
+          if (pendingUtterancePrefix && !inSpeech && mode === 'vad') {
+            continuationTimer = setTimeout(() => {
+              continuationTimer = null;
+              if (disposed || inSpeech || pttRecording) return;
+              const flushed = pendingUtterancePrefix;
+              pendingUtterancePrefix = '';
+              pendingHoldCount = 0;
+              if (flushed) void submitVoiceTurnText(flushed, ++utteranceSeq);
+            }, 500);
+          } else {
+            flushDeferredCallbacks();
+          }
           setPhase(mode === 'ptt' ? 'ptt' : 'listening');
           return;
         }
 
+        const combined = pendingUtterancePrefix
+          ? (mvStripTrailingPunct(pendingUtterancePrefix) + ' ' + recognized).trim()
+          : recognized;
+
+        if (mode === 'vad' && inSpeech) {
+          pendingUtterancePrefix = mvStripTrailingPunct(combined);
+          setPhase('listening');
+          emitState({ message: '正在听您继续说完…' });
+          return;
+        }
+
+        if (mode === 'vad' && pendingHoldCount < 2 && mvIsIncompleteUtterance(combined)) {
+          pendingUtterancePrefix = mvStripTrailingPunct(combined);
+          pendingHoldCount += 1;
+          setPhase('listening');
+          emitState({ message: '等待您说完：「' + pendingUtterancePrefix.slice(-18) + '…」' });
+          continuationTimer = setTimeout(() => {
+            continuationTimer = null;
+            if (disposed || inSpeech || pttRecording) return;
+            const flushed = pendingUtterancePrefix;
+            pendingUtterancePrefix = '';
+            pendingHoldCount = 0;
+            if (flushed) void submitVoiceTurnText(flushed, ++utteranceSeq);
+          }, 1150);
+          return;
+        }
+
+        pendingUtterancePrefix = '';
+        pendingHoldCount = 0;
+        await submitVoiceTurnText(combined, myUtterance);
+      };
+      const submitVoiceTurnText = async (recognized, myUtterance) => {
+        if (disposed || localFallback || !recognized) return;
+        if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
+        if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        stopAudioPlayback();
+        const mySeq = playbackSeq;
+        const ctrl = new AbortController();
+        const myTtsAbort = new AbortController();
+        turnAbort = ctrl;
+        ttsAbort = myTtsAbort;
+        emitState({ message: '' });
         emitTranscript({ speaker: '我', text: recognized });
         setPhase('thinking');
         const replyLineId = 'agent-turn-' + myUtterance;
         let replyText = '';
+        const inlineSlots = new Map();
+        let nextSentenceIdx = 0;
+        let sawServerAudio = false;
+        const ensureInlineSlot = idx => {
+          let slot = inlineSlots.get(idx);
+          if (!slot) {
+            let resolve;
+            const promise = new Promise(r => { resolve = r; });
+            slot = { promise, resolve, settled: false, enqueued: false, text: '' };
+            inlineSlots.set(idx, slot);
+          }
+          return slot;
+        };
+        const abortSlots = () => {
+          for (const slot of inlineSlots.values()) {
+            if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+          }
+        };
+        myTtsAbort.signal.addEventListener('abort', abortSlots, { once: true });
+
         try {
           const response = await mvVoiceAuthFetch('marshal/voice/turn', {
             agentKey: activeAgent.agentKey,
             text: recognized,
             history: history.slice(-12),
+            inlineTts: true,
+            ttsProvider,
+            ...(ttsVoice ? { ttsVoice } : {}),
+            ...(ttsRate !== 1 ? { ttsRate } : {}),
+            ...(ttsPitch !== 0 ? { ttsPitch } : {}),
             ...(activeTicketId ? { targetTicketId: activeTicketId } : {}),
           }, ctrl.signal, getFetch());
           if (!response.ok) {
@@ -2388,7 +3206,39 @@ window.__ModuleLoader__.load({
               replyText += data.text;
               emitUpdateTranscript(replyLineId, replyText, activeAgent.name);
             } else if (event === 'sentence' && typeof data?.text === 'string') {
-              enqueueTtsSentence(data.text, mySeq, myTtsAbort.signal);
+              const idx = typeof data.index === 'number' ? data.index : nextSentenceIdx++;
+              if (idx >= nextSentenceIdx) nextSentenceIdx = idx + 1;
+              const slot = ensureInlineSlot(idx);
+              slot.text = data.text;
+              if (!slot.enqueued) {
+                slot.enqueued = true;
+                playQueue.push(slot.promise);
+                void drainPlayQueue(mySeq);
+              }
+            } else if (event === 'audio') {
+              sawServerAudio = true;
+              if (data?.fallbackFrom) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
+              const idx = typeof data?.index === 'number' ? data.index : 0;
+              const slot = ensureInlineSlot(idx);
+              if (!slot.settled) {
+                slot.settled = true;
+                const rawBlob = typeof data?.audioBase64 === 'string' && data.audioBase64
+                  ? mvBase64ToBlob(data.audioBase64, data.mime || 'audio/mpeg')
+                  : null;
+                slot.resolve(predecodeAudioBlob(rawBlob));
+              }
+              if (!slot.enqueued) {
+                slot.enqueued = true;
+                playQueue.push(slot.promise);
+                void drainPlayQueue(mySeq);
+              }
+            } else if (event === 'audio-error') {
+              sawServerAudio = true;
+              const idx = typeof data?.index === 'number' ? data.index : 0;
+              const slot = ensureInlineSlot(idx);
+              if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+            } else if (event === 'task-status' && data && typeof data === 'object') {
+              emitState({ bgTask: data });
             } else if (event === 'error') {
               emitState({ message: data?.message || '语音对话异常，请重试。' });
             }
@@ -2401,7 +3251,19 @@ window.__ModuleLoader__.load({
             emitState({ message: error?.message || '对话流中断，请重试。' });
           }
         } finally {
+          for (const slot of inlineSlots.values()) {
+            if (!slot.settled) {
+              slot.settled = true;
+              if (!sawServerAudio && !ctrl.signal.aborted && !disposed && mySeq === playbackSeq && slot.text) {
+                pendingTts.push({ sentence: slot.text, seq: mySeq, signal: myTtsAbort.signal, resolve: slot.resolve });
+                pumpTtsQueue();
+              } else {
+                slot.resolve(null);
+              }
+            }
+          }
           if (turnAbort === ctrl) turnAbort = null;
+          flushDeferredCallbacks();
           if (!disposed && drainingSeq !== mySeq && playQueue.length === 0 && mySeq === playbackSeq) {
             setPhase(localFallback ? 'notes' : (mode === 'ptt' ? 'ptt' : 'listening'));
           }
@@ -2460,9 +3322,10 @@ window.__ModuleLoader__.load({
           }
           return;
         }
-        if (phase === 'transcribing') return;
-        if (rms >= threshold) {
+        const activeSpeechThreshold = inSpeech ? 0.014 : threshold;
+        if (rms >= activeSpeechThreshold) {
           if (!inSpeech) {
+            if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
             inSpeech = true;
             speechChunks = preRoll.slice();
             preRoll = [];
@@ -2483,7 +3346,7 @@ window.__ModuleLoader__.load({
           speechChunks.push(copy);
           silenceMs += frameMs;
           captureMs += frameMs;
-          if (silenceMs >= 700 || captureMs >= 28_000) {
+          if (silenceMs >= 720 || captureMs >= 28_000) {
             const wav = speechMs >= 240 ? mvEncodePcm16Wav(speechChunks, sampleRate) : null;
             inSpeech = false; speechChunks = []; speechMs = 0; captureMs = 0; silenceMs = 0;
             if (wav) void processUtterance(wav);
@@ -2502,7 +3365,16 @@ window.__ModuleLoader__.load({
           const providers = caps?.tts?.providers ?? [];
           const defaultTts = caps?.tts?.defaultProvider || 'edge';
           const defaultVoice = caps?.tts?.defaultVoice || '';
-          const resolvedProvider = providers.some(p => p.id === ttsProvider) ? ttsProvider : defaultTts;
+          const savedProfile = !userPinnedTts
+            ? (activeAgent?.voiceProfile || caps?.agentProfiles?.[activeAgent?.agentId] || caps?.agentProfiles?.[activeAgent?.agentKey])
+            : null;
+          if (savedProfile) {
+            if (savedProfile.provider && providers.some(p => p.id === savedProfile.provider && p.ready)) ttsProvider = savedProfile.provider;
+            if (savedProfile.voice) ttsVoice = savedProfile.voice;
+            if (savedProfile.rate !== undefined) ttsRate = Number(savedProfile.rate) || 1;
+            if (savedProfile.pitch !== undefined) ttsPitch = Number(savedProfile.pitch) || 0;
+          }
+          const resolvedProvider = providers.some(p => p.id === ttsProvider && p.ready) ? ttsProvider : defaultTts;
           if (resolvedProvider !== ttsProvider) {
             ttsProvider = resolvedProvider;
             ttsVoice = resolvedProvider === defaultTts ? defaultVoice : '';
@@ -2515,6 +3387,8 @@ window.__ModuleLoader__.load({
             preparingStt: mvIsSttPreparing(stt),
             ttsProvider: resolvedProvider,
             ttsVoice,
+            ttsRate,
+            ttsPitch,
           });
           return caps;
         } catch {
@@ -2556,7 +3430,15 @@ window.__ModuleLoader__.load({
           mode = 'vad';
           pttRecording = false;
           localFallback = false;
+          userPinnedTts = false;
+          ttsProvider = agent?.voiceProfile?.provider || 'edge';
+          ttsVoice = agent?.voiceProfile?.voice || '';
+          ttsRate = agent?.voiceProfile?.rate ?? 1;
+          ttsPitch = agent?.voiceProfile?.pitch ?? 0;
           history = [];
+          callbackBundles.clear();
+          deferredCallbacks = [];
+          emitState({ bgTask: null });
           const caps = await refreshCapabilities(signal);
           signal.throwIfAborted();
           if (myConnect !== connectSeq || disposed) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -2574,6 +3456,15 @@ window.__ModuleLoader__.load({
             localFallback = true;
             emitState({ fallbackLocal: true, phase: 'notes', message: '当前环境不支持麦克风采集，已切换本地笔记模式。' });
             return;
+          }
+          if (caps?.warmupSupported) {
+            void liveFetchJson('marshal/voice/warmup', {
+              agentKey: agent?.agentKey,
+              provider: ttsProvider,
+            }, callAbort.signal).catch(() => {});
+          }
+          if (caps?.voiceEventsSupported && agent?.agentKey) {
+            startVoiceEventsLoop(agent.agentKey, callAbort.signal);
           }
           let micStream = null;
           let localCtx = null;
@@ -2606,8 +3497,27 @@ window.__ModuleLoader__.load({
             localSource.connect(localProcessor);
             localProcessor.connect(localSink);
             localSink.connect(localCtx.destination);
+            let localOsc = null;
+            let localOscGain = null;
+            if (typeof localCtx.createOscillator === 'function' && typeof localCtx.createGain === 'function') {
+              try {
+                localOsc = localCtx.createOscillator();
+                localOscGain = localCtx.createGain();
+                localOsc.type = 'sine';
+                if (localOsc.frequency) localOsc.frequency.value = 24;
+                localOscGain.gain.value = 0.00004;
+                localOsc.connect(localOscGain);
+                localOscGain.connect(localCtx.destination);
+                localOsc.start?.(0);
+              } catch {
+                localOsc = null;
+                localOscGain = null;
+              }
+            }
             if (typeof localCtx.resume === 'function') { try { await localCtx.resume(); } catch {} }
             if (signal.aborted || disposed || myConnect !== connectSeq) {
+              try { localOsc?.stop?.(); localOsc?.disconnect?.(); } catch {}
+              try { localOscGain?.disconnect?.(); } catch {}
               try { localProcessor.onaudioprocess = null; localProcessor.disconnect(); } catch {}
               try { localSource.disconnect(); } catch {}
               try { localSink.disconnect(); } catch {}
@@ -2621,6 +3531,8 @@ window.__ModuleLoader__.load({
             sourceNode = localSource;
             processorNode = localProcessor;
             sinkGain = localSink;
+            keepAliveOsc = localOsc;
+            keepAliveGain = localOscGain;
             micStream = null;
             localCtx = null;
             setPhase('listening');
@@ -2641,6 +3553,7 @@ window.__ModuleLoader__.load({
             }
           }
           if (muted) {
+            clearPendingContinuation();
             const wasPttRecording = pttRecording;
             inSpeech = false; speechChunks = []; preRoll = [];
             speechMs = 0; captureMs = 0; silenceMs = 0; bargeMs = 0; pttRecording = false;
@@ -2649,6 +3562,7 @@ window.__ModuleLoader__.load({
           }
         },
         setMode(nextMode) {
+          clearPendingContinuation();
           mode = nextMode;
           inSpeech = false; speechChunks = []; speechMs = 0; captureMs = 0; silenceMs = 0; pttRecording = false;
           if (phase !== 'speaking' && phase !== 'thinking' && phase !== 'transcribing') {
@@ -2675,11 +3589,50 @@ window.__ModuleLoader__.load({
             else setPhase('ptt');
           }
         },
-        setTts({ provider, voice }) {
+        setTts({ provider, voice, rate, pitch, persist }) {
+          userPinnedTts = true;
           const changed = Boolean(provider && provider !== ttsProvider);
           if (provider) ttsProvider = provider;
           if (voice !== undefined) ttsVoice = voice;
           else if (changed) ttsVoice = '';
+          if (rate !== undefined) ttsRate = Number(rate) || 1;
+          if (pitch !== undefined) ttsPitch = Number(pitch) || 0;
+          if (persist && activeAgent?.agentKey && callAbort && !callAbort.signal.aborted) {
+            void liveFetchJson('marshal/voice/agent-profile', {
+              agentKey: activeAgent.agentKey,
+              provider: ttsProvider,
+              voice: ttsVoice,
+              rate: ttsRate,
+              pitch: ttsPitch,
+            }, callAbort.signal).catch(() => {});
+          }
+        },
+        async previewVoice(sampleText) {
+          if (disposed || !callAbort || callAbort.signal.aborted) return;
+          const mySeq = ++playbackSeq;
+          stopAudioPlayback();
+          playQueue = [];
+          const previewLine = sampleText || ('你好，我是' + (activeAgent?.name || '智能体') + '，当前音色已就绪。');
+          try {
+            const response = await mvVoiceAuthFetch('marshal/voice/tts', {
+              provider: ttsProvider,
+              voice: ttsVoice || undefined,
+              ...(ttsRate !== 1 ? { rate: ttsRate } : {}),
+              ...(ttsPitch !== 0 ? { pitch: ttsPitch } : {}),
+              text: previewLine,
+            }, callAbort.signal, getFetch());
+            if (!response.ok || disposed || mySeq !== playbackSeq) return;
+            const decoded = await predecodeAudioBlob(await response.blob());
+            if (decoded && !disposed && mySeq === playbackSeq) {
+              setPhase('speaking');
+              await playBlob(decoded, mySeq, { leadIn: true });
+              if (!disposed && mySeq === playbackSeq && !turnAbort) {
+                setPhase(localFallback ? 'notes' : (mode === 'ptt' ? 'ptt' : 'listening'));
+              }
+            }
+          } catch {
+            emitState({ message: '音色试听失败，请检查当前语音引擎配置。' });
+          }
         },
         interrupt() {
           cancelTurn();
@@ -2745,6 +3698,8 @@ window.__ModuleLoader__.load({
           cancelTurn();
           releaseCapture();
           history = [];
+          callbackBundles.clear();
+          deferredCallbacks = [];
         },
       });
     }
@@ -2829,7 +3784,7 @@ window.__ModuleLoader__.load({
         h(MvButton, { icon: call.expanded ? 'down' : 'phone', label: label, className: 'mv-capsule',
           'aria-expanded': call.expanded, 'aria-controls': call.expanded ? 'marshal-voice-detail' : undefined,
           onClick: () => voice.setExpanded(!call.expanded) },
-          (phaseLabel || label) + ' · ' + call.agent.name, h(MvVoiceTimer, { call })),
+          (phaseLabel || label) + (call.bgTask?.status === 'running' ? ' · 办差中' : '') + ' · ' + call.agent.name, h(MvVoiceTimer, { call })),
         call.expanded && (summary ? h(MarshalVoiceSummaryCard, { voice, call, guidanceRuntime })
           : h('section', { id: 'marshal-voice-detail', className: 'mv-voice-panel mv-stack', role: 'region', 'aria-label': '语音小会话' },
             h('div', { className: 'mv-line' },
@@ -2838,6 +3793,17 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'mv-muted', role: 'status' }, phaseLabel ? label + ' · ' + phaseLabel : label))),
             !isLocal && call.status === 'active' && h('div', { className: 'mv-voice-meter', 'aria-hidden': true },
               h('div', { className: 'mv-voice-meter-fill', style: { width: Math.round((call.level || 0) * 100) + '%' } })),
+            !isLocal && call.bgTask && call.bgTask.task && h('div', {
+              className: 'mv-voice-task-bar',
+              'data-status': call.bgTask.status || 'running',
+              role: 'status',
+              'aria-live': 'polite',
+            },
+              h('div', { className: 'mv-line' },
+                h('span', { className: 'mv-voice-task-dot', 'aria-hidden': true }),
+                h('strong', null, call.bgTask.status === 'running' ? '后台办差中' : call.bgTask.status === 'failed' ? '后台执行异常' : '后台办差已完成'),
+                h('span', { className: 'mv-muted' }, call.bgTask.stepLabel || '')),
+              h('div', { className: 'mv-muted mv-voice-task-desc' }, '任务：' + call.bgTask.task)),
             !isLocal && call.sttNeedsPrepare && h('div', { className: 'mv-voice-banner' },
               h('span', null, call.preparingStt
                 ? ('正在准备 SenseVoice 语音识别模型' + (sttProgress !== null ? '（' + sttProgress + '%）' : '') + '…')
@@ -2849,15 +3815,54 @@ window.__ModuleLoader__.load({
                 onClick: () => voice.setMode('vad') }),
               h(MvButton, { className: 'mv-chip', label: '按住说话', 'aria-pressed': call.mode === 'ptt',
                 onClick: () => voice.setMode('ptt') }),
-              ttsProviders.filter(item => item.id === 'edge' || item.id === 'local' || item.id === 'system').map(item =>
+              ttsProviders.filter(item => item.id === 'edge' || item.id === 'local' || item.id === 'custom' || item.id === 'system').map(item =>
                 h(MvButton, {
                   key: item.id, className: 'mv-chip',
-                  label: item.id === 'edge' ? 'T1 神经语音' : item.id === 'local' ? 'T2 本地离线' : '系统离线',
+                  label: item.id === 'edge' ? 'T1 神经语音' : item.id === 'local' ? 'T2 本地离线' : item.id === 'custom' ? 'T3 克隆接口' : '系统离线',
                   title: item.ready ? item.label : (item.installHint || item.reason || '未就绪'),
                   disabled: !item.ready,
                   'aria-pressed': call.ttsProvider === item.id,
-                  onClick: () => voice.setTts(item.id),
+                  onClick: () => {
+                    const firstVoice = item.voices?.[0]?.id || '';
+                    voice.setTts({ provider: item.id, voice: firstVoice, persist: Boolean(call.capabilities?.warmupSupported) });
+                  },
                 }))),
+            !isLocal && call.status === 'active' && (() => {
+              const activeProv = ttsProviders.find(p => p.id === call.ttsProvider);
+              const voices = activeProv?.voices ?? [];
+              if (!voices.length) return null;
+              return h('div', { className: 'mv-voice-controls', role: 'group', 'aria-label': '音色与韵律' },
+                h('select', {
+                  'aria-label': '通话音色',
+                  className: 'mv-field',
+                  style: { width: 'auto', minWidth: 148, padding: '4px 8px', fontSize: 12 },
+                  value: call.ttsVoice || voices[0]?.id || '',
+                  onChange: event => voice.setTts({ provider: call.ttsProvider, voice: event.target.value, persist: true }),
+                }, ...voices.map(v => h('option', { key: v.id, value: v.id }, v.label || v.id))),
+                h('select', {
+                  'aria-label': '通话语速',
+                  className: 'mv-field',
+                  style: { width: 'auto', padding: '4px 6px', fontSize: 12 },
+                  value: String(call.ttsRate ?? 1),
+                  onChange: event => voice.setTts({ rate: Number(event.target.value), persist: true }),
+                },
+                  h('option', { value: '0.85' }, '0.85x 沉稳'),
+                  h('option', { value: '1' }, '1.0x 标准'),
+                  h('option', { value: '1.12' }, '1.12x 干练'),
+                  h('option', { value: '1.25' }, '1.25x 快速')),
+                call.ttsProvider !== 'system' && call.ttsProvider !== 'local' && h('select', {
+                  'aria-label': '通话音调',
+                  className: 'mv-field',
+                  style: { width: 'auto', padding: '4px 6px', fontSize: 12 },
+                  value: String(call.ttsPitch ?? 0),
+                  onChange: event => voice.setTts({ pitch: Number(event.target.value), persist: true }),
+                },
+                  h('option', { value: '-10' }, '低沉 -10Hz'),
+                  h('option', { value: '-5' }, '浑厚 -5Hz'),
+                  h('option', { value: '0' }, '原声 0Hz'),
+                  h('option', { value: '5' }, '清亮 +5Hz')),
+                h(MvButton, { className: 'mv-chip', label: '试听', onClick: () => voice.previewVoice() }));
+            })(),
             !isLocal && call.status === 'active' && call.mode === 'ptt' && h(MvButton, {
               icon: 'mic', className: 'mv-voice-ptt',
               label: call.pttActive ? '松开发送' : '按住说话（或按住空格）',
@@ -2898,20 +3903,8 @@ window.__ModuleLoader__.load({
     // Each agent owns ~/.dsh-marshal/agents/<name>. Make it a Host Workspace and pin it on
     // the agent's squad before a run, so the agents plugin starts the session bound and
     // the composer never asks which Workspace to use. Best effort: failure keeps the picker.
-    async function mvEnsureAgentWorkspace(teamId, name, signal) {
-      if (!teamId || !name || signal?.aborted) return undefined;
-      try {
-        const result = await fetchJson('marshal/agents/agent-workspace', { name }, true, signal);
-        const workspaceId = result?.workspaceId;
-        if (!workspaceId) return undefined;
-        const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
-        const team = (state?.teams ?? []).find(row => row?.id === teamId);
-        if (!team || team.workspaceId === workspaceId) return team ? workspaceId : undefined;
-        const draft = { id: team.id, name: team.name, workspaceId };
-        for (const key of ['description', 'leadPreset', 'order']) if (team[key] !== undefined) draft[key] = team[key];
-        await fetchJson('dsh-agents/api/team', { team: draft }, false, signal);
-        return workspaceId;
-      } catch { return undefined; }
+    async function mvEnsureAgentWorkspace() {
+      return undefined;
     }
     // A host that installs the standalone @linxin666/dsh-agents plugin serves its
     // own /api/run, whose body refuses any field it does not read. Only the bundled
@@ -2990,8 +3983,6 @@ window.__ModuleLoader__.load({
           }
           return false;
         };
-        // Pin the agent's own Workspace first, so a session created below starts bound.
-        if (!sessionId) await mvEnsureAgentWorkspace(agent.teamId, agent.name, signal);
         if (signal?.aborted) return;
         const resolved = sessionId ?? (onOpenAgentDirect ? await onOpenAgentDirect(agent, signal) :
           mvSessionId((await mvRead(mvAgentQuery('agent-direct-sessions', agent.agentKey), signal))?.mainSession));
@@ -3522,7 +4513,404 @@ window.__ModuleLoader__.load({
             h(MvButton, { type: 'submit', icon: 'send', className: 'mv-guidance-action', label: busy ? '正在同步…' : '确认同步指导',
               disabled: busy || cannotSubmit }))));
     }
-    function AgentDirectChatsView({ openSession, mvOpenDirect, onOpenAgents, initialAgentId = '' }) {
+    function parseDirectSseFrame(raw, onFrame) {
+      let event = 'message';
+      const dataLines = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || line.startsWith(':')) continue;
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') dataLines.push(value);
+      }
+      if (event !== 'frame' || !dataLines.length) return;
+      try { onFrame(JSON.parse(dataLines.join('\n'))); } catch { /* ignore malformed frame */ }
+    }
+
+    function streamDirectSessionFrames(sessionId, signal, onFrame, onReconnected) {
+      const delays = [1000, 2000, 5000];
+      let retry = 0;
+      let timer;
+      let refreshedOnce = false;
+      let rejectedProof;
+      let everConnected = false;
+
+      const clearTimer = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+      signal.addEventListener('abort', clearTimer, { once: true });
+
+      const loop = async () => {
+        while (!signal.aborted) {
+          let openedAt;
+          try {
+            const proof = rejectedProof !== undefined
+              ? await ensureMemorySession(rejectedProof, signal)
+              : (nativeMemory ? await ensureMemorySession(undefined, signal) : (memoryProof() ?? await ensureMemorySession(undefined, signal)));
+            rejectedProof = undefined;
+            if (signal.aborted) return;
+            const url = new URL('marshal/agents/direct-session/stream?' + new URLSearchParams({ sessionId }), document.baseURI);
+            const response = await fetch(url, {
+              headers: {
+                accept: 'text/event-stream',
+                ...(typeof proof === 'string' ? { 'x-marshal-csrf': proof } : proof),
+              },
+              credentials: 'same-origin',
+              signal,
+            });
+            if (signal.aborted) { void response.body?.cancel().catch(() => {}); return; }
+            if (!response.ok) {
+              void response.body?.cancel().catch(() => {});
+              if (marshalAuthDenied(response.status) && !refreshedOnce) {
+                refreshedOnce = true;
+                rejectedProof = proof;
+                if (nativeMemory && desktopMemorySession === proof) desktopMemorySession = undefined;
+                continue;
+              }
+              if (marshalAuthDenied(response.status)) return;
+            } else if (response.body) {
+              refreshedOnce = false;
+              openedAt = Date.now();
+              if (everConnected) onReconnected?.();
+              everConnected = true;
+              const reader = response.body.getReader();
+              const decoder = new TextDecoder();
+              let buffer = '';
+              try {
+                while (!signal.aborted) {
+                  const { value, done } = await reader.read();
+                  if (done || signal.aborted) break;
+                  buffer += decoder.decode(value, { stream: true });
+                  const chunks = buffer.split(/\r?\n\r?\n/);
+                  buffer = chunks.pop();
+                  for (const chunk of chunks) {
+                    if (signal.aborted) break;
+                    parseDirectSseFrame(chunk, onFrame);
+                  }
+                  if (buffer.length > 1_048_576) break;
+                }
+              } finally {
+                void reader.cancel().catch(() => {});
+                reader.releaseLock();
+              }
+            }
+          } catch (err) {
+            if (signal.aborted || marshalAuthDenied(err?.status)) return;
+          }
+          if (signal.aborted) return;
+          if (openedAt !== undefined && Date.now() - openedAt >= 30_000) retry = 0;
+          const wait = delays[Math.min(retry++, delays.length - 1)];
+          await new Promise(resolve => {
+            timer = setTimeout(() => { timer = undefined; resolve(); }, wait);
+            signal.addEventListener('abort', resolve, { once: true });
+          });
+        }
+      };
+
+      void loop();
+    }
+
+    function MarshalAgentEmbeddedPane({ agent, initialSessionId = '', marshalContext, SessionProvider, renderSlot,
+      openSession, onStartVoice, onOpenMemory, onShowHistory, historyItems = [] }) {
+      const [sessionInfo, setSessionInfo] = React.useState(null);
+      const [binding, setBinding] = React.useState(null);
+      const [isNativeDirect, setIsNativeDirect] = React.useState(false);
+      const [loading, setLoading] = React.useState(true);
+      const [error, setError] = React.useState('');
+      const [catalog, setCatalog] = React.useState(null);
+      const [selection, setSelection] = React.useState({ model: '', reasoning: '' });
+      const [drawerOpen, setDrawerOpen] = React.useState(Boolean(agent?.isPrimary));
+      const [steerDrafts, setSteerDrafts] = React.useState({});
+      const [steerBusyId, setSteerBusyId] = React.useState('');
+      const [steerNotice, setSteerNotice] = React.useState('');
+      const bridgeRef = React.useRef(null);
+      const selectionRef = React.useRef(selection);
+      selectionRef.current = selection;
+
+      const agentKey = agent?.agentKey || (agent?.squadId && agent?.id ? agent.squadId + '/' + agent.id : agent?.teamId && agent?.agentId ? agent.teamId + '/' + agent.agentId : '');
+
+      const openTargetSession = React.useCallback(async (opts = {}) => {
+        if (!agentKey) return;
+        setLoading(true);
+        setError('');
+        try {
+          const opened = await fetchJson('marshal/agents/direct-open', {
+            agentKey,
+            ...(opts.forceNew ? { forceNew: true } : {}),
+          }, true);
+          const chosenId = opts.overrideSessionId || opened?.mainSession?.id || opened?.mainSession?.sessionId;
+          if (opened?.created && typeof marshalContext?.sessions?.refresh === 'function') {
+            void Promise.resolve(marshalContext.sessions.refresh()).catch(() => {});
+          }
+          setSessionInfo({
+            sessionId: chosenId,
+            isPrimary: Boolean(opened?.agent?.isPrimary ?? agent?.isPrimary),
+            managedSessions: Array.isArray(opened?.managedSessions) ? opened.managedSessions : [],
+            subSessions: Array.isArray(opened?.subSessions) ? opened.subSessions : [],
+          });
+        } catch (err) {
+          setError(err?.message || '无法打开智能体 1:1 会话');
+        } finally {
+          setLoading(false);
+        }
+      }, [agentKey, agent?.isPrimary]);
+
+      React.useEffect(() => {
+        void openTargetSession({ overrideSessionId: initialSessionId || '' });
+      }, [openTargetSession, initialSessionId]);
+
+      React.useEffect(() => {
+        const sid = sessionInfo?.sessionId;
+        const sessionsSvc = marshalContext?.sessions;
+        if (!sid || (typeof sessionsSvc?.retain !== 'function' && typeof sessionsSvc?.retainAgentScope !== 'function')) return undefined;
+        // Bind directly to the real local DSH session when available so native
+        // file/image upload (+ menu, drag-drop, clipboard paste), attachment
+        // rendering, slash commands, and composer model controls all work.
+        // DSH 0.3.0+ gates BoundConversation transcript history on retainedFacets.conversation > 0.
+        let directRef = null;
+        let openedByRetain = false;
+        try {
+          const scopeCandidate = typeof sessionsSvc.retainAgentScope === 'function'
+            ? sessionsSvc.retainAgentScope(sid)
+            : null;
+          if (typeof sessionsSvc.retain === 'function') {
+            try {
+              const retained = sessionsSvc.retain(sid, { source: 'marshalDirect', facets: { conversation: true } });
+              if (retained?.binding?.session) {
+                directRef = retained;
+                openedByRetain = true;
+                scopeCandidate?.release?.();
+              } else {
+                retained?.release?.();
+              }
+            } catch { /* fall back to scopeCandidate */ }
+          }
+          if (!directRef && scopeCandidate) {
+            if (typeof scopeCandidate?.binding?.session?.open === 'function') {
+              directRef = scopeCandidate;
+            } else {
+              scopeCandidate?.release?.();
+            }
+          }
+        } catch { /* fall back to synthetic bridge */ }
+        if (directRef) {
+          setIsNativeDirect(true);
+          setBinding(directRef);
+          if (!openedByRetain) {
+            void Promise.resolve(directRef.binding.session.open()).catch(() => {});
+          } else {
+            directRef.ready?.catch?.(() => {});
+          }
+          return () => {
+            try { directRef.release?.(); } catch {}
+            setBinding(null);
+            setIsNativeDirect(false);
+          };
+        }
+        setIsNativeDirect(false);
+        let disposed = false;
+        let historyFrames = [];
+        let liveFrames = [];
+        let turnOpen = false;
+        let promptEpoch = 0;
+        let promptPending = false;
+        const abort = new AbortController();
+        const target = { deviceId: 'local', agent: 'dsh', sessionId: sid };
+        let bridge;
+        try {
+          bridge = createSessionBridge(marshalContext, target, async (op, args) => {
+            if (op === 'prompt') {
+              promptEpoch += 1;
+              promptPending = true;
+              try {
+                const sel = selectionRef.current;
+                const options = (sel.model || sel.reasoning) ? {
+                  ...(sel.model ? { model: sel.model } : {}),
+                  ...(sel.reasoning ? { reasoning: sel.reasoning } : {}),
+                } : undefined;
+                const res = await fetchJson('marshal/agents/direct-session/prompt', {
+                  sessionId: sid,
+                  text: args.text,
+                  requestId: args.requestId,
+                  ...(Array.isArray(args.images) && args.images.length ? { images: args.images } : {}),
+                  ...(options ? { options } : {}),
+                }, true);
+                return { ok: Boolean(res?.ok), status: res?.status || 'accepted' };
+              } finally {
+                promptPending = false;
+              }
+            }
+            if (op === 'interrupt') {
+              const res = await fetchJson('marshal/agents/direct-session/interrupt', { sessionId: sid }, true);
+              return { ok: Boolean(res?.ok) };
+            }
+            return { ok: false, code: 'unsupported' };
+          }, frame => {
+            liveFrames.push(frame);
+          });
+        } catch (err) {
+          setError(err?.message || '初始化原生聊天桥失败');
+          return undefined;
+        }
+        bridgeRef.current = bridge;
+        setBinding(bridge.reference);
+        bridge.availability(true, '');
+
+        const syncHistory = async ({ reconcile = false } = {}) => {
+          const epochAtStart = promptEpoch;
+          try {
+            const data = await fetchJson('marshal/agents/direct-session/history?' + new URLSearchParams({ sessionId: sid, limit: '100' }), undefined, true, abort.signal);
+            if (disposed || abort.signal.aborted) return;
+            historyFrames = Array.isArray(data?.frames) ? data.frames : [];
+            if (reconcile && epochAtStart === promptEpoch && !promptPending && !turnOpen && !data?.running) {
+              liveFrames = [];
+              bridge.replace(historyFrames);
+            } else {
+              bridge.replace([...historyFrames, ...liveFrames]);
+            }
+            bridge.running(Boolean(data?.running || turnOpen));
+          } catch { /* keep live stream view */ }
+        };
+
+        void syncHistory();
+
+        void fetchJson('marshal/agents/direct-session/controls?' + new URLSearchParams({ sessionId: sid }), undefined, true, abort.signal)
+          .then(ctrl => {
+            if (disposed || !ctrl) return;
+            setCatalog(ctrl);
+            if (ctrl.current) setSelection({ model: ctrl.current.model || '', reasoning: ctrl.current.reasoning || '' });
+          }).catch(() => {});
+
+        streamDirectSessionFrames(sid, abort.signal, frame => {
+          if (disposed) return;
+          liveFrames.push(frame);
+          bridge.append(frame);
+          if (frame?.kind === 'turn.started') {
+            turnOpen = true;
+            bridge.running(true);
+          }
+          if (frame?.kind === 'turn.completed') {
+            turnOpen = false;
+            bridge.running(false);
+            void syncHistory({ reconcile: true });
+          }
+        }, () => {
+          if (!disposed) void syncHistory({ reconcile: true });
+        });
+
+        return () => {
+          disposed = true;
+          abort.abort();
+          bridge.dispose();
+          if (bridgeRef.current === bridge) bridgeRef.current = null;
+          setBinding(null);
+        };
+      }, [sessionInfo?.sessionId, marshalContext]);
+
+      const sendManagedSteer = async targetSid => {
+        const text = (steerDrafts[targetSid] || '').trim();
+        if (!text || steerBusyId) return;
+        setSteerBusyId(targetSid);
+        setSteerNotice('');
+        try {
+          await fetchJson('marshal/agents/direct-session/prompt', { sessionId: targetSid, text }, true);
+          setSteerDrafts(prev => ({ ...prev, [targetSid]: '' }));
+          setSteerNotice('已将指导发送至该工作区会话');
+        } catch (err) {
+          setSteerNotice('发送失败：' + (err?.message || err));
+        } finally {
+          setSteerBusyId('');
+        }
+      };
+
+      const selectedModel = catalog?.models?.find(m => m.id === (selection.model || catalog?.current?.model));
+      const managed = sessionInfo?.managedSessions ?? [];
+      const isPrimary = Boolean(sessionInfo?.isPrimary ?? agent?.isPrimary);
+
+      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
+        h('header', { style: { padding: '10px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
+            h(Avatar, { name: agent?.name || '?', size: 30 }),
+            h('div', { style: { minWidth: 0 } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                h('strong', { style: { fontSize: 14 } }, agent?.name || '智能体'),
+                h('span', { style: { fontSize: 11, padding: '1px 7px', borderRadius: 999, border: '1px solid ' + dswTheme.border, color: dswTheme.muted } },
+                  isPrimary ? '驻机主智能体' : '专职智能体')),
+              h('div', { style: { fontSize: 11, color: dswTheme.faint } },
+                isPrimary ? ('独立记忆 · 自动统管本机 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定任何代码工作区'))),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            !isNativeDirect && catalog?.models?.length > 0 && h('select', {
+              'aria-label': '对话模型',
+              value: selection.model,
+              style: { ...uiInput, width: 'auto', maxWidth: 210, padding: '4px 8px', fontSize: 12 },
+              onChange: e => setSelection({ model: e.target.value, reasoning: '' }),
+            },
+              h('option', { value: '' }, '默认模型' + (catalog.current?.model ? ' (' + catalog.current.model.split('/').pop() + ')' : '')),
+              ...catalog.models.map(m => h('option', { key: m.id, value: m.id }, m.label))),
+            !isNativeDirect && selectedModel?.efforts?.length > 0 && h('select', {
+              'aria-label': '推理强度',
+              value: selection.reasoning,
+              style: { ...uiInput, width: 'auto', padding: '4px 8px', fontSize: 12 },
+              onChange: e => setSelection(prev => ({ ...prev, reasoning: e.target.value })),
+            },
+              h('option', { value: '' }, '默认强度'),
+              ...selectedModel.efforts.map(ef => h('option', { key: ef, value: ef }, ef))),
+            onStartVoice && h(MvButton, { icon: 'phone', label: '语音通话', onClick: () => onStartVoice(agent) }),
+            onOpenMemory && h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId || agent.id) }),
+            h(MvButton, { label: '新开单聊', disabled: loading, onClick: () => void openTargetSession({ forceNew: true }) }),
+            onShowHistory && h(MvButton, { label: '历史记录', onClick: onShowHistory }),
+            h(MvButton, {
+              label: isPrimary ? ('名下工作区会话 (' + managed.length + ')') : ('历史切换 (' + historyItems.length + ')'),
+              'aria-pressed': drawerOpen,
+              onClick: () => setDrawerOpen(v => !v),
+            }))),
+        error && h('div', { role: 'alert', style: { margin: '8px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12, color: dswTheme.danger, border: '1px solid ' + dswTheme.border } }, error),
+        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
+          h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+            loading && !binding
+              ? h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '正在连接 ' + (agent?.name || '智能体') + '…')
+              : binding && SessionProvider && renderSlot
+                ? h(SessionProvider, { session: binding, key: (sessionInfo?.sessionId || '') + ':' + (binding.sessionId || '') }, renderSlot('marshal.native.body', { canSend: true, reason: '', nativeSession: isNativeDirect }))
+                : h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '当前宿主环境未挂载嵌入式对话组件')),
+          drawerOpen && h('aside', { 'aria-label': '名下会话与切换', style: { width: 290, flexShrink: 0, borderLeft: '1px solid ' + dswTheme.border, padding: 12, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 } },
+            isPrimary && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+                h('strong', { style: { fontSize: 12 } }, '本机工作区会话 (' + managed.length + ')'),
+                h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 8px', fontSize: 11 }, onClick: () => void openTargetSession({ overrideSessionId: sessionInfo?.sessionId }) }, '刷新')),
+              steerNotice && h('div', { role: 'status', style: { fontSize: 11, color: dswTheme.muted } }, steerNotice),
+              managed.length === 0
+                ? h('p', { style: { fontSize: 12, color: dswTheme.faint, margin: 0 } }, '当前各代码工作区暂无活跃会话。你在左侧原生工作区开启的会话会自动归入此处统管。')
+                : managed.map(ms => h('div', { key: ms.id, style: { border: '1px solid ' + dswTheme.border, borderRadius: 8, padding: 9, display: 'flex', flexDirection: 'column', gap: 6 } },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                      h('span', { className: ms.running ? 'mv-online' : 'mv-muted' }, h(MvIcon, { name: 'dot', size: 10 })),
+                      h('span', { style: { fontSize: 12, fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: ms.title }, ms.title)),
+                    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11, color: dswTheme.faint } },
+                      h('span', null, (ms.workspaceTitle || '默认目录') + (ms.running ? ' · 运行中' : '')),
+                      openSession && h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 7px', fontSize: 11 }, onClick: () => openSession(ms.id) }, '进入现场')),
+                    h('div', { style: { display: 'flex', gap: 4 } },
+                      h('input', {
+                        value: steerDrafts[ms.id] || '',
+                        placeholder: '直接追发指导…',
+                        style: { ...uiInput, flex: 1, padding: '4px 7px', fontSize: 11 },
+                        onChange: e => setSteerDrafts(prev => ({ ...prev, [ms.id]: e.target.value })),
+                        onKeyDown: e => { if (e.key === 'Enter') void sendManagedSteer(ms.id); },
+                      }),
+                      h('button', { type: 'button', disabled: steerBusyId === ms.id || !(steerDrafts[ms.id] || '').trim(),
+                        style: { ...uiButton(true), padding: '4px 8px', fontSize: 11 }, onClick: () => void sendManagedSteer(ms.id) }, '发送'))))),
+            historyItems.length > 0 && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              h('strong', { style: { fontSize: 12 } }, '该智能体历史单聊'),
+              ...historyItems.slice(0, 12).map(item => h('button', {
+                key: item.sessionId,
+                type: 'button',
+                style: { ...uiButton(item.sessionId === sessionInfo?.sessionId), textAlign: 'left', padding: '6px 9px', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 2 },
+                onClick: () => setSessionInfo(prev => ({ ...(prev || {}), sessionId: item.sessionId })),
+              },
+                h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title || '单聊会话'),
+                h('span', { style: { fontSize: 10, opacity: 0.7 } }, formatSessionTime(item.updatedAt || item.createdAt))))))));
+    }
+
+    function AgentDirectChatsView({ openSession, mvOpenDirect, onOpenAgents, onOpenMemory, onStartVoice,
+      marshalContext, SessionProvider, renderSlot, initialAgentId = '', initialAgent = null }) {
       const [library, setLibrary] = React.useState(null);
       const [sessions, setSessions] = React.useState([]);
       const [selectedAgentId, setSelectedAgentId] = React.useState(initialAgentId || 'all');
@@ -3532,24 +4920,31 @@ window.__ModuleLoader__.load({
       const [renamingId, setRenamingId] = React.useState('');
       const [renameDraft, setRenameDraft] = React.useState('');
       const [summarizingId, setSummarizingId] = React.useState('');
+      const [mode, setMode] = React.useState('chat');
+      const [pickedSessionId, setPickedSessionId] = React.useState('');
 
       const load = async () => {
-        try {
-          const [lib, sess] = await Promise.all([
-            loadAgentLibrary(),
-            fetchJson('marshal/agents/sessions'),
-          ]);
-          setLibrary(lib);
-          setSessions(Array.isArray(sess?.sessions) ? sess.sessions : []);
-          setError('');
-        }
-        catch (e) { setError(friendlyError(e, '智能体单聊')); }
+        const [libRes, sessRes] = await Promise.allSettled([
+          loadAgentLibrary(),
+          fetchJson('marshal/agents/sessions'),
+        ]);
+        if (libRes.status === 'fulfilled') setLibrary(libRes.value);
+        if (sessRes.status === 'fulfilled') setSessions(Array.isArray(sessRes.value?.sessions) ? sessRes.value.sessions : []);
+        const err = sessRes.status === 'rejected' ? sessRes.reason : (libRes.status === 'rejected' ? libRes.reason : null);
+        setError(err ? friendlyError(err, '智能体单聊') : '');
       };
       React.useEffect(() => { void load(); }, []);
-      React.useEffect(() => { if (initialAgentId) setSelectedAgentId(initialAgentId); }, [initialAgentId]);
+      React.useEffect(() => {
+        if (initialAgentId) { setSelectedAgentId(initialAgentId); setMode('chat'); setPickedSessionId(''); }
+      }, [initialAgentId]);
 
       const agents = library?.agents ?? [];
-      const selectedAgent = selectedAgentId !== 'all' ? agents.find(a => a.id === selectedAgentId) : undefined;
+      const foundAgent = selectedAgentId !== 'all' ? agents.find(a => a.id === selectedAgentId) : undefined;
+      const fallbackAgent = selectedAgentId !== 'all' && initialAgent && (initialAgent.agentId === selectedAgentId || initialAgent.id === selectedAgentId) ? initialAgent : undefined;
+      const selectedAgent = (foundAgent || fallbackAgent)
+        ? { ...fallbackAgent, ...foundAgent, isPrimary: Boolean(foundAgent?.isPrimary || fallbackAgent?.isPrimary) }
+        : undefined;
+      const canEmbedOfficial = Boolean(selectedAgent && SessionProvider && renderSlot && (typeof marshalContext?.sessions?.retain === 'function' || typeof marshalContext?.sessions?.retainAgentScope === 'function'));
       const countForAgent = agent => sessions.filter(s => s.memberId === agent.id || (s.teamId === agent.squadId && s.agentName === agent.name)).length;
 
       const filtered = React.useMemo(() => {
@@ -3594,15 +4989,15 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError('');
         try {
-          // Pin the agent's own Workspace first: an unbound session makes the composer ask.
-          await mvEnsureAgentWorkspace(agent.squadId, agent.name);
-          const data = await fetchJson('dsh-agents/api/run', { teamId: agent.squadId, memberId: agent.id });
+          const data = await fetchJson('dsh-agents/api/run', { teamId: agent.squadId ?? agent.teamId, memberId: agent.id ?? agent.agentId, purpose: 'direct' })
+            .catch(() => fetchJson('dsh-agents/api/run', { teamId: agent.squadId ?? agent.teamId, memberId: agent.id ?? agent.agentId }));
           const sessionId = data?.run?.sessionId;
           if (!sessionId) throw new Error('未能创建会话');
           await load();
-          openSession && openSession(sessionId);
+          if (canEmbedOfficial) { setPickedSessionId(sessionId); setMode('chat'); }
+          else if (openSession) openSession(sessionId);
         }
-        catch (e) { setError('新建闲聊失败：' + (e.message || e)); }
+        catch (e) { setError('新建单聊失败：' + (e.message || e)); }
         finally { setBusy(false); }
       };
 
@@ -3612,22 +5007,37 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             style: { ...tabStyle(selectedAgentId === 'all'), textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px' },
-            onClick: () => setSelectedAgentId('all'),
-          }, h('span', null, '全部闲聊'), h('span', { style: { fontSize: 11, opacity: .65 } }, String(sessions.length))),
+            onClick: () => { setSelectedAgentId('all'); setMode('history'); },
+          }, h('span', null, '全部历史单聊'), h('span', { style: { fontSize: 11, opacity: .65 } }, String(sessions.length))),
           agents.map(agent => h('button', {
             key: agent.id, type: 'button',
             style: { ...tabStyle(selectedAgentId === agent.id), textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px' },
-            onClick: () => setSelectedAgentId(agent.id),
+            onClick: () => { setSelectedAgentId(agent.id); setMode('chat'); setPickedSessionId(''); },
           },
             h(Avatar, { name: agent.name, size: 22 }),
             h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, agent.name),
             h('span', { style: { fontSize: 11, opacity: .65 } }, String(countForAgent(agent)))))),
-        h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+        canEmbedOfficial && mode === 'chat'
+          ? h(MarshalAgentEmbeddedPane, {
+              key: (selectedAgent.id ?? selectedAgent.agentId ?? selectedAgent.agentKey) + ':' + (pickedSessionId || 'main'),
+              agent: selectedAgent,
+              initialSessionId: pickedSessionId,
+              marshalContext,
+              SessionProvider,
+              renderSlot,
+              openSession,
+              onStartVoice,
+              onOpenMemory,
+              onShowHistory: () => setMode('history'),
+              historyItems: filtered,
+            })
+          : h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
           h('div', { style: { padding: '12px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-            h('div', { style: { fontSize: 14, fontWeight: 600 } }, selectedAgent ? selectedAgent.name + ' · 闲聊历史' : '全部智能体单聊历史'),
+            h('div', { style: { fontSize: 14, fontWeight: 600 } }, selectedAgent ? selectedAgent.name + ' · 单聊历史' : '全部智能体单聊历史'),
             h('input', { value: search, onChange: event => setSearch(event.target.value), placeholder: '搜索历史会话标题或智能体…', style: { ...uiInput, width: 220, marginLeft: 'auto' } }),
-            selectedAgent && mvOpenDirect && h(mvDirectLink, { key: selectedAgent.id, agent: selectedAgent, open: mvOpenDirect }),
-            selectedAgent && h('button', { type: 'button', disabled: busy, style: uiButton(true), onClick: () => { void startNewChat(selectedAgent); } }, busy ? '创建中…' : '＋ 新建闲聊'),
+            canEmbedOfficial && h('button', { type: 'button', style: uiButton(true), onClick: () => setMode('chat') }, '返回实时对话'),
+            !canEmbedOfficial && selectedAgent && mvOpenDirect && h(mvDirectLink, { key: selectedAgent.id, agent: selectedAgent, open: mvOpenDirect }),
+            selectedAgent && h('button', { type: 'button', disabled: busy, style: uiButton(false), onClick: () => { void startNewChat(selectedAgent); } }, busy ? '创建中…' : '＋ 新建单聊'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => { void load(); } }, '刷新')),
           error && h('div', { style: { padding: '8px 16px', color: dswTheme.danger, fontSize: 12 } }, error),
           h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 8 } },
@@ -3641,7 +5051,11 @@ window.__ModuleLoader__.load({
               : filtered.map(item => h('div', {
                 key: item.sessionId,
                 style: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', borderRadius: 10, border: '1px solid ' + dswTheme.border, background: dswTheme.layer, cursor: renamingId === item.sessionId ? 'default' : 'pointer' },
-                onClick: () => { if (renamingId !== item.sessionId) openSession && openSession(item.sessionId); },
+                onClick: () => {
+                  if (renamingId === item.sessionId) return;
+                  if (canEmbedOfficial) { setPickedSessionId(item.sessionId); setMode('chat'); }
+                  else if (openSession) openSession(item.sessionId);
+                },
               },
                 h(Avatar, { name: item.agentName || '?', size: 30 }),
                 h('div', { style: { flex: 1, minWidth: 0 } },
@@ -3667,7 +5081,7 @@ window.__ModuleLoader__.load({
                     [item.agentName || '智能体', formatSessionTime(item.updatedAt || item.createdAt), item.sessionId.slice(0, 8)].filter(Boolean).join(' · '))),
                 renamingId !== item.sessionId && h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 }, onClick: e => e.stopPropagation() },
                   h('button', { type: 'button', title: '手动重命名', style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { setRenamingId(item.sessionId); setRenameDraft(item.title || ''); } }, '重命名'),
-                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '✨ 总结'),
+                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '自动总结'),
                   h('button', { type: 'button', style: { ...uiButton(false), padding: '5px 10px', fontSize: 11 }, onClick: () => openSession && openSession(item.sessionId) }, '打开')))))));
     }
 
@@ -3866,7 +5280,14 @@ window.__ModuleLoader__.load({
       const [chatSection, setChatSection] = React.useState(initialNav.chatSection || '');
       const [groupSub, setGroupSub] = React.useState(initialNav.groupSub || 'local');
       const [agentSub, setAgentSub] = React.useState(initialNav.agentSub || 'pool');
-      const [memoryTarget, setMemoryTarget] = React.useState({ agentId: '', layer: '' });
+      const [memoryTarget, setMemoryTarget] = React.useState(() => {
+        if (pendingMemoryTarget) {
+          const next = pendingMemoryTarget;
+          pendingMemoryTarget = null;
+          return next;
+        }
+        return { agentId: '', layer: '' };
+      });
       const [roomTask, setRoomTask] = React.useState(null);
       const [focusedTask, focusTask] = React.useState('');
       const [deviceDrawerOpen, setDeviceDrawerOpen] = React.useState(false);
@@ -3886,8 +5307,19 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onTab = event => { if (event && typeof event.detail === 'string') chooseTab(event.detail); };
+        const onMemory = event => {
+          const detail = event?.detail;
+          if (detail && typeof detail === 'object') {
+            pendingMemoryTarget = null;
+            openAgentMemory(detail.agentId || '', detail.layer || 'agent');
+          }
+        };
         window.addEventListener('marshal:tab', onTab);
-        return () => { window.removeEventListener('marshal:tab', onTab); };
+        window.addEventListener('marshal:memory', onMemory);
+        return () => {
+          window.removeEventListener('marshal:tab', onTab);
+          window.removeEventListener('marshal:memory', onMemory);
+        };
       }, []);
 
       const [hub, refreshDeviceStatus] = mvUseHubSnapshot(MV_HUB_MONITOR_TOPICS, MV_HUB_CHROME_READS, attempt);
@@ -4153,7 +5585,7 @@ window.__ModuleLoader__.load({
                   ? h(GroupsPage, { openSession, onOpenAgents: () => chooseTab('agents') })
                   : h(CrossGroupsPage))),
             chatSection === 'direct' && h(MarshalErrorBoundary, { resetKey: 'direct' },
-              h(AgentDirectChatsView, { openSession, mvOpenDirect, onOpenAgents: () => chooseTab('agents') })),
+              h(AgentDirectChatsView, { openSession, mvOpenDirect, marshalContext, SessionProvider, renderSlot, onStartVoice: mvStartVoice, onOpenMemory: id => openAgentMemory(id, 'agent'), onOpenAgents: () => chooseTab('agents') })),
             chatSection === 'remote' && h('div', { style: { display: 'flex', flex: 1, minHeight: 0 } },
               address && h('iframe', { ref: iframe, onLoad: connect, title: '调度官设备与群聊', src: address,
                 sandbox: 'allow-scripts allow-same-origin allow-forms', allow: 'clipboard-write', referrerPolicy: 'no-referrer',
@@ -4267,6 +5699,7 @@ window.__ModuleLoader__.load({
     const nativeMemory = window.location.protocol === 'dsh-app:' && window.location.hostname === 'app';
     let desktopMemorySession;
     let memorySessionFlight;
+    let preferMarshalAgentsRoute = false;
     function readBrowserCookie(name) {
       const parts = String(document.cookie || '').split(';');
       for (const part of parts) {
@@ -4335,7 +5768,13 @@ window.__ModuleLoader__.load({
       }
     }
     async function fetchJson(path, body, workspaceAuth = false, signal, beforeSend) {
-      const memory = String(path).startsWith('marshal/memory') && !String(path).startsWith('marshal/memory/session');
+      const rawPath = String(path);
+      const isAgentsApi = rawPath.startsWith('dsh-agents/api/');
+      const fallbackAgentsPath = isAgentsApi ? 'marshal/agents/' + rawPath.slice('dsh-agents/api/'.length) : null;
+      if (isAgentsApi && preferMarshalAgentsRoute) {
+        return fetchJson(fallbackAgentsPath, body, true, signal, beforeSend);
+      }
+      const memory = rawPath.startsWith('marshal/memory') && !rawPath.startsWith('marshal/memory/session');
       const authenticated = memory || workspaceAuth;
       const url = new URL(path, document.baseURI);
       const send = proof => {
@@ -4356,14 +5795,21 @@ window.__ModuleLoader__.load({
       const proof = authenticated ? await ensureMemorySession(undefined, signal) : undefined;
       let response = await send(proof);
       let data = await readJson(response);
-      if (authenticated && (response.status === 401 || data?.code === 'memory-csrf-mismatch')) {
+      if (authenticated && (response.status === 401 || data?.code === 'unauthorized' || data?.code === 'memory-csrf-mismatch')) {
         signal?.throwIfAborted();
         beforeSend?.();
         response = await send(await ensureMemorySession(proof, signal));
         data = await readJson(response);
       }
+      if (isAgentsApi && !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)) {
+        try {
+          const fallbackData = await fetchJson(fallbackAgentsPath, body, true, signal, beforeSend);
+          preferMarshalAgentsRoute = true;
+          return fallbackData;
+        } catch { /* fall through and report original error */ }
+      }
       if (!response.ok || data?.ok === false) throw requestError(response, data, authenticated);
-      if (body !== undefined && String(path).startsWith('dsh-agents/api/')) {
+      if (body !== undefined && (isAgentsApi || rawPath.startsWith('marshal/agents/'))) {
         try { window.dispatchEvent(new CustomEvent('marshal:agents-changed')); } catch {}
       }
       return data;
@@ -4375,7 +5821,38 @@ window.__ModuleLoader__.load({
     }
 
     async function loadAgentLibrary(signal, mvAllTeams = false) {
-      const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      let state;
+      try {
+        state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      } catch (err) {
+        if (signal?.aborted || ![401, 403, 404, 503].includes(err?.status)) throw err;
+        let overview, wsFallback;
+        try {
+          [overview, wsFallback] = await Promise.all([
+            fetchJson('marshal/desktop/overview', undefined, true, signal),
+            fetchJson('marshal/task-rooms/workspaces', undefined, true, signal).catch(() => ({ workspaces: [] })),
+          ]);
+        } catch { throw err; }
+        const fallbackWorkspaces = Array.isArray(wsFallback?.workspaces) ? wsFallback.workspaces : [];
+        const items = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const fallbackAgents = items
+          .filter(item => mvAllTeams || item?.resident !== false)
+          .map(item => ({
+            id: item.agentId || item.id,
+            agentId: item.agentId || item.id,
+            agentKey: item.agentKey,
+            squadId: item.teamId,
+            teamId: item.teamId,
+            name: item.name,
+            model: item.model,
+            permission: item.permission,
+            brief: item.brief,
+            workspaceId: item.workspaceId,
+            workspace: fallbackWorkspaces.find(w => w.id === item.workspaceId),
+            isPrimary: Boolean(item.isPrimary),
+          }));
+        return { agents: fallbackAgents, workspaces: fallbackWorkspaces, presets: [], models: [], runs: [] };
+      }
       const workspaces = state.workspaces || [];
       const agents = [];
       for (const team of state.teams || []) {
@@ -7763,7 +9240,646 @@ window.__ModuleLoader__.load({
             }));
         }));
     }
-    const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed'];
+    function mvImStateLabel(st) {
+      return st === 'online' ? '● 在线直连中'
+        : st === 'connecting' ? '● 正在连接…'
+        : st === 'reconnecting' ? '● 断线重连中…'
+        : st === 'paused' ? '● 凭证已过期（请重新扫码）'
+        : st === 'error' ? '● 连接异常'
+        : '○ 未连接';
+    }
+
+    function mvExtractWechatBots(wx) {
+      if (!wx || typeof wx !== 'object') return [];
+      if (Array.isArray(wx.bots)) return wx.bots;
+      if (wx.bound) {
+        return [{
+          id: 'wechat-primary',
+          name: '微信 · ' + (wx.defaultAgentName || '丞相'),
+          accountId: wx.accountId || '',
+          userId: wx.userId || '',
+          agentKey: wx.defaultAgentKey || '',
+          agentName: wx.defaultAgentName || '丞相',
+          voiceReplyMode: wx.voiceReplyMode || 'auto',
+          state: wx.state || 'disconnected',
+          error: wx.error || '',
+          bound: true,
+          enabled: wx.enabled !== false,
+        }];
+      }
+      return [];
+    }
+
+    function MarshalAgentImInlinePanel({ agent, imState, onRefreshIm }) {
+      const [busy, setBusy] = React.useState(false);
+      const [notice, setNotice] = React.useState('');
+      const [error, setError] = React.useState('');
+      const [verifyCode, setVerifyCode] = React.useState('');
+      const [bindOwnerMode, setBindOwnerMode] = React.useState('self');
+      const [fsDomain, setFsDomain] = React.useState('feishu');
+      const [manualOpen, setManualOpen] = React.useState(false);
+      const [fsDraft, setFsDraft] = React.useState({ name: '', appId: '', appSecret: '', voiceReplyMode: 'auto' });
+
+      const agentKey = agent?.agentKey || (agent?.teamId + '/' + agent?.agentId) || '';
+      const agentName = agent?.name || agent?.agentId || '智能体';
+      const wx = imState?.wechat || {};
+      const fs = imState?.feishu || { bots: [], provision: {} };
+      const wxBots = mvExtractWechatBots(wx);
+      const fsBots = Array.isArray(fs.bots) ? fs.bots : [];
+      const myWxBots = wxBots.filter(b => b.agentKey === agentKey || (!b.agentKey && agent?.isPrimary));
+      const myFsBots = fsBots.filter(b => b.agentKey === agentKey || (!b.agentKey && agent?.isPrimary));
+      const wxLogin = wx.provision || wx.login || {};
+      const fsProv = fs.provision || {};
+      const isMyWxLogin = wxLogin.phase && wxLogin.phase !== 'idle' && (!wxLogin.agentKey || wxLogin.agentKey === agentKey);
+      const isMyFsProv = fsProv.phase && fsProv.phase !== 'idle' && (!fsProv.agentKey || fsProv.agentKey === agentKey);
+      const svgSrc = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+
+      const run = async (fn, okMsg = '') => {
+        setBusy(true); setError(''); if (okMsg) setNotice('');
+        try {
+          await fn();
+          if (okMsg) setNotice(okMsg);
+          if (onRefreshIm) onRefreshIm();
+        } catch (err) {
+          setError(err?.message || String(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      return h('div', { className: 'mv-stack', 'aria-label': '智能体专属微信与飞书设置', style: { padding: '10px 12px', borderRadius: 8, border: '1px solid ' + dswTheme.border } },
+        h('div', { className: 'mv-line', style: { justifyContent: 'space-between' } },
+          h('strong', null, '「' + agentName + '」专属微信 & 飞书机器人绑定'),
+          h('span', { className: 'mv-muted', style: { fontSize: 12 } }, '每个智能体可独立绑定自己的微信和飞书机器人，私聊消息直达本尊会话')),
+        error && h('div', { className: 'mv-danger', role: 'alert' }, error),
+        notice && h('div', { className: 'mv-muted', role: 'status' }, notice),
+
+        /* Per-agent WeChat block */
+        h('div', { className: 'mv-stack', style: { gap: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid ' + dswTheme.border } },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('strong', null, '专属微信机器人'),
+              myWxBots.length > 0
+                ? h('span', { className: myWxBots[0].state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(myWxBots[0].state) + (myWxBots[0].accountId ? ' (' + myWxBots[0].accountId + ')' : ''))
+                : h('span', { className: 'mv-muted' }, '○ 未绑定')),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色微信绑定账号归属',
+                value: bindOwnerMode,
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => setBindOwnerMode(e.target.value),
+              },
+                h('option', { value: 'self' }, '机主本人微信号'),
+                h('option', { value: 'other' }, '其他微信号（需机主实名授权）')),
+              myWxBots.length === 0 && h(MvButton, {
+                label: isMyWxLogin && (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + agentName),
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { agentKey, name: '微信 · ' + agentName, bindOwnerMode }, true)),
+              }),
+              isMyWxLogin && (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
+                label: '取消微信扫码',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
+              }))),
+          ...myWxBots.map(bot => h('div', { key: bot.id, className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('span', null, bot.name || ('微信 · ' + agentName)),
+              bot.error && h('span', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色微信语音模式-' + bot.id,
+                value: bot.voiceReplyMode || 'auto',
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => void run(() => fetchJson('marshal/im/wechat/bot-save', { id: bot.id, voiceReplyMode: e.target.value }, true), '已更新微信语音回复模式'),
+              },
+                h('option', { value: 'auto' }, '智能跟随语音'),
+                h('option', { value: 'always' }, '始终附带语音'),
+                h('option', { value: 'off' }, '仅文字')),
+              h(MvButton, {
+                label: '发微信测试',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/test-send', { channel: 'wechat', botId: bot.id, agentKey, includeCallLink: true }, true), '已发送微信测试问候与通话专线'),
+              }),
+              h(MvButton, {
+                label: '换绑微信',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey, name: bot.name, bindOwnerMode }, true)),
+              }),
+              h(MvButton, {
+                label: '解绑微信',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/unbind', { botId: bot.id }, true), '已解绑该智能体的微信机器人'),
+              })))),
+          isMyWxLogin && (wxLogin.qrSvg || wxLogin.message) && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', paddingTop: 4 } },
+            wxLogin.phase === 'realname' && h('strong', { style: { fontSize: 12 } }, '第 1 / 2 步 · 机主实名授权码'),
+            wxLogin.message && h('div', { className: wxLogin.phase === 'error' ? 'mv-danger' : 'mv-muted' }, wxLogin.message),
+            wxLogin.qrSvg && h('img', {
+              alt: '微信绑定二维码',
+              src: svgSrc(wxLogin.qrSvg),
+              style: { width: 176, height: 176, background: '#fff', padding: 8, borderRadius: 10 },
+            }),
+            wxLogin.phase === 'verifycode' && h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '微信配对验证码',
+                value: verifyCode,
+                placeholder: '输入手机微信显示的验证码',
+                style: { ...uiInput, width: 190 },
+                onChange: e => setVerifyCode(e.target.value),
+              }),
+              h(MvButton, {
+                label: '提交验证码',
+                disabled: busy || !verifyCode.trim(),
+                onClick: () => void run(async () => {
+                  await fetchJson('marshal/im/wechat/verify-code', { code: verifyCode.trim() }, true);
+                  setVerifyCode('');
+                }, '验证码已提交'),
+              })))),
+
+        /* Per-agent Feishu block */
+        h('div', { className: 'mv-stack', style: { gap: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid ' + dswTheme.border } },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('strong', null, '专属飞书机器人'),
+              myFsBots.length > 0
+                ? h('span', { className: myFsBots[0].state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(myFsBots[0].state) + ' (' + myFsBots[0].appId + ')')
+                : h('span', { className: 'mv-muted' }, '○ 未绑定')),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色飞书平台-' + agentKey,
+                value: fsDomain,
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => setFsDomain(e.target.value),
+              },
+                h('option', { value: 'feishu' }, '飞书 (feishu.cn)'),
+                h('option', { value: 'lark' }, 'Lark (larksuite.com)')),
+              h(MvButton, {
+                label: isMyFsProv && fsProv.phase === 'waiting' ? '重新生成飞书二维码' : '飞书扫码创建机器人',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/feishu/qr-start', { domain: fsDomain, agentKey, ...(myFsBots[0]?.id ? { botId: myFsBots[0].id } : {}) }, true)),
+              }),
+              isMyFsProv && fsProv.phase === 'waiting' && h(MvButton, {
+                label: '取消飞书扫码',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/feishu/qr-cancel', {}, true)),
+              }),
+              h(MvButton, {
+                label: manualOpen ? '收起手动密钥' : '填入已有飞书应用',
+                onClick: () => setManualOpen(v => !v),
+              }))),
+          ...myFsBots.map(bot => h('div', { key: bot.id, className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', { className: 'mv-line' },
+              h('span', null, bot.name + ' (' + bot.appId + ')'),
+              bot.error && h('span', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色飞书语音模式-' + bot.id,
+                value: bot.voiceReplyMode || 'auto',
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => void run(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, voiceReplyMode: e.target.value }, true), '已更新飞书语音回复模式'),
+              },
+                h('option', { value: 'auto' }, '智能跟随语音'),
+                h('option', { value: 'always' }, '始终附带语音'),
+                h('option', { value: 'off' }, '仅文字')),
+              h(MvButton, {
+                label: '发飞书测试',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/test-send', { channel: 'feishu', botId: bot.id, agentKey, includeCallLink: true }, true), '已发送飞书测试卡片与通话按钮'),
+              }),
+              h(MvButton, {
+                label: '移除飞书',
+                disabled: busy,
+                onClick: () => void run(() => fetchJson('marshal/im/feishu/bot-delete', { id: bot.id }, true), '已移除该智能体的飞书机器人'),
+              })))),
+          isMyFsProv && (fsProv.qrSvg || fsProv.message) && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', paddingTop: 4 } },
+            fsProv.message && h('div', { className: 'mv-muted' }, fsProv.message),
+            fsProv.qrSvg && h('img', {
+              alt: '飞书一键创建机器人二维码',
+              src: svgSrc(fsProv.qrSvg),
+              style: { width: 176, height: 176, background: '#fff', padding: 8, borderRadius: 10 },
+            })),
+          manualOpen && h('div', { className: 'mv-actions' },
+            h('input', {
+              'aria-label': '角色飞书机器人名称',
+              value: fsDraft.name,
+              placeholder: '备注名（默认：飞书 · ' + agentName + '）',
+              style: { ...uiInput, width: 180 },
+              onChange: e => setFsDraft(p => ({ ...p, name: e.target.value })),
+            }),
+            h('input', {
+              'aria-label': '角色飞书 App ID',
+              value: fsDraft.appId,
+              placeholder: 'App ID (cli_...)',
+              style: { ...uiInput, flex: 1 },
+              onChange: e => setFsDraft(p => ({ ...p, appId: e.target.value })),
+            }),
+            h('input', {
+              type: 'password',
+              'aria-label': '角色飞书 App Secret',
+              value: fsDraft.appSecret,
+              placeholder: 'App Secret',
+              style: { ...uiInput, flex: 1 },
+              onChange: e => setFsDraft(p => ({ ...p, appSecret: e.target.value })),
+            }),
+            h(MvButton, {
+              label: '保存并连接飞书',
+              disabled: busy || !fsDraft.appId.trim() || !fsDraft.appSecret.trim(),
+              onClick: () => void run(async () => {
+                await fetchJson('marshal/im/feishu/bot-save', {
+                  ...(myFsBots[0]?.id ? { id: myFsBots[0].id } : {}),
+                  name: fsDraft.name.trim() || ('飞书 · ' + agentName),
+                  domain: fsDomain,
+                  appId: fsDraft.appId.trim(),
+                  appSecret: fsDraft.appSecret.trim(),
+                  agentKey,
+                  voiceReplyMode: fsDraft.voiceReplyMode,
+                }, true);
+                setFsDraft({ name: '', appId: '', appSecret: '', voiceReplyMode: 'auto' });
+                setManualOpen(false);
+              }, '已为「' + agentName + '」保存并启动飞书机器人'),
+            }))));
+    }
+
+    function MarshalImChannelsCard({ agents = [] }) {
+      const [imState, setImState] = React.useState(null);
+      const [busy, setBusy] = React.useState(false);
+      const [notice, setNotice] = React.useState('');
+      const [error, setError] = React.useState('');
+      const [verifyCode, setVerifyCode] = React.useState('');
+      const [publicUrlDraft, setPublicUrlDraft] = React.useState('');
+      const publicUrlTouchedRef = React.useRef(false);
+      const [wechatQrAgentKey, setWechatQrAgentKey] = React.useState('');
+      const [wechatBindOwnerMode, setWechatBindOwnerMode] = React.useState('self');
+      const [feishuQrAgentKey, setFeishuQrAgentKey] = React.useState('');
+      const [feishuQrDomain, setFeishuQrDomain] = React.useState('feishu');
+      const [manualOpen, setManualOpen] = React.useState(false);
+      const [botDraft, setBotDraft] = React.useState({
+        name: '', domain: 'feishu', appId: '', appSecret: '', agentKey: '', voiceReplyMode: 'auto', groupRequireMention: true,
+      });
+
+      const loadImState = async signal => {
+        try {
+          const res = await fetchJson('marshal/im/state', undefined, true, signal);
+          if (!signal?.aborted && res) {
+            setImState(res);
+            if (!publicUrlTouchedRef.current) setPublicUrlDraft(res.publicBaseUrl || '');
+          }
+        } catch (err) {
+          if (!signal?.aborted) setError(err?.message || '读取微信/飞书通道状态失败');
+        }
+      };
+
+      React.useEffect(() => {
+        const refresh = createVisibleMarshalRefresh(signal => loadImState(signal));
+        const off = subscribeMarshalEvents(['ready', 'im.changed', 'agents.changed'], refresh.request, { initial: true, debounceMs: 80 });
+        return () => { off(); refresh.dispose(); };
+      }, []);
+
+      const runImAction = async (fn, okText = '') => {
+        setBusy(true); setError(''); if (okText) setNotice('');
+        try {
+          await fn();
+          if (okText) setNotice(okText);
+          await loadImState();
+        } catch (err) {
+          setError(err?.message || String(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const rosterOptions = (imState?.agents?.length ? imState.agents : agents.map(a => ({
+        agentKey: a.agentKey || (a.teamId + '/' + a.agentId),
+        name: a.name || a.agentId,
+        isPrimary: Boolean(a.isPrimary),
+      })));
+      const wx = imState?.wechat || {};
+      const wxBots = mvExtractWechatBots(wx);
+      const fs = imState?.feishu || { bots: [], provision: {} };
+      const wxLogin = wx.provision || wx.login || {};
+      const fsProv = fs.provision || {};
+      const svgSrc = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+
+      const selectedWxTarget = rosterOptions.find(a => a.agentKey === wechatQrAgentKey)
+        || rosterOptions.find(a => a.isPrimary)
+        || rosterOptions[0]
+        || { agentKey: '', name: '丞相' };
+      const selectedWxName = selectedWxTarget?.name || '丞相';
+      const onlineWxCount = wxBots.filter(b => b.state === 'online').length;
+
+      return h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '微信与飞书直连通道' },
+        h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+          h('div', null,
+            h('strong', null, '微信 & 飞书原生多智能体通道（支持每个智能体独立绑定专属微信与飞书机器人 · 免公网 IP）'),
+            h('div', { className: 'mv-muted', style: { fontSize: 12, marginTop: 2 } },
+              '每个智能体均可拥有自己的微信和飞书机器人（也可在下方各智能体卡片点击「配置微信/飞书」单独绑定）；支持双向文字、图片、文件、专属音色语音与 /call 实时免提通话。')),
+          h(MvButton, { label: '刷新状态', disabled: busy, onClick: () => void loadImState() })),
+
+        error && h('div', { className: 'mv-danger', role: 'alert' }, error),
+        notice && h('div', { className: 'mv-muted', role: 'status' }, notice),
+
+        /* 1. WeChat Multi-Bot Official iLink Card */
+        h('div', { className: 'mv-agent-card mv-stack', 'aria-label': '微信官方通道' },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', null,
+              h('div', { className: 'mv-line' },
+                h('strong', null, '1. 个人微信多机器人通道（腾讯官方 iLink 扫码网关 · 支持每个智能体独立绑定）'),
+                h('span', { className: onlineWxCount > 0 ? 'mv-online' : 'mv-muted' },
+                  wxBots.length > 0 ? ('已绑定 ' + wxBots.length + ' 个微信机器人 · 在线 ' + onlineWxCount + ' 个') : '○ 尚未绑定微信机器人')),
+              h('div', { className: 'mv-muted', style: { fontSize: 12 } },
+                '选择目标智能体后点击扫码即可接入专属微信机器人；绑定非机主本人的第二个微信号时请选「其他微信号（需机主实名授权）」，若开启系统代理请将 weixin.qq.com 与 weixin110.qq.com 设为直连。')),
+            h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '微信扫码绑定智能体',
+                value: wechatQrAgentKey,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setWechatQrAgentKey(e.target.value),
+              },
+                h('option', { value: '' }, '绑定至：主智能体（丞相）'),
+                ...rosterOptions.map(a => {
+                  const hasWx = wxBots.some(b => b.agentKey === a.agentKey);
+                  return h('option', { key: a.agentKey, value: a.agentKey },
+                    '绑定至：' + a.name + (a.isPrimary ? '（主）' : '') + (hasWx ? ' [已绑微信]' : ''));
+                })),
+              h('select', {
+                'aria-label': '微信绑定账号归属',
+                value: wechatBindOwnerMode,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setWechatBindOwnerMode(e.target.value),
+              },
+                h('option', { value: 'self' }, '机主本人微信号'),
+                h('option', { value: 'other' }, '其他微信号（需机主实名授权）')),
+              h(MvButton, {
+                label: (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + selectedWxName),
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {
+                  agentKey: wechatQrAgentKey || selectedWxTarget?.agentKey || '',
+                  name: '微信 · ' + selectedWxName,
+                  bindOwnerMode: wechatBindOwnerMode,
+                }, true)),
+              }),
+              (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
+                label: '取消扫码',
+                disabled: busy,
+                onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
+              }))),
+
+          (wxLogin.qrSvg || wxLogin.message) && wxLogin.phase && wxLogin.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
+            wxLogin.phase === 'realname' && h('strong', { style: { fontSize: 12 } }, '第 1 / 2 步 · 机主实名授权码'),
+            wxLogin.message && h('div', { className: wxLogin.phase === 'error' ? 'mv-danger' : 'mv-muted' }, wxLogin.message),
+            wxLogin.qrSvg && h('img', {
+              alt: '微信绑定二维码',
+              src: svgSrc(wxLogin.qrSvg),
+              style: { width: 184, height: 184, background: '#fff', padding: 8, borderRadius: 10 },
+            }),
+            wxLogin.phase === 'verifycode' && h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '微信配对验证码',
+                value: verifyCode,
+                placeholder: '输入手机微信显示的验证码',
+                style: { ...uiInput, width: 200 },
+                onChange: e => setVerifyCode(e.target.value),
+              }),
+              h(MvButton, {
+                label: '提交验证码',
+                disabled: busy || !verifyCode.trim(),
+                onClick: () => void runImAction(async () => {
+                  await fetchJson('marshal/im/wechat/verify-code', { code: verifyCode.trim() }, true);
+                  setVerifyCode('');
+                }, '验证码已提交'),
+              }))),
+
+          wxBots.length > 0
+            ? h('div', { className: 'mv-stack' },
+                ...wxBots.map(bot => h('div', {
+                  key: bot.id,
+                  style: { padding: '8px 12px', borderRadius: 8, border: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
+                },
+                  h('div', { className: 'mv-stack', style: { gap: 2 } },
+                    h('div', { className: 'mv-line' },
+                      h('strong', null, bot.name || ('微信 · ' + (bot.agentName || '丞相'))),
+                      bot.accountId && h('span', { className: 'mv-muted' }, '(' + bot.accountId + ')'),
+                      h('span', { className: bot.state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(bot.state)),
+                      h('span', { className: 'mv-muted' }, '· 直连：' + (bot.agentName || '丞相'))),
+                    bot.error && h('div', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+                  h('div', { className: 'mv-actions' },
+                    h('select', {
+                      'aria-label': '修改微信机器人绑定-' + bot.id,
+                      value: bot.agentKey || '',
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => {
+                        const nextAgent = rosterOptions.find(a => a.agentKey === e.target.value);
+                        void runImAction(() => fetchJson('marshal/im/wechat/bot-save', {
+                          id: bot.id,
+                          agentKey: e.target.value,
+                          ...(nextAgent?.name ? { name: '微信 · ' + nextAgent.name } : {}),
+                        }, true), '已更新该微信机器人绑定的智能体');
+                      },
+                    },
+                      ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '直连：' + a.name + (a.isPrimary ? '（主）' : '')))),
+                    h('select', {
+                      'aria-label': '修改微信语音模式-' + bot.id,
+                      value: bot.voiceReplyMode || 'auto',
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => void runImAction(() => fetchJson('marshal/im/wechat/bot-save', { id: bot.id, voiceReplyMode: e.target.value }, true), '已更新该微信机器人的语音回复模式'),
+                    },
+                      h('option', { value: 'auto' }, '语音：智能跟随'),
+                      h('option', { value: 'always' }, '语音：始终回复'),
+                      h('option', { value: 'off' }, '语音：仅文字')),
+                    h(MvButton, {
+                      label: '发测试消息',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'wechat', botId: bot.id, agentKey: bot.agentKey, includeCallLink: true }, true), '已向微信发送测试问候与实时通话专线'),
+                    }),
+                    h(MvButton, {
+                      label: '重新扫码',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey: bot.agentKey, name: bot.name, bindOwnerMode: wechatBindOwnerMode }, true)),
+                    }),
+                    h(MvButton, {
+                      label: '解绑',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/unbind', { botId: bot.id }, true), '已解绑该微信机器人'),
+                    })))))
+            : h('div', { className: 'mv-muted', style: { fontSize: 12 } }, '尚未绑定微信机器人。在上方选择任意智能体并点击「微信扫码绑定…」即可为该智能体接入专属微信机器人。')),
+
+        /* 2. Feishu / Lark Multi-Bot Card */
+        h('div', { className: 'mv-agent-card mv-stack', 'aria-label': '飞书官方通道' },
+          h('div', { className: 'mv-actions', style: { justifyContent: 'space-between' } },
+            h('div', null,
+              h('strong', null, '2. 飞书 / Lark 多机器人通道（官方 WebSocket 长连接 · 支持每个智能体独立绑定）'),
+              h('div', { className: 'mv-muted', style: { fontSize: 12 } },
+                '可一键用飞书扫码为任意智能体自动创建专属机器人，或填入已有自建应用 App ID / Secret；为多位智能体各绑一个机器人后拉进同一飞书群即可 @谁谁回。')),
+            h('div', { className: 'mv-actions' },
+              h(MvButton, {
+                label: manualOpen ? '收起手动配置' : '手动添加已有飞书应用',
+                onClick: () => setManualOpen(v => !v),
+              }))),
+
+          h('div', { className: 'mv-actions' },
+            h('select', {
+              'aria-label': '飞书扫码绑定智能体',
+              value: feishuQrAgentKey,
+              style: { ...uiInput, width: 'auto' },
+              onChange: e => setFeishuQrAgentKey(e.target.value),
+            },
+              h('option', { value: '' }, '绑定至：主智能体（丞相）'),
+              ...rosterOptions.map(a => {
+                const hasFs = (fs.bots || []).some(b => b.agentKey === a.agentKey);
+                return h('option', { key: a.agentKey, value: a.agentKey },
+                  '绑定至：' + a.name + (a.isPrimary ? '（主）' : '') + (hasFs ? ' [已绑飞书]' : ''));
+              })),
+            h('select', {
+              'aria-label': '飞书扫码平台',
+              value: feishuQrDomain,
+              style: { ...uiInput, width: 'auto' },
+              onChange: e => setFeishuQrDomain(e.target.value),
+            },
+              h('option', { value: 'feishu' }, '飞书 (feishu.cn)'),
+              h('option', { value: 'lark' }, 'Lark 国际版 (larksuite.com)')),
+            h(MvButton, {
+              label: fsProv.phase === 'waiting' ? '重新生成飞书二维码' : '飞书扫码一键创建机器人',
+              disabled: busy,
+              onClick: () => void runImAction(() => fetchJson('marshal/im/feishu/qr-start', { domain: feishuQrDomain, agentKey: feishuQrAgentKey }, true)),
+            }),
+            fsProv.phase === 'waiting' && h(MvButton, {
+              label: '取消飞书扫码',
+              disabled: busy,
+              onClick: () => void runImAction(() => fetchJson('marshal/im/feishu/qr-cancel', {}, true)),
+            })),
+
+          (fsProv.qrSvg || fsProv.message) && fsProv.phase && fsProv.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
+            fsProv.message && h('div', { className: 'mv-muted' }, fsProv.message),
+            fsProv.qrSvg && h('img', {
+              alt: '飞书一键创建机器人二维码',
+              src: svgSrc(fsProv.qrSvg),
+              style: { width: 184, height: 184, background: '#fff', padding: 8, borderRadius: 10 },
+            })),
+
+          manualOpen && h('div', { className: 'mv-stack', style: { padding: 10, borderRadius: 8, border: '1px solid ' + dswTheme.border } },
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '飞书机器人名称',
+                value: botDraft.name,
+                placeholder: '备注名称（如：调度官 · 丞相）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setBotDraft(p => ({ ...p, name: e.target.value })),
+              }),
+              h('select', {
+                'aria-label': '飞书手动平台',
+                value: botDraft.domain,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setBotDraft(p => ({ ...p, domain: e.target.value })),
+              },
+                h('option', { value: 'feishu' }, '飞书 (feishu.cn)'),
+                h('option', { value: 'lark' }, 'Lark (larksuite.com)')),
+              h('select', {
+                'aria-label': '飞书手动绑定智能体',
+                value: botDraft.agentKey,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setBotDraft(p => ({ ...p, agentKey: e.target.value })),
+              },
+                h('option', { value: '' }, '默认主智能体（丞相）'),
+                ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, a.name)))),
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': '飞书 App ID',
+                value: botDraft.appId,
+                placeholder: '飞书应用 App ID（如 cli_a6...）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setBotDraft(p => ({ ...p, appId: e.target.value })),
+              }),
+              h('input', {
+                type: 'password',
+                'aria-label': '飞书 App Secret',
+                value: botDraft.appSecret,
+                placeholder: '飞书应用 App Secret',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setBotDraft(p => ({ ...p, appSecret: e.target.value })),
+              }),
+              h('select', {
+                'aria-label': '飞书语音模式',
+                value: botDraft.voiceReplyMode,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setBotDraft(p => ({ ...p, voiceReplyMode: e.target.value })),
+              },
+                h('option', { value: 'auto' }, '智能跟随语音'),
+                h('option', { value: 'always' }, '始终回复语音条'),
+                h('option', { value: 'off' }, '仅文字')),
+              h(MvButton, {
+                label: '保存并连接飞书机器人',
+                disabled: busy || !botDraft.appId.trim() || !botDraft.appSecret.trim(),
+                onClick: () => void runImAction(async () => {
+                  await fetchJson('marshal/im/feishu/bot-save', botDraft, true);
+                  setBotDraft({ name: '', domain: 'feishu', appId: '', appSecret: '', agentKey: '', voiceReplyMode: 'auto', groupRequireMention: true });
+                  setManualOpen(false);
+                }, '飞书机器人已保存并启动 WebSocket 长连接'),
+              }))),
+
+          fs.bots?.length > 0
+            ? h('div', { className: 'mv-stack' },
+                ...fs.bots.map(bot => h('div', {
+                  key: bot.id,
+                  style: { padding: '8px 12px', borderRadius: 8, border: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
+                },
+                  h('div', { className: 'mv-stack', style: { gap: 2 } },
+                    h('div', { className: 'mv-line' },
+                      h('strong', null, bot.name),
+                      h('span', { className: 'mv-muted' }, '(' + bot.appId + ')'),
+                      h('span', { className: bot.state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(bot.state)),
+                      h('span', { className: 'mv-muted' }, '· 直连：' + bot.agentName)),
+                    bot.error && h('div', { className: 'mv-danger', style: { fontSize: 12 } }, bot.error)),
+                  h('div', { className: 'mv-actions' },
+                    h('select', {
+                      'aria-label': '修改飞书机器人绑定-' + bot.id,
+                      value: bot.agentKey,
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => void runImAction(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, agentKey: e.target.value, voiceReplyMode: bot.voiceReplyMode, domain: bot.domain, name: bot.name }, true), '已更新该飞书机器人绑定的智能体'),
+                    },
+                      ...rosterOptions.map(a => h('option', { key: a.agentKey, value: a.agentKey }, '直连：' + a.name + (a.isPrimary ? '（主）' : '')))),
+                    h('select', {
+                      'aria-label': '修改飞书语音模式-' + bot.id,
+                      value: bot.voiceReplyMode || 'auto',
+                      style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                      onChange: e => void runImAction(() => fetchJson('marshal/im/feishu/bot-save', { id: bot.id, appId: bot.appId, voiceReplyMode: e.target.value }, true), '已更新该飞书机器人的语音回复模式'),
+                    },
+                      h('option', { value: 'auto' }, '语音：智能跟随'),
+                      h('option', { value: 'always' }, '语音：始终回复'),
+                      h('option', { value: 'off' }, '语音：仅文字')),
+                    h(MvButton, {
+                      label: '发测试卡片',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/test-send', { channel: 'feishu', botId: bot.id, agentKey: bot.agentKey, includeCallLink: true }, true), '已发送飞书测试卡片与实时通话按钮'),
+                    }),
+                    h(MvButton, {
+                      label: '移除',
+                      disabled: busy,
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/feishu/bot-delete', { id: bot.id }, true), '已移除该飞书机器人'),
+                    })))))
+            : h('div', { className: 'mv-muted', style: { fontSize: 12 } }, '尚未配置飞书机器人。点击上方「飞书扫码一键创建机器人」即可免填密钥自动完成创建与长连接接入。')),
+
+        /* 3. Voice Call Reachable URL Config */
+        h('div', { className: 'mv-actions' },
+          h('span', { className: 'mv-muted', style: { fontSize: 12 } },
+            '微信/飞书一键实时语音通话专线（当前默认基址：' + (imState?.resolvedCallBaseUrl || '')
+            + (imState?.hubBaseUrl ? (imState.hubVoiceTunnelConnected ? ' · 公网 Hub 隧道已连通' : ' · 公网 Hub 隧道连接中') : '')
+            + '）：'),
+          h('input', {
+            'aria-label': '实时通话公网基址',
+            value: publicUrlDraft,
+            placeholder: imState?.hubBaseUrl ? ('留空默认走公网 HTTPS Hub：' + imState.hubBaseUrl) : '选填：公网 HTTPS 地址（留空自动回退本地网关）',
+            style: { ...uiInput, flex: 1, minWidth: 240 },
+            onChange: e => { publicUrlTouchedRef.current = true; setPublicUrlDraft(e.target.value); },
+          }),
+          h(MvButton, {
+            label: '保存通话地址',
+            disabled: busy,
+            onClick: () => void runImAction(async () => {
+              await fetchJson('marshal/im/config', { publicBaseUrl: publicUrlDraft.trim() }, true);
+              publicUrlTouchedRef.current = false;
+            }, '已更新实时语音通话基址'),
+          })));
+    }
+    const MV_HUB_AGENT_TOPICS = [...MV_HUB_TASK_TOPICS, 'agents.changed', 'groups.changed', 'im.changed'];
     async function mvHubAgentDirectory(signal) {
       const overview = await MV_HUB_OVERVIEW(signal);
       const rows = overview.agents?.items ?? [];
@@ -7785,6 +9901,7 @@ window.__ModuleLoader__.load({
       rosters: signal => fetchJson('marshal/rosters/state', undefined, true, signal),
       workspaces: MV_HUB_KANBAN_READS.workspaces,
       library: signal => loadAgentLibrary(signal, true),
+      im: signal => fetchJson('marshal/im/state', undefined, true, signal).catch(() => null),
     };
 
     function MarshalHubAgentsView({ onOpenChats, onOpenMemory, openSession, mvOpenDirect, onStartVoice, initialSubTab = 'pool' }) {
@@ -7794,6 +9911,106 @@ window.__ModuleLoader__.load({
       const [drawer, setDrawer] = React.useState(false);
       const [workspaceId, setWorkspace] = React.useState('');
       const [draft, setDraft] = React.useState(null);
+      const [creating, setCreating] = React.useState(false);
+      const [newAgent, setNewAgent] = React.useState({ name: '', brief: '', model: '', permission: 'workspace-write' });
+      const [voiceHubOpen, setVoiceHubOpen] = React.useState(false);
+      const [imHubOpen, setImHubOpen] = React.useState(false);
+      const [voiceCaps, setVoiceCaps] = React.useState(null);
+      const [customDraft, setCustomDraft] = React.useState({
+        enabled: false, protocol: 'openai-speech', endpoint: '', apiKey: '', clearApiKey: false,
+        hasApiKey: false, apiKeyPreview: '', model: '', defaultVoice: '', voices: [],
+      });
+      const [editingVoiceKey, setEditingVoiceKey] = React.useState('');
+      const [editingImKey, setEditingImKey] = React.useState('');
+      const [agentVoiceDraft, setAgentVoiceDraft] = React.useState({ provider: 'edge', voice: '', rate: '1', pitch: '0' });
+      const [voiceNotice, setVoiceNotice] = React.useState('');
+      const [previewBusy, setPreviewBusy] = React.useState(false);
+      const previewAudioRef = React.useRef(null);
+      const stopVoicePreview = () => {
+        if (!previewAudioRef.current) return;
+        try {
+          previewAudioRef.current.source?.stop?.();
+          previewAudioRef.current.source?.disconnect?.();
+          previewAudioRef.current.ctx?.close?.();
+          previewAudioRef.current.audio?.pause?.();
+          if (previewAudioRef.current.url && typeof URL?.revokeObjectURL === 'function') URL.revokeObjectURL(previewAudioRef.current.url);
+        } catch {}
+        previewAudioRef.current = null;
+      };
+      React.useEffect(() => () => stopVoicePreview(), []);
+      const loadVoiceMeta = async signal => {
+        const [caps, cfg] = await Promise.all([
+          fetchJson('marshal/voice/capabilities', undefined, true, signal),
+          fetchJson('marshal/voice/config', undefined, true, signal),
+        ]);
+        if (signal?.aborted) return;
+        setVoiceCaps(caps);
+        const ct = cfg?.customTts ?? {};
+        setCustomDraft({
+          enabled: Boolean(ct.enabled),
+          protocol: ct.protocol === 'marshal-json' ? 'marshal-json' : 'openai-speech',
+          endpoint: ct.endpoint || '',
+          apiKey: '',
+          clearApiKey: false,
+          hasApiKey: Boolean(ct.hasApiKey),
+          apiKeyPreview: ct.apiKeyPreview || '',
+          model: ct.model || '',
+          defaultVoice: ct.defaultVoice || '',
+          voices: Array.isArray(ct.voices) ? ct.voices.map(v => ({ id: v.id || '', label: v.label || '', refAudio: v.refAudio || '' })) : [],
+        });
+      };
+      const playVoicePreview = async ({ provider, voice, rate, pitch, agentKey, sampleName }) => {
+        stopVoicePreview();
+        setPreviewBusy(true);
+        setVoiceNotice('正在合成试听音频…');
+        try {
+          const res = await mvVoiceAuthFetch('marshal/voice/tts', {
+            text: '皇上万福金安，我是' + (sampleName || '您的专属幕僚') + '，随时听候差遣。',
+            ...(agentKey ? { agentKey } : {}),
+            ...(provider ? { provider } : {}),
+            ...(voice ? { voice } : {}),
+            rate: Number(rate) || 1,
+            pitch: Number(pitch) || 0,
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => null);
+            throw new Error(errJson?.message || ('HTTP ' + res.status));
+          }
+          const blob = await res.blob();
+          const AudioCtxCtor = typeof window !== 'undefined' ? (window.AudioContext || window.webkitAudioContext) : null;
+          if (AudioCtxCtor && typeof blob.arrayBuffer === 'function') {
+            const ctx = new AudioCtxCtor();
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') await ctx.resume().catch(() => {});
+            const decoded = await ctx.decodeAudioData((await blob.arrayBuffer()).slice(0));
+            const padded = typeof mvPrependLeadInBuffer === 'function' ? mvPrependLeadInBuffer(ctx, decoded, 0.24) : decoded;
+            const source = ctx.createBufferSource();
+            source.buffer = padded;
+            source.connect(ctx.destination);
+            previewAudioRef.current = { ctx, source };
+            source.onended = () => {
+              try { void ctx.close?.(); } catch {}
+              if (previewAudioRef.current?.source === source) previewAudioRef.current = null;
+            };
+            source.start((ctx.currentTime || 0) + 0.02);
+          } else if (typeof URL?.createObjectURL === 'function' && typeof globalThis.Audio === 'function') {
+            const url = URL.createObjectURL(blob);
+            const audio = new globalThis.Audio(url);
+            previewAudioRef.current = { audio, url };
+            const cleanup = () => {
+              try { URL.revokeObjectURL(url); } catch {}
+              if (previewAudioRef.current?.url === url) previewAudioRef.current = null;
+            };
+            audio.onended = cleanup;
+            audio.onerror = cleanup;
+            await audio.play();
+          }
+          setVoiceNotice('正在播放试听音色');
+        } catch (err) {
+          setVoiceNotice('试听失败：' + (err?.message || String(err)));
+        } finally {
+          setPreviewBusy(false);
+        }
+      };
       const overview = data.directory?.overview;
       const workspaces = (data.workspaces?.workspaces ?? data.library?.workspaces ?? []).filter(row => !isPseudoAgentWorkspace(row));
       const workspace = workspaceId || (workspaces.length === 1 ? workspaces[0].id : '');
@@ -7833,8 +10050,195 @@ window.__ModuleLoader__.load({
       });
       return h('section', { className: 'mv-scope mv-room', 'aria-label': '智能体与集群' },
         h('header', { className: 'mv-actions' }, h('h2', { className: 'mv-copy mv-voice-title' }, '智能体与集群'),
-          onOpenChats && h(MvButton, { label: '历史单聊', onClick: onOpenChats }),
+          h(MvButton, { icon: 'plus', label: creating ? '收起新建' : '新建智能体', onClick: () => { setSub('pool'); setCreating(v => !v); } }),
+          h(MvButton, { icon: 'chat', label: '发起群聊', onClick: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'groups' })); } }),
+          onOpenChats && h(MvButton, { label: '单聊与历史', onClick: onOpenChats }),
+          h(MvButton, {
+            label: voiceHubOpen ? '收起音色接口' : '音色与克隆接口',
+            'aria-expanded': voiceHubOpen,
+            onClick: () => {
+              const next = !voiceHubOpen;
+              setVoiceHubOpen(next);
+              setVoiceNotice('');
+              if (next) action.run(signal => loadVoiceMeta(signal));
+            },
+          }),
+          h(MvButton, {
+            label: imHubOpen ? '收起微信/飞书' : '微信与飞书',
+            'aria-expanded': imHubOpen,
+            onClick: () => setImHubOpen(v => !v),
+          }),
           h(MvButton, { label: '设备节点', 'aria-expanded': drawer, onClick: () => setDrawer(true) })),
+        imHubOpen && h(MarshalImChannelsCard, { agents }),
+        voiceHubOpen && (() => {
+          const localVoiceProvider = (voiceCaps?.tts?.providers ?? []).find(p => p.id === 'local');
+          return h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '音色与克隆接口' },
+            h('strong', null, 'T3 自定义与声音克隆接口（兼容 CosyVoice / Fish Audio / SiliconFlow / GPT-SoVITS）'),
+            h('div', { className: 'mv-actions' },
+              h('label', { className: 'mv-line' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: customDraft.enabled,
+                  onChange: e => setCustomDraft(prev => ({ ...prev, enabled: e.target.checked })),
+                }),
+                '启用 T3 自定义 / 克隆音色接口'),
+              h('select', {
+                'aria-label': 'T3 接口协议',
+                value: customDraft.protocol,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setCustomDraft(prev => ({ ...prev, protocol: e.target.value })),
+              },
+                h('option', { value: 'openai-speech' }, 'OpenAI 兼容 (/v1/audio/speech · CosyVoice / SiliconFlow / Fish Audio)'),
+                h('option', { value: 'marshal-json' }, 'Marshal JSON Webhook (POST {text, voice, rate, pitch, refAudio})'))),
+            h('input', {
+              'aria-label': 'T3 接口地址',
+              value: customDraft.endpoint,
+              placeholder: '接口 URL（如 http://127.0.0.1:9880/v1/audio/speech 或云端推理端点）',
+              style: uiInput,
+              onChange: e => setCustomDraft(prev => ({ ...prev, endpoint: e.target.value })),
+            }),
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                type: 'password',
+                'aria-label': 'T3 接口密钥',
+                value: customDraft.apiKey,
+                placeholder: customDraft.hasApiKey ? ('已配置密钥 (' + customDraft.apiKeyPreview + ')，留空保持不变') : 'API Key（本地服务可留空）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setCustomDraft(prev => ({ ...prev, apiKey: e.target.value, clearApiKey: false })),
+              }),
+              customDraft.hasApiKey && h('label', { className: 'mv-line' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: customDraft.clearApiKey,
+                  onChange: e => setCustomDraft(prev => ({ ...prev, clearApiKey: e.target.checked, apiKey: '' })),
+                }),
+                '清空已存密钥')),
+            h('div', { className: 'mv-actions' },
+              h('input', {
+                'aria-label': 'T3 模型名称',
+                value: customDraft.model,
+                placeholder: '模型名称（如 FunAudioLLM/CosyVoice2-0.5B，可留空）',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setCustomDraft(prev => ({ ...prev, model: e.target.value })),
+              }),
+              h('input', {
+                'aria-label': 'T3 默认音色',
+                value: customDraft.defaultVoice,
+                placeholder: '默认克隆音色 ID / Speaker',
+                style: { ...uiInput, flex: 1 },
+                onChange: e => setCustomDraft(prev => ({ ...prev, defaultVoice: e.target.value })),
+              })),
+            h('div', { className: 'mv-stack' },
+              h('span', { className: 'mv-muted' }, '预设克隆音色条目（配置后可在任意智能体卡片或通话中直接选用）：'),
+              customDraft.voices.map((item, idx) => h('div', { key: idx, className: 'mv-actions' },
+                h('input', {
+                  'aria-label': '克隆音色ID-' + idx,
+                  value: item.id,
+                  placeholder: '音色 ID（必填）',
+                  style: { ...uiInput, flex: 1 },
+                  onChange: e => setCustomDraft(prev => ({
+                    ...prev,
+                    voices: prev.voices.map((row, i) => (i === idx ? { ...row, id: e.target.value } : row)),
+                  })),
+                }),
+                h('input', {
+                  'aria-label': '克隆音色名称-' + idx,
+                  value: item.label,
+                  placeholder: '显示名称（如：丞相复刻音色）',
+                  style: { ...uiInput, flex: 1 },
+                  onChange: e => setCustomDraft(prev => ({
+                    ...prev,
+                    voices: prev.voices.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row)),
+                  })),
+                }),
+                h('input', {
+                  'aria-label': '克隆参考音频-' + idx,
+                  value: item.refAudio || '',
+                  placeholder: '参考音频路径或 URL（可选）',
+                  style: { ...uiInput, flex: 1 },
+                  onChange: e => setCustomDraft(prev => ({
+                    ...prev,
+                    voices: prev.voices.map((row, i) => (i === idx ? { ...row, refAudio: e.target.value } : row)),
+                  })),
+                }),
+                h(MvButton, {
+                  label: '移除',
+                  onClick: () => setCustomDraft(prev => ({ ...prev, voices: prev.voices.filter((_, i) => i !== idx) })),
+                }))),
+              h('div', { className: 'mv-actions' },
+                h(MvButton, {
+                  label: '添加克隆音色',
+                  onClick: () => setCustomDraft(prev => ({ ...prev, voices: [...prev.voices, { id: '', label: '', refAudio: '' }] })),
+                }),
+                h(MvButton, {
+                  label: action.busy ? '保存中…' : '保存 T3 接口',
+                  disabled: action.busy,
+                  onClick: () => action.run(async signal => {
+                    await fetchJson('marshal/voice/custom-config', {
+                      enabled: customDraft.enabled || Boolean(customDraft.endpoint.trim()),
+                      protocol: customDraft.protocol,
+                      endpoint: customDraft.endpoint.trim(),
+                      ...(customDraft.clearApiKey ? { clearApiKey: true } : (customDraft.apiKey.trim() ? { apiKey: customDraft.apiKey.trim() } : {})),
+                      model: customDraft.model.trim(),
+                      defaultVoice: customDraft.defaultVoice.trim(),
+                      voices: customDraft.voices.filter(v => v.id.trim()),
+                    }, true, signal);
+                    await loadVoiceMeta(signal);
+                    if (!signal.aborted) setVoiceNotice('已保存 T3 自定义 / 克隆音色接口配置');
+                  }),
+                }),
+                h(MvButton, {
+                  label: previewBusy ? '合成中…' : '试听 T3 接口',
+                  disabled: previewBusy || (!customDraft.endpoint.trim() && !(voiceCaps?.tts?.providers ?? []).some(p => p.id === 'custom' && p.ready)),
+                  onClick: () => playVoicePreview({
+                    provider: 'custom',
+                    voice: customDraft.defaultVoice.trim() || customDraft.voices.find(v => v.id.trim())?.id || '',
+                    rate: '1',
+                    pitch: '0',
+                    sampleName: '自定义克隆音色',
+                  }),
+                }))),
+            h('div', { className: 'mv-stack' },
+              h('strong', null, 'T2 本地离线神经模型包（sherpa-onnx / piper）'),
+              h('span', { className: 'mv-muted' }, localVoiceProvider?.ready
+                ? ('已就绪：引擎 ' + (localVoiceProvider.engine || 'onnx') + '，已发现 ' + (localVoiceProvider.voices?.length || 0) + ' 款离线模型（目录：' + (localVoiceProvider.modelDir || '~/.dsh-marshal/voice/models') + '）')
+                : ('未检测到本地模型：可将解压后的模型包文件夹或 .onnx + tokens.txt 放入 ' + (localVoiceProvider?.modelDir || '~/.dsh-marshal/voice/models')))),
+            voiceNotice && h('p', { role: 'status', className: 'mv-muted' }, voiceNotice));
+        })(),
+        creating && h('section', { className: 'mv-agent-card mv-stack', 'aria-label': '新建智能体' },
+          h('strong', null, '新建独立智能体（无需绑定代码工作区，自带专属长期记忆）'),
+          h('input', { value: newAgent.name, placeholder: '智能体名称（例如：架构师、独立审查员）', style: uiInput,
+            onChange: e => setNewAgent(prev => ({ ...prev, name: e.target.value })) }),
+          h('textarea', { rows: 3, value: newAgent.brief, placeholder: '角色职责与人设说明（系统提示词）…', style: uiInput,
+            onChange: e => setNewAgent(prev => ({ ...prev, brief: e.target.value })) }),
+          h('div', { className: 'mv-actions' },
+            h('input', { value: newAgent.model, placeholder: '指定模型（留空跟随默认，如 deepseek-account/deepseek-flash）', style: { ...uiInput, flex: 1 },
+              onChange: e => setNewAgent(prev => ({ ...prev, model: e.target.value })) }),
+            h('select', { 'aria-label': '默认权限', value: newAgent.permission, style: { ...uiInput, width: 'auto' },
+              onChange: e => setNewAgent(prev => ({ ...prev, permission: e.target.value })) },
+              h('option', { value: 'read-only' }, '只读'),
+              h('option', { value: 'workspace-write' }, '工作区读写'),
+              h('option', { value: 'danger-full-access' }, '完全访问')),
+            h(MvButton, {
+              label: action.busy ? '创建中…' : '确认创建',
+              disabled: action.busy || !newAgent.name.trim(),
+              onClick: () => action.run(async signal => {
+                const name = newAgent.name.trim();
+                const suffix = Math.random().toString(36).slice(2, 8);
+                const created = await fetchJson('dsh-agents/api/team', { team: { name: 'marshal-agent:' + name.replace(/\s+/g, '-').slice(0, 40) + '-' + suffix } }, false, signal);
+                const memberDraft = {
+                  name,
+                  ...(newAgent.brief.trim() ? { brief: newAgent.brief.trim() } : {}),
+                  ...(newAgent.model.trim() ? { model: newAgent.model.trim() } : {}),
+                  ...(newAgent.permission ? { permission: newAgent.permission } : {}),
+                };
+                await fetchJson('dsh-agents/api/member', { teamId: created.team.id, member: memberDraft }, false, signal);
+                setNewAgent({ name: '', brief: '', model: '', permission: 'workspace-write' });
+                setCreating(false);
+                try { window.dispatchEvent(new CustomEvent('marshal:agents-changed')); } catch {}
+                refresh();
+              }),
+            }))),
         h('div', { className: 'mv-actions', role: 'group', 'aria-label': '智能体与集群分类' },
           h(MvButton, { label: '智能体团队', 'aria-pressed': sub !== 'rosters', onClick: () => setSub('pool') }),
           h(MvButton, { label: '工作区默认阵容', 'aria-pressed': sub === 'rosters', onClick: () => setSub('rosters') })),
@@ -7858,16 +10262,149 @@ window.__ModuleLoader__.load({
             [...teams].map(([id, team]) => h('section', { key: id, 'aria-label': team.name },
               h('h3', { className: 'mv-voice-title' }, team.name), team.members.map(agent => {
                 const counts = data.directory?.counts?.[agent.agentKey];
+                const vp = agent.voiceProfile;
+                const vpTag = vp ? ('音色：' + (vp.voice || vp.provider || '默认')
+                  + (vp.rate && vp.rate !== 1 ? ' · ' + vp.rate + 'x' : '')
+                  + (vp.pitch ? ' · ' + (vp.pitch > 0 ? '+' + vp.pitch : vp.pitch) + 'Hz' : '')) : '';
+                const voiceEditing = editingVoiceKey === agent.agentKey;
+                const imEditing = editingImKey === agent.agentKey;
+                const wxBotsAll = mvExtractWechatBots(data.im?.wechat);
+                const fsBotsAll = Array.isArray(data.im?.feishu?.bots) ? data.im.feishu.bots : [];
+                const myWxBot = wxBotsAll.find(b => b.agentKey === agent.agentKey || (!b.agentKey && agent.isPrimary));
+                const myFsBot = fsBotsAll.find(b => b.agentKey === agent.agentKey || (!b.agentKey && agent.isPrimary));
+                const activeProviderObj = (voiceCaps?.tts?.providers ?? []).find(p => p.id === agentVoiceDraft.provider);
+                const activeVoices = activeProviderObj?.voices ?? [];
                 return h('article', { className: 'mv-agent-card', key: agent.agentKey },
                   h('strong', null, agent.name || agent.agentId),
                   h('div', { className: 'mv-actions' }, h('span', { className: 'mv-model' }, agent.model || '默认模型'),
                     h('span', { className: 'mv-model' }, TASK_PERMISSION_LABELS[agent.permission] || agent.permission || '默认权限'),
+                    vpTag && h('span', { className: 'mv-model' }, vpTag),
+                    myWxBot && h('span', { className: 'mv-model' }, '微信：' + (myWxBot.state === 'online' ? '● 在线' : '○ 未连接')),
+                    myFsBot && h('span', { className: 'mv-model' }, '飞书：' + (myFsBot.state === 'online' ? '● 在线' : '○ 未连接')),
                     h('span', { className: 'mv-muted' }, '1:1 任务：' + (counts ? counts.done + ' / ' + counts.total + ' 已完成' : '未获取'))),
                   h('div', { className: 'mv-actions' },
                     h(MvButton, { label: '1:1 原生对话', disabled: !mvOpenDirect, onClick: () => mvOpenDirect(agent) }),
                     h(MvButton, { icon: 'phone', label: '语音通话', iconOnly: true, disabled: !onStartVoice, onClick: () => onStartVoice(agent) }),
+                    h(MvButton, {
+                      label: imEditing ? '收起微信/飞书' : '配置微信/飞书',
+                      'aria-expanded': imEditing,
+                      onClick: () => setEditingImKey(imEditing ? '' : agent.agentKey),
+                    }),
+                    h(MvButton, {
+                      label: voiceEditing ? '收起音色' : '配置音色',
+                      'aria-expanded': voiceEditing,
+                      onClick: () => {
+                        if (voiceEditing) { setEditingVoiceKey(''); return; }
+                        setEditingVoiceKey(agent.agentKey);
+                        setVoiceNotice('');
+                        setAgentVoiceDraft({
+                          provider: vp?.provider || 'edge',
+                          voice: vp?.voice || '',
+                          rate: String(vp?.rate ?? 1),
+                          pitch: String(vp?.pitch ?? 0),
+                        });
+                        if (!voiceCaps) action.run(signal => loadVoiceMeta(signal));
+                      },
+                    }),
                     h(MvButton, { label: '私有记忆', onClick: () => onOpenMemory(agent.agentId) }),
-                    agent.sessionId && openSession && h(MvButton, { label: '最近执行会话', onClick: () => openSession(agent.sessionId) })));
+                    agent.sessionId && openSession && h(MvButton, { label: '最近执行会话', onClick: () => openSession(agent.sessionId) })),
+                  imEditing && h(MarshalAgentImInlinePanel, { agent, imState: data.im, onRefreshIm: refresh }),
+                  voiceEditing && h('div', { className: 'mv-stack', 'aria-label': '角色专属音色设置' },
+                    h('div', { className: 'mv-actions' },
+                      h('select', {
+                        'aria-label': '角色语音引擎',
+                        value: agentVoiceDraft.provider,
+                        style: { ...uiInput, width: 'auto' },
+                        onChange: e => {
+                          const nextProv = e.target.value;
+                          const provItem = (voiceCaps?.tts?.providers ?? []).find(p => p.id === nextProv);
+                          const firstVoice = provItem?.voices?.[0]?.id || '';
+                          setAgentVoiceDraft(prev => ({ ...prev, provider: nextProv, voice: firstVoice }));
+                        },
+                      },
+                        h('option', { value: 'edge' }, '内置神经音色（T1）'),
+                        h('option', { value: 'custom' }, '自定义 / 克隆接口（T3）'),
+                        h('option', { value: 'local' }, '本地离线模型（T2）'),
+                        h('option', { value: 'system' }, '系统兜底语音（T0）')),
+                      activeVoices.length > 0 && h('select', {
+                        'aria-label': '角色专属音色',
+                        value: agentVoiceDraft.voice,
+                        style: { ...uiInput, width: 'auto', minWidth: 180 },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, voice: e.target.value })),
+                      },
+                        h('option', { value: '' }, '默认音色'),
+                        activeVoices.map(v => h('option', { key: v.id, value: v.id }, v.label || v.id))),
+                      (agentVoiceDraft.provider === 'custom' || activeVoices.length === 0) && h('input', {
+                        'aria-label': '自定义音色标识',
+                        value: agentVoiceDraft.voice,
+                        placeholder: agentVoiceDraft.provider === 'custom' ? '输入克隆音色 ID（留空用默认）' : '音色标识（可留空）',
+                        style: { ...uiInput, width: 200 },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, voice: e.target.value })),
+                      }),
+                      h('select', {
+                        'aria-label': '角色语速',
+                        value: agentVoiceDraft.rate,
+                        style: { ...uiInput, width: 'auto' },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, rate: e.target.value })),
+                      },
+                        h('option', { value: '0.85' }, '语速 0.85x'),
+                        h('option', { value: '1' }, '语速 1.0x'),
+                        h('option', { value: '1.12' }, '语速 1.12x'),
+                        h('option', { value: '1.25' }, '语速 1.25x')),
+                      h('select', {
+                        'aria-label': '角色音调',
+                        value: agentVoiceDraft.pitch,
+                        style: { ...uiInput, width: 'auto' },
+                        onChange: e => setAgentVoiceDraft(prev => ({ ...prev, pitch: e.target.value })),
+                      },
+                        h('option', { value: '-10' }, '低沉 -10Hz'),
+                        h('option', { value: '-5' }, '偏低 -5Hz'),
+                        h('option', { value: '0' }, '标准 0Hz'),
+                        h('option', { value: '5' }, '清亮 +5Hz'),
+                        h('option', { value: '10' }, '高亢 +10Hz'))),
+                    h('div', { className: 'mv-actions' },
+                      h(MvButton, {
+                        label: previewBusy ? '合成中…' : '试听',
+                        disabled: previewBusy,
+                        onClick: () => playVoicePreview({
+                          provider: agentVoiceDraft.provider,
+                          voice: agentVoiceDraft.voice,
+                          rate: agentVoiceDraft.rate,
+                          pitch: agentVoiceDraft.pitch,
+                          agentKey: agent.agentKey,
+                          sampleName: agent.name || agent.agentId,
+                        }),
+                      }),
+                      h(MvButton, {
+                        label: action.busy ? '保存中…' : '保存角色音色',
+                        disabled: action.busy,
+                        onClick: () => action.run(async signal => {
+                          await fetchJson('marshal/voice/agent-profile', {
+                            agentKey: agent.agentKey,
+                            provider: agentVoiceDraft.provider,
+                            voice: agentVoiceDraft.voice.trim(),
+                            rate: Number(agentVoiceDraft.rate) || 1,
+                            pitch: Number(agentVoiceDraft.pitch) || 0,
+                          }, true, signal);
+                          if (!signal.aborted) {
+                            setVoiceNotice('已保存 ' + (agent.name || agent.agentId) + ' 的专属音色');
+                            refresh();
+                          }
+                        }),
+                      }),
+                      vp && h(MvButton, {
+                        label: '恢复默认',
+                        disabled: action.busy,
+                        onClick: () => action.run(async signal => {
+                          await fetchJson('marshal/voice/agent-profile', { agentKey: agent.agentKey, reset: true }, true, signal);
+                          if (!signal.aborted) {
+                            setAgentVoiceDraft({ provider: 'edge', voice: '', rate: '1', pitch: '0' });
+                            setVoiceNotice('已恢复默认音色');
+                            refresh();
+                          }
+                        }),
+                      }),
+                      voiceNotice && h('span', { role: 'status', className: 'mv-muted' }, voiceNotice))));
               })))),
         h(DeviceStatusDrawer, { open: drawer, onClose: () => setDrawer(false), status: { ...deviceStatus, deviceId: localId, devices: [...devices.values()] },
           onRefresh: refresh, onOpenRemote: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'remote' })); } }));
@@ -7943,10 +10480,24 @@ window.__ModuleLoader__.load({
             try { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: tab })); } catch (error) { /* host without window */ }
           }, 60);
         };
+        const goAgentMemory = (agentId = '', layer = 'agent') => {
+          const target = { agentId: String(agentId || ''), layer };
+          mvCancelNative?.();
+          pendingMemoryTarget = target;
+          pendingTab = 'memory';
+          routes.set(null);
+          openPanel(PANEL);
+          try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          clearTimeout(tabTimer);
+          tabTimer = setTimeout(() => {
+            try { window.dispatchEvent(new CustomEvent('marshal:memory', { detail: target })); } catch {}
+          }, 60);
+        };
         const openRoom = (kind, item) => {
           mvCancelNative?.();
           clearTimeout(tabTimer);
           pendingTab = null;
+          pendingMemoryTarget = null;
           const route = { kind, item };
           routes.set(route);
           openPanel(PANEL);
@@ -7981,7 +10532,10 @@ window.__ModuleLoader__.load({
             h(MarshalErrorBoundary, { resetKey: kind === 'taskRooms' ? 'taskRooms-' + (item.taskId || 'archive') : key },
               h('div', { className: 'mv-room-fill' },
                 kind === 'taskRooms' ? h(MarshalTicketRoomView, { key, task: { id: item.taskId, title: item.title, taskRoom: item }, openBoard: () => goTab('tasks') })
-                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId, openSession: props.openSession,
+                  : kind === 'direct' ? h(AgentDirectChatsView, { key, initialAgentId: item.agentId ?? item.id, initialAgent: item,
+                    marshalContext: props.marshalContext, SessionProvider: props.SessionProvider, renderSlot: props.renderSlot,
+                    onStartVoice: props.mvStartVoice, openSession: props.openSession,
+                    onOpenMemory: id => goAgentMemory(id, 'agent'),
                     mvOpenDirect: props.mvOpenDirect, onOpenAgents: () => goTab('agents') })
                     : h(MarshalSidebarGroupRoom, { key, route, ownerSignal: routeLifetime.signal }))));
         };
@@ -8034,7 +10588,7 @@ window.__ModuleLoader__.load({
               if (!document.getElementById('marshal-consolidated-rows')) {
                 const style = document.createElement('style');
                 style.id = 'marshal-consolidated-rows';
-                style.textContent = 'button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
+                style.textContent = 'nav>div:has([data-dsh-panel-entry="agents"]),nav>div:has([data-dsh-panel-entry="task-board"]),button:has([data-dsh-panel-entry=\"agents\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"agents\"]),li:has([data-dsh-panel-entry=\"agents\"]),button:has([data-dsh-panel-entry=\"task-board\"]),[role=\"button\"]:has([data-dsh-panel-entry=\"task-board\"]),li:has([data-dsh-panel-entry=\"task-board\"]){display:none!important}';
                 document.head.appendChild(style);
                 track(() => style.remove(), lifetime);
               }
@@ -8056,6 +10610,10 @@ window.__ModuleLoader__.load({
             mvCancelNative = () => {
               mvNavigationAttempt?.abort();
               runtime.drawer.set(null);
+            };
+            const canEmbedOfficialChat = () => {
+              const s = (desktopContext ?? nativeContext)?.sessions;
+              return typeof s?.retain === 'function' || typeof s?.retainAgentScope === 'function';
             };
             const canOpenNative = () => Boolean(openSessionRef.current || typeof service(ctx, 'uiWorkspace')?.openSession === 'function');
             const openNative = (agent, sessionId) => {
@@ -8079,13 +10637,21 @@ window.__ModuleLoader__.load({
                 },
               });
             };
-            mvNativeDirect = agent => openNative({
-              ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
-              teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
-            });
+            mvNativeDirect = agent => {
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat()) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
+            };
             const openSidebarAgent = (agent, fromPrimary) => {
-              if (!canOpenNative() && !fromPrimary) { openRoom('direct', agent); return; }
-              return mvNativeDirect(agent);
+              const normalized = {
+                ...agent, agentKey: agent.agentKey ?? `${agent.teamId ?? agent.squadId}/${agent.agentId ?? agent.id}`,
+                teamId: agent.teamId ?? agent.squadId, agentId: agent.agentId ?? agent.id,
+              };
+              if (canEmbedOfficialChat() || (!canOpenNative() && !fromPrimary)) { openRoom('direct', normalized); return; }
+              return openNative(normalized);
             };
             const navigation = {
               openAgent: agent => mvNativeDirect?.(agent),
@@ -8177,7 +10743,7 @@ window.__ModuleLoader__.load({
               return h(React.Fragment, null, voice && h(MarshalVoiceCallOverlay, { voice,
                 guidanceRuntime: mvTasksTabRegistered || guidance ? runtime : undefined }),
                 guidance && h(mvSyncGuidanceModal, { runtime, data: guidance }),
-                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent }));
+                h(MarshalSidebarPortal, { target, sidebar, openRoom, onOpenAgentDirect: openSidebarAgent, onGoTab: goTab }));
             };
             const SessionAction = props => {
               const voice = useMvSnapshot(voiceLayer);

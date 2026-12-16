@@ -4,12 +4,12 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const readClient = name => readFileSync(new URL(`../client/${name}.js`, import.meta.url), 'utf8');
-const source = ['00-core-bootstrap', '15-sidebar-left', '30-ui-kit', '32-sse-client', '40-groups', '42-task-room-shared', '45-trace-and-markdown', '48-ticket-room-vnext', '50-tasks', '20-memory']
+const source = ['00-core-bootstrap', '15-sidebar-left', '30-ui-kit', '32-sse-client', '25-agent-chats', '40-groups', '42-task-room-shared', '45-trace-and-markdown', '48-ticket-room-vnext', '50-tasks', '20-memory']
     .map(name => readClient(`src/${name}`)).concat(readClient('setup')).join('\n');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const encoder = new TextEncoder();
 
-function harness(t, baseURI = 'dsh-app://app/', { session, route, React } = {}) {
+function harness(t, baseURI = 'dsh-app://app/', { session, route, React = { Component: class {} } } = {}) {
     const sessions = [], requests = [];
     const timers = new Map();
     let nextTimer = 0;
@@ -25,7 +25,7 @@ function harness(t, baseURI = 'dsh-app://app/', { session, route, React } = {}) 
         addEventListener: windowEvents.addEventListener.bind(windowEvents),
         removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
     };
-    const api = runInNewContext(source + '\n({ subscribeMarshalEvents, disposeAllMarshalSse, CrossGroupsPage, mvTicketConversation, MemoryPage, marshalSetup })', {
+    const api = runInNewContext(source + '\n({ subscribeMarshalEvents, disposeAllMarshalSse, streamDirectSessionFrames, CrossGroupsPage, mvTicketConversation, MemoryPage, marshalSetup })', {
         URL, URLSearchParams, AbortController, AbortSignal, DOMException, TextDecoder, document, window, React, h: React?.createElement,
         Math: Object.create(Math, { random: { value: () => 0.5 } }),
         setTimeout(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
@@ -272,6 +272,7 @@ function pageHooks() {
     let slots = [];
     let index, dirty, effects, tree;
     const React = {
+        Component: class {},
         Fragment: Symbol('Fragment'),
         createElement: (type, props, ...children) => ({ type, props, children }),
         useState(initial) {
@@ -682,6 +683,48 @@ test('full canvas merges all accessible scopes and closes editing controls', asy
     assert.equal(page.find(buttonNamed('取消')), undefined);
     assert.equal(page.find(el => el.props?.placeholder === 'empty = 本地'), undefined);
     page.unmount();
+});
+
+test('direct session SSE uses authenticated fetch with desktop headers, refreshes 403 token, and parses chunked frames', async t => {
+    const bundle = readFileSync(new URL('../client/src/25-agent-chats.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(bundle, /new EventSource\(/, 'desktop dsh-app:// scheme strips cookies and requires fetch headers');
+
+    const streamCalls = [];
+    const h = harness(t, 'dsh-app://app/', {
+        route(url, init) {
+            assert.equal(url.pathname, '/marshal/agents/direct-session/stream');
+            assert.equal(url.searchParams.get('sessionId'), 'session-chengxiang');
+            return new Promise(resolve => streamCalls.push({ init, resolve }));
+        },
+    });
+    const received = [];
+    const abort = new AbortController();
+    h.streamDirectSessionFrames('session-chengxiang', abort.signal, frame => received.push(frame));
+    await flush();
+    assert.equal(streamCalls.length, 1);
+    assert.equal(streamCalls[0].init.headers['x-marshal-desktop'], '1');
+    assert.equal(streamCalls[0].init.headers['x-marshal-session'], 'session-1');
+
+    // First attempt rejected with 403 -> should refresh memory session and reconnect immediately
+    streamCalls[0].resolve(new Response(JSON.stringify({ ok: false, code: 'unauthorized' }), { status: 403 }));
+    await flush();
+    await flush();
+    assert.equal(h.sessions.length, 2);
+    assert.equal(streamCalls.length, 2);
+    assert.equal(streamCalls[1].init.headers['x-marshal-session'], 'session-2');
+
+    let writer;
+    streamCalls[1].resolve(new Response(new ReadableStream({ start(c) { writer = c; } }), { status: 200 }));
+    await flush();
+    writer.enqueue(encoder.encode(': connected\n\nevent: frame\ndata: {"kind":"turn.started","payload":{"turnId":"1"}}\n'));
+    writer.enqueue(encoder.encode('\nevent: frame\ndata: {"kind":"message.delta","payload":{"itemId":"a:text:0","text":"微臣在！"}}\n\n'));
+    await flush();
+    assert.deepEqual(received.map(f => [f.kind, f.payload?.text ?? f.payload?.turnId]), [
+        ['turn.started', '1'],
+        ['message.delta', '微臣在！'],
+    ]);
+    abort.abort();
+    await flush();
 });
 
 test('galaxy drifts slowly, brakes on hover and drag, pauses, and releases its canvas resources', () => {
@@ -1160,4 +1203,218 @@ test('global save response arriving after memory.changed preserves draft and det
     page.find(buttonNamed('载入最新版本')).props.onClick();
     await page.settle();
     assert.equal(textarea().props.value, '另一窗口更新 B');
+});
+
+test('MemoryPage loads global, agent, and workspace memory via desktop/overview fallback when dsh-agents is 403 and marshal/agents/state is 503', async t => {
+    const hooks = pageHooks();
+    const h = harness(t, 'dsh-app://app/', {
+        React: hooks.React,
+        route(url) {
+            switch (url.pathname) {
+                case '/dsh-agents/api/state':
+                    return new Response(JSON.stringify({ ok: false, code: 'forbidden' }), { status: 403 });
+                case '/marshal/agents/state':
+                    return new Response(JSON.stringify({ ok: false, code: 'agents-unavailable' }), { status: 503 });
+                case '/marshal/desktop/overview':
+                    return Response.json({
+                        agents: {
+                            items: [{
+                                agentId: 'agent-chengxiang',
+                                teamId: 'team-1',
+                                name: '丞相',
+                                resident: true,
+                                workspaceId: 'ws-marshal',
+                            }],
+                        },
+                    });
+                case '/marshal/task-rooms/workspaces':
+                    return Response.json({
+                        workspaces: [{ id: 'ws-marshal', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }],
+                    });
+                case '/marshal/memory/graph': {
+                    const scope = url.searchParams.get('scope') || 'global';
+                    if (scope === 'agent') assert.equal(url.searchParams.get('agentId'), 'agent-chengxiang');
+                    if (scope === 'workspace') assert.equal(url.searchParams.get('workspaceId'), 'ws-marshal');
+                    return Response.json({ backend: 'mnemon', graph: { nodes: [{ id: scope + '-1', scope, title: scope + '-node', kind: 'fact' }], edges: [] } });
+                }
+                case '/marshal/memory/health':
+                    return Response.json({ backend: 'mnemon', health: [{ total: 1, vivid: 1, fuzzy: 0, archived: 0 }] });
+                case '/marshal/memory/proposals':
+                    return Response.json({ proposals: [] });
+                default:
+                    return Response.json({ settings: {} });
+            }
+        },
+    });
+    const page = hooks.mount(h.MemoryPage);
+    await page.settle();
+    assert.equal(
+        page.find(el => el.type === 'div' && el.children?.some(c => typeof c === 'string' && c.includes('记忆失败'))),
+        undefined,
+        'global memory tab must not display forbidden error'
+    );
+    const galaxy = () => page.find(el => el.type?.name === 'MemoryGalaxy').props;
+    const nodeIds = () => Array.from(galaxy().graph.nodes, n => n.id);
+    assert.deepEqual(nodeIds(), ['global-1']);
+
+    page.find(buttonNamed('智能体私有记忆')).props.onClick();
+    await page.settle();
+    const agentSelect = page.find(el => el.type === 'select' && el.props?.['aria-label'] === '智能体');
+    assert.ok(agentSelect, 'agent select is rendered');
+    assert.equal(agentSelect.props.value, 'agent-chengxiang');
+    assert.deepEqual(nodeIds(), ['agent-1']);
+
+    page.find(buttonNamed('工作区共享记忆')).props.onClick();
+    await page.settle();
+    const wsSelect = page.find(el => el.type === 'select' && el.props?.['aria-label'] === '项目工作区');
+    assert.ok(wsSelect, 'workspace select is rendered');
+    assert.equal(wsSelect.props.value, 'ws-marshal');
+    assert.deepEqual(nodeIds(), ['workspace-1']);
+    page.unmount();
+});
+
+test('MemoryPage defaults to 2D view with directory list and spreads 168 same-kind pinned nodes without dot or label overlap', async t => {
+    const denseNodes = Array.from({ length: 168 }, (_, i) => ({
+        id: 'mem-' + i,
+        scope: 'workspace',
+        kind: 'handoff',
+        importance: 0.85,
+        pinned: true,
+        title: '编码交付与审查交接 · 工单 #' + (i + 1),
+    }));
+    const hooks = pageHooks();
+    const h = harness(t, 'dsh-app://app/', {
+        React: hooks.React,
+        route(url) {
+            switch (url.pathname) {
+                case '/dsh-agents/api/state':
+                    return Response.json({
+                        teams: [{ id: 't1', name: 'marshal-agent:丞相-1', members: [{ id: 'a1', name: '丞相' }] }],
+                        workspaces: [{ id: 'ws1', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }],
+                    });
+                case '/marshal/task-rooms/workspaces':
+                    return Response.json({ workspaces: [{ id: 'ws1', title: 'dsh-marshal', path: '/Volumes/SystemDisk/Workspace/dsh-marshal' }] });
+                case '/marshal/memory/graph':
+                    return Response.json({ backend: 'mnemon', graph: { nodes: denseNodes, edges: [{ source: 'mem-0', target: 'mem-1' }] } });
+                case '/marshal/memory/get':
+                    return Response.json({ item: { ...denseNodes[10], content: '详细交接内容' } });
+                case '/marshal/memory/proposals':
+                    return Response.json({ proposals: [] });
+                default:
+                    return Response.json({ settings: {} });
+            }
+        },
+    });
+    const page = hooks.mount(h.MemoryPage, { initialLayer: 'workspace' });
+    await page.settle();
+    const galaxyProps = () => page.find(el => el.type?.name === 'MemoryGalaxy').props;
+    assert.equal(galaxyProps().viewMode, '2d', 'defaults to 2D planar view');
+    const list = page.find(el => el.type === 'div' && el.props?.['aria-label'] === '记忆目录');
+    assert.ok(list, 'renders scannable memory directory list alongside canvas');
+    const tenthRow = page.find(el => el.type === 'button' && el.props?.className === 'mv-memory-row' && el.children?.[0]?.children?.includes('编码交付与审查交接 · 工单 #11'));
+    assert.ok(tenthRow, 'directory renders individual memory row titles clearly');
+    tenthRow.props.onClick();
+    await page.settle();
+    assert.equal(galaxyProps().selectedId, 'mem-10');
+    page.find(buttonNamed('3D 星系')).props.onClick();
+    await page.settle();
+    assert.equal(galaxyProps().viewMode, '3d');
+    page.find(buttonNamed('2D 平面')).props.onClick();
+    await page.settle();
+    assert.equal(galaxyProps().viewMode, '2d');
+    page.unmount();
+
+    // Verify actual 2D canvas geometry on 860x580 for 168 same-kind pinned nodes
+    const refs = [], listeners = new Map(), frames = new Map(), effects = [];
+    const arcs = [], labels = [];
+    let hook, effect, nextFrame = 0;
+    const ctx = {
+        font: '11.5px sans-serif',
+        setTransform() {}, clearRect() {}, beginPath() {}, fill() {}, stroke() {}, moveTo() {}, lineTo() {}, fillRect() {},
+        arc(x, y, r) { arcs.push({ x, y, r }); },
+        fillText(text, x, y) { labels.push({ text, x, y }); },
+    };
+    const canvas = {
+        clientWidth: 860, clientHeight: 580, width: 0, height: 0, style: {}, parentElement: null,
+        getContext: () => ctx,
+        getBoundingClientRect: () => ({ left: 0, top: 0 }),
+        addEventListener: (type, fn) => listeners.set(type, fn),
+        removeEventListener: type => listeners.delete(type),
+    };
+    const Galaxy = runInNewContext(readClient('src/20-memory') + '\nMemoryGalaxy', {
+        React: {
+            useRef(v) { return refs[hook++] ??= { current: v }; },
+            useMemo(fn) { return fn(); },
+            useEffect(fn, deps) {
+                const idx = effect++;
+                const prev = effects[idx];
+                if (prev && deps.every((d, i) => Object.is(d, prev.deps[i]))) return;
+                prev?.cleanup?.();
+                effects[idx] = { deps, cleanup: fn() };
+            },
+        },
+        h: () => null,
+        dswTheme: { layer: 'transparent', layer3: 'transparent' },
+        window: { getComputedStyle: () => ({ color: '#222', getPropertyValue: () => '#fff' }) },
+        requestAnimationFrame(fn) { frames.set(++nextFrame, fn); return nextFrame; },
+        cancelAnimationFrame(id) { frames.delete(id); },
+    });
+    const ctrlRef = { current: null };
+    refs[0] = { current: canvas };
+    hook = effect = 0;
+    Galaxy({ graph: { nodes: denseNodes, edges: [{ source: 'mem-0', target: 'mem-1' }] }, viewMode: '2d', paused: false, controlRef: ctrlRef });
+    const [[fid, paint]] = frames;
+    frames.delete(fid);
+    paint();
+    assert.equal(frames.size, 0, '2D view does not spin idle animation frames');
+    assert.equal(arcs.length, 168, '168 pinned nodes do not spam 168 radial halo arcs');
+    let minPairDist = Infinity, minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < arcs.length; i++) {
+        minX = Math.min(minX, arcs[i].x); maxX = Math.max(maxX, arcs[i].x);
+        minY = Math.min(minY, arcs[i].y); maxY = Math.max(maxY, arcs[i].y);
+        for (let j = i + 1; j < arcs.length; j++) {
+            minPairDist = Math.min(minPairDist, Math.hypot(arcs[i].x - arcs[j].x, arcs[i].y - arcs[j].y));
+        }
+    }
+    assert.ok(maxX - minX > 560 && maxY - minY > 380, `2D layout uses wide canvas area (${Math.round(maxX - minX)}x${Math.round(maxY - minY)})`);
+    assert.ok(minPairDist >= 22, `no two nodes stack on top of each other (minPairDist=${minPairDist.toFixed(1)}px)`);
+    const checkNoOverlap = list => {
+        for (let i = 0; i < list.length; i++) {
+            const wi = [...list[i].text].reduce((s, c) => s + (c.codePointAt(0) > 255 ? 11.5 : 6.6), 0);
+            for (let j = i + 1; j < list.length; j++) {
+                const wj = [...list[j].text].reduce((s, c) => s + (c.codePointAt(0) > 255 ? 11.5 : 6.6), 0);
+                const xOverlap = list[i].x < list[j].x + wj && list[i].x + wi > list[j].x;
+                const yOverlap = Math.abs(list[i].y - list[j].y) < 16;
+                assert.equal(xOverlap && yOverlap, false, `labels must never overlap: '${list[i].text}' vs '${list[j].text}'`);
+            }
+        }
+    };
+    const nodeLabels = labels.filter(l => !l.text.startsWith('2D 平面图谱'));
+    assert.ok(nodeLabels.length >= 20, `at least 20 non-overlapping titles visible at 1x overview (got ${nodeLabels.length})`);
+    checkNoOverlap(nodeLabels);
+
+    // Zooming in labels a much higher fraction of in-viewport nodes with longer titles and zero overlap
+    const inViewportCount = list => list.filter(a => a.x >= 12 && a.x <= 848 && a.y >= 46 && a.y <= 552).length;
+    const overviewCoverage = nodeLabels.length / inViewportCount(arcs);
+    labels.length = 0; arcs.length = 0;
+    ctrlRef.current.zoomBy(2.2);
+    const [[fid2, paint2]] = frames;
+    frames.delete(fid2);
+    paint2();
+    const zoomedLabels = labels.filter(l => !l.text.startsWith('2D 平面图谱'));
+    const zoomedCoverage = zoomedLabels.length / Math.max(1, inViewportCount(arcs));
+    assert.ok(zoomedCoverage > overviewCoverage * 1.8 && zoomedCoverage >= 0.6,
+        `zooming in 2.2x doubles in-viewport label coverage (${(overviewCoverage * 100).toFixed(0)}% -> ${(zoomedCoverage * 100).toFixed(0)}%)`);
+    checkNoOverlap(zoomedLabels);
+
+    labels.length = 0; arcs.length = 0;
+    ctrlRef.current.zoomBy(1.5);
+    const [[fid3, paint3]] = frames;
+    frames.delete(fid3);
+    paint3();
+    const deepLabels = labels.filter(l => !l.text.startsWith('2D 平面图谱'));
+    const deepCoverage = deepLabels.length / Math.max(1, inViewportCount(arcs));
+    assert.ok(deepCoverage >= 0.8, `deep zoom labels >=80% of in-viewport nodes (got ${(deepCoverage * 100).toFixed(0)}%)`);
+    checkNoOverlap(deepLabels);
+    for (const e of effects) e.cleanup?.();
 });
