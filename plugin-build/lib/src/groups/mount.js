@@ -2367,6 +2367,8 @@ function makeRoutes(service, drafter, getBoard, initiator, cross, boardSource, m
                 agentKey: typeof body?.agentKey === 'string' ? body.agentKey : '',
                 botId: typeof body?.botId === 'string' ? body.botId : '',
                 name: typeof body?.name === 'string' ? body.name : '',
+                bindOwnerMode: body?.bindOwnerMode === 'other' ? 'other' : 'self',
+                ...(typeof body?.verifyPin === 'boolean' ? { verifyPin: body.verifyPin } : {}),
             });
             write(res, 200, { ok: true, login });
         }),

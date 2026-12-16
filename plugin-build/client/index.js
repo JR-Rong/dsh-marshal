@@ -9275,6 +9275,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState('');
       const [error, setError] = React.useState('');
       const [verifyCode, setVerifyCode] = React.useState('');
+      const [bindOwnerMode, setBindOwnerMode] = React.useState('self');
       const [fsDomain, setFsDomain] = React.useState('feishu');
       const [manualOpen, setManualOpen] = React.useState(false);
       const [fsDraft, setFsDraft] = React.useState({ name: '', appId: '', appSecret: '', voiceReplyMode: 'auto' });
@@ -9322,12 +9323,20 @@ window.__ModuleLoader__.load({
                 ? h('span', { className: myWxBots[0].state === 'online' ? 'mv-online' : 'mv-muted' }, mvImStateLabel(myWxBots[0].state) + (myWxBots[0].accountId ? ' (' + myWxBots[0].accountId + ')' : ''))
                 : h('span', { className: 'mv-muted' }, '○ 未绑定')),
             h('div', { className: 'mv-actions' },
+              h('select', {
+                'aria-label': '角色微信绑定账号归属',
+                value: bindOwnerMode,
+                style: { ...uiInput, width: 'auto', fontSize: 12, padding: '3px 7px' },
+                onChange: e => setBindOwnerMode(e.target.value),
+              },
+                h('option', { value: 'self' }, '机主本人微信号'),
+                h('option', { value: 'other' }, '其他微信号（需机主实名授权）')),
               myWxBots.length === 0 && h(MvButton, {
-                label: isMyWxLogin && (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + agentName),
+                label: isMyWxLogin && (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + agentName),
                 disabled: busy,
-                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { agentKey, name: '微信 · ' + agentName }, true)),
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { agentKey, name: '微信 · ' + agentName, bindOwnerMode }, true)),
               }),
-              isMyWxLogin && (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
+              isMyWxLogin && (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
                 label: '取消微信扫码',
                 disabled: busy,
                 onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
@@ -9354,7 +9363,7 @@ window.__ModuleLoader__.load({
               h(MvButton, {
                 label: '换绑微信',
                 disabled: busy,
-                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey, name: bot.name }, true)),
+                onClick: () => void run(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey, name: bot.name, bindOwnerMode }, true)),
               }),
               h(MvButton, {
                 label: '解绑微信',
@@ -9362,7 +9371,8 @@ window.__ModuleLoader__.load({
                 onClick: () => void run(() => fetchJson('marshal/im/wechat/unbind', { botId: bot.id }, true), '已解绑该智能体的微信机器人'),
               })))),
           isMyWxLogin && (wxLogin.qrSvg || wxLogin.message) && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', paddingTop: 4 } },
-            wxLogin.message && h('div', { className: 'mv-muted' }, wxLogin.message),
+            wxLogin.phase === 'realname' && h('strong', { style: { fontSize: 12 } }, '第 1 / 2 步 · 机主实名授权码'),
+            wxLogin.message && h('div', { className: wxLogin.phase === 'error' ? 'mv-danger' : 'mv-muted' }, wxLogin.message),
             wxLogin.qrSvg && h('img', {
               alt: '微信绑定二维码',
               src: svgSrc(wxLogin.qrSvg),
@@ -9498,6 +9508,7 @@ window.__ModuleLoader__.load({
       const [publicUrlDraft, setPublicUrlDraft] = React.useState('');
       const publicUrlTouchedRef = React.useRef(false);
       const [wechatQrAgentKey, setWechatQrAgentKey] = React.useState('');
+      const [wechatBindOwnerMode, setWechatBindOwnerMode] = React.useState('self');
       const [feishuQrAgentKey, setFeishuQrAgentKey] = React.useState('');
       const [feishuQrDomain, setFeishuQrDomain] = React.useState('feishu');
       const [manualOpen, setManualOpen] = React.useState(false);
@@ -9575,7 +9586,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: onlineWxCount > 0 ? 'mv-online' : 'mv-muted' },
                   wxBots.length > 0 ? ('已绑定 ' + wxBots.length + ' 个微信机器人 · 在线 ' + onlineWxCount + ' 个') : '○ 尚未绑定微信机器人')),
               h('div', { className: 'mv-muted', style: { fontSize: 12 } },
-                '选择目标智能体后点击扫码即可为该智能体接入专属微信机器人；已绑定的机器人互不干扰，同时保持独立长连接。')),
+                '选择目标智能体后点击扫码即可接入专属微信机器人；绑定非机主本人的第二个微信号时请选「其他微信号（需机主实名授权）」，若开启系统代理请将 weixin.qq.com 与 weixin110.qq.com 设为直连。')),
             h('div', { className: 'mv-actions' },
               h('select', {
                 'aria-label': '微信扫码绑定智能体',
@@ -9589,22 +9600,32 @@ window.__ModuleLoader__.load({
                   return h('option', { key: a.agentKey, value: a.agentKey },
                     '绑定至：' + a.name + (a.isPrimary ? '（主）' : '') + (hasWx ? ' [已绑微信]' : ''));
                 })),
+              h('select', {
+                'aria-label': '微信绑定账号归属',
+                value: wechatBindOwnerMode,
+                style: { ...uiInput, width: 'auto' },
+                onChange: e => setWechatBindOwnerMode(e.target.value),
+              },
+                h('option', { value: 'self' }, '机主本人微信号'),
+                h('option', { value: 'other' }, '其他微信号（需机主实名授权）')),
               h(MvButton, {
-                label: (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + selectedWxName),
+                label: (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned') ? '刷新微信二维码' : ('微信扫码绑定' + selectedWxName),
                 disabled: busy,
                 onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', {
                   agentKey: wechatQrAgentKey || selectedWxTarget?.agentKey || '',
                   name: '微信 · ' + selectedWxName,
+                  bindOwnerMode: wechatBindOwnerMode,
                 }, true)),
               }),
-              (wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
+              (wxLogin.phase === 'realname' || wxLogin.phase === 'qr' || wxLogin.phase === 'scanned' || wxLogin.phase === 'verifycode') && h(MvButton, {
                 label: '取消扫码',
                 disabled: busy,
                 onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-cancel', {}, true)),
               }))),
 
           (wxLogin.qrSvg || wxLogin.message) && wxLogin.phase && wxLogin.phase !== 'idle' && h('div', { className: 'mv-stack', style: { alignItems: 'flex-start', padding: '8px 0' } },
-            wxLogin.message && h('div', { className: 'mv-muted' }, wxLogin.message),
+            wxLogin.phase === 'realname' && h('strong', { style: { fontSize: 12 } }, '第 1 / 2 步 · 机主实名授权码'),
+            wxLogin.message && h('div', { className: wxLogin.phase === 'error' ? 'mv-danger' : 'mv-muted' }, wxLogin.message),
             wxLogin.qrSvg && h('img', {
               alt: '微信绑定二维码',
               src: svgSrc(wxLogin.qrSvg),
@@ -9672,7 +9693,7 @@ window.__ModuleLoader__.load({
                     h(MvButton, {
                       label: '重新扫码',
                       disabled: busy,
-                      onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey: bot.agentKey, name: bot.name }, true)),
+                      onClick: () => void runImAction(() => fetchJson('marshal/im/wechat/qr-start', { botId: bot.id, agentKey: bot.agentKey, name: bot.name, bindOwnerMode: wechatBindOwnerMode }, true)),
                     }),
                     h(MvButton, {
                       label: '解绑',

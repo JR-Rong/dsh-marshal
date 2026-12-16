@@ -158,6 +158,9 @@ export function createMarshalImGateway({
     WebSocketImpl,
     wechatBaseUrl,
     wechatCdnBaseUrl,
+    wechatAcctwebBaseUrl,
+    wechatRealnamePollIntervalMs,
+    wechatQrPollIntervalMs,
     turnInactivityTimeoutMs = 300_000,
     turnMaxWallTimeoutMs = 30 * 60_000,
     typingRefreshIntervalMs = 15_000,
@@ -184,7 +187,7 @@ export function createMarshalImGateway({
     const lastProactiveSendInfo = new Map();
     let attachedCallServer = null;
     let attachedHubVoiceTunnel = null;
-    let wechatProvisionTarget = { agentKey: '', agentName: '', botId: '', name: '' };
+    let wechatProvisionTarget = { agentKey: '', agentName: '', botId: '', name: '', bindOwnerMode: 'self' };
     let feishuProvisionAbort = null;
     let feishuProvisionState = { phase: 'idle', qrUrl: '', qrSvg: '', message: '', agentKey: '', agentName: '', botId: '' };
     let disposed = false;
@@ -1852,6 +1855,9 @@ export function createMarshalImGateway({
         fetchImpl,
         ...(wechatBaseUrl ? { defaultBaseUrl: wechatBaseUrl } : {}),
         ...(wechatCdnBaseUrl ? { cdnBaseUrl: wechatCdnBaseUrl } : {}),
+        ...(wechatAcctwebBaseUrl ? { acctwebBaseUrl: wechatAcctwebBaseUrl } : {}),
+        ...(typeof wechatRealnamePollIntervalMs === 'number' ? { realnamePollIntervalMs: wechatRealnamePollIntervalMs } : {}),
+        ...(typeof wechatQrPollIntervalMs === 'number' ? { qrPollIntervalMs: wechatQrPollIntervalMs } : {}),
         logger,
         onStatusChange: emitChanged,
         async onAccountConfirmed(account) {
@@ -1999,6 +2005,7 @@ export function createMarshalImGateway({
         const provStatus = wechatProvisioner.getStatus();
         const wxProvision = {
             ...provStatus.login,
+            bindOwnerMode: provStatus.login?.bindOwnerMode || wechatProvisionTarget.bindOwnerMode || 'self',
             agentKey: wechatProvisionTarget.agentKey || '',
             agentName: wechatProvisionTarget.agentName || '',
             botId: wechatProvisionTarget.botId || '',
@@ -2078,7 +2085,7 @@ export function createMarshalImGateway({
         emitChanged();
     };
 
-    const startWechatQr = async ({ agentKey = '', botId = '', name = '' } = {}) => {
+    const startWechatQr = async ({ agentKey = '', botId = '', name = '', bindOwnerMode = 'self', verifyPin } = {}) => {
         const agents = (await listAgents().catch(() => lastKnownAgents)) || [];
         if (agents.length > 0) lastKnownAgents = agents;
         const cfg = store.read();
@@ -2087,21 +2094,26 @@ export function createMarshalImGateway({
         const target = pickDefaultAgent(agents, effectiveKey);
         const resolvedKey = target?.agentKey || effectiveKey;
         const resolvedName = target?.name || '丞相';
+        const resolvedOwnerMode = bindOwnerMode === 'other' ? 'other' : 'self';
         wechatProvisionTarget = {
             agentKey: resolvedKey,
             agentName: resolvedName,
             botId: String(botId || '').trim(),
             name: String(name || '').trim(),
+            bindOwnerMode: resolvedOwnerMode,
         };
         const existingTokens = (cfg.wechat.bots || [])
-            .filter(b => b.account?.token && (!botId || b.id !== botId))
+            .filter(b => b.account?.token && (!botId || b.id !== botId) && wechatClients.get(b.id)?.client?.getStatus?.()?.state !== 'paused')
             .map(b => b.account.token);
         const login = await wechatProvisioner.startQrLogin({
             existingTokens,
+            bindOwnerMode: resolvedOwnerMode,
+            ...(verifyPin !== undefined ? { verifyPin } : {}),
             agentName: resolvedName,
         });
         return {
             ...login,
+            bindOwnerMode: resolvedOwnerMode,
             agentKey: resolvedKey,
             agentName: resolvedName,
             botId: wechatProvisionTarget.botId,
@@ -2110,7 +2122,7 @@ export function createMarshalImGateway({
 
     const cancelWechatQr = () => {
         wechatProvisioner.cancelQrLogin();
-        wechatProvisionTarget = { agentKey: '', agentName: '', botId: '', name: '' };
+        wechatProvisionTarget = { agentKey: '', agentName: '', botId: '', name: '', bindOwnerMode: 'self' };
         emitChanged();
     };
 

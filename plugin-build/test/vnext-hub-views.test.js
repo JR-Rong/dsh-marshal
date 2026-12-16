@@ -583,11 +583,13 @@ test('Each Agent card opens inline WeChat & Feishu binding panel scoped to that 
     hub.click('配置微信/飞书');
     let tree = await hub.settle();
     assert.match(text(tree), /专属微信 & 飞书机器人绑定/);
+    hub.change('角色微信绑定账号归属', 'other');
     hub.click('微信扫码绑定编写者');
     tree = await hub.settle();
     const wxReq = hub.requests.find(row => row.path === '/marshal/im/wechat/qr-start');
     assert.ok(wxReq, 'started WeChat QR login from inline agent card');
     assert.equal(wxReq.body.agentKey, 'host/team/coder');
+    assert.equal(wxReq.body.bindOwnerMode, 'other');
     hub.click('填入已有飞书应用');
     await hub.settle();
     hub.change('角色飞书 App ID', 'cli_agent_inline');

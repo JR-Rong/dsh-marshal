@@ -20,15 +20,21 @@ import { createMarshalImGateway } from '../lib/src/im/gateway.js';
 import { createDshAdapter } from '../lib/src/adapters/dsh/adapter.js';
 import { createDshSurface } from '../lib/src/adapters/dsh/surface.js';
 import {
+    DEFAULT_CHANNEL_VERSION,
     aesEcbPaddedSize,
     aesKeyToBase64,
     aesKeyToHex,
+    buildIlinkHeaders,
     clientVersionOf,
     decryptAesEcb,
+    encodeBotSpamBusinessData,
     encryptAesEcb,
     parseAesKey,
+    parseBotSpamAuthStatus,
+    parseBotSpamTicketContext,
     parseWireJson,
     sanitizeWechatOutboundText,
+    statusNeedsVerifyCode,
 } from '../lib/src/im/wechat-ilink.js';
 
 function makePcmWav(durationMs = 300, sampleRate = 16000) {
@@ -2058,6 +2064,241 @@ test('Multi-agent per-agent WeChat + Feishu bots: legacy single-WeChat migration
         assert.equal(stAfterUnbind.wechat.bots[0].state, 'online');
         assert.equal(stAfterUnbind.feishu.bots.length, 2);
         assert.ok(fsCxId);
+    } finally {
+        gw?.dispose();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('WeChat iLink 3.0 multi-account binding protocol: GET/POST header split, confirmed_but_need_verifycode + verify_code_blocked PIN flow, and cross-owner real-name bot_spam_ticket flow', async () => {
+    // 1. Protocol unit checks: 3.0.0 version, GET vs POST headers, statusNeedsVerifyCode, bot_spam_ticket helpers
+    assert.equal(DEFAULT_CHANNEL_VERSION, '3.0.0');
+    assert.equal(clientVersionOf('3.0.0'), '196608');
+    assert.equal(encodeBotSpamBusinessData({ verify_pin: 1 }), 'eyJ2ZXJpZnlfcGluIjoxfQ==');
+    assert.equal(statusNeedsVerifyCode('need_verifycode'), true);
+    assert.equal(statusNeedsVerifyCode('confirmed_but_need_verifycode'), true);
+    assert.equal(statusNeedsVerifyCode('verify_code_blocked'), false);
+
+    const postQrHeaders = buildIlinkHeaders({ method: 'POST', env: {} });
+    assert.equal(postQrHeaders['Content-Type'], 'application/json');
+    assert.equal(postQrHeaders.AuthorizationType, 'ilink_bot_token', 'POST get_bot_qrcode must send AuthorizationType even without Bearer token');
+    assert.ok(postQrHeaders['X-WECHAT-UIN'], 'POST requests include random X-WECHAT-UIN');
+    assert.equal(postQrHeaders.Authorization, undefined);
+    assert.equal(postQrHeaders['iLink-App-Id'], 'bot');
+    assert.equal(postQrHeaders['iLink-App-ClientVersion'], '196608');
+
+    const getPollHeaders = buildIlinkHeaders({ method: 'GET', env: { DSH_WECHAT_ILINK_ROUTE_TAG: '10086' } });
+    assert.deepEqual(getPollHeaders, {
+        'iLink-App-Id': 'bot',
+        'iLink-App-ClientVersion': '196608',
+        SKRouteTag: '10086',
+    }, 'GET get_qrcode_status must omit Content-Type, AuthorizationType, and X-WECHAT-UIN');
+
+    const parsedTicket = parseBotSpamTicketContext({
+        data: {
+            bot_spam_ticket: '0123456789abcdef0123456789abcdef',
+            auth_url: 'liteapp://wxalite/realname?ticket=0123456789abcdef0123456789abcdef',
+            expire_time: '1900000000',
+        },
+    }, 1800000000);
+    assert.equal(parsedTicket.botSpamTicket, '0123456789abcdef0123456789abcdef');
+    assert.equal(parsedTicket.expireTimeSec, 1900000000);
+    assert.equal(parseBotSpamAuthStatus({ data: { auth_status: '1' } }), 1);
+
+    // 2. End-to-end Gateway tests for (A) confirmed_but_need_verifycode + verify_code_blocked + bare IDC redirect_host
+    //    and (B) cross-owner bindOwnerMode='other' real-name two-QR flow
+    const root = mkdtempSync(join(tmpdir(), 'marshal-wx-v3-auth-'));
+    const cxKey = 'host-1/team-cx/cx';
+    const hubuKey = 'host-1/team-hubu/hubu';
+    const xingbuKey = 'host-1/team-xingbu/xingbu';
+    const agents = [
+        { agentKey: cxKey, teamId: 'team-cx', agentId: 'cx', name: '丞相', isPrimary: true },
+        { agentKey: hubuKey, teamId: 'team-hubu', agentId: 'hubu', name: '户部尚书', isPrimary: false },
+        { agentKey: xingbuKey, teamId: 'team-xingbu', agentId: 'xingbu', name: '刑部尚书', isPrimary: false },
+    ];
+
+    mkdirSync(join(root, 'im'), { recursive: true });
+    writeFileSync(join(root, 'im', 'config.json'), JSON.stringify({
+        version: 2,
+        wechat: {
+            enabled: true,
+            bots: [{
+                id: 'wechat-primary',
+                name: '微信 · 丞相',
+                agentKey: cxKey,
+                enabled: true,
+                account: { accountId: 'bot_cx@im.bot', token: 'tok-cx-existing', userId: 'u_owner', baseUrl: 'https://wx.v3.test' },
+            }],
+        },
+        feishu: { bots: [] },
+    }));
+
+    const observedCalls = [];
+    let qrMintSeq = 0;
+    const pollScript = [];
+    const realnameTickets = [
+        { bot_spam_ticket: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', auth_url: 'https://weixin110.test/auth1', expire_time: Math.floor(Date.now() / 1000) + 600 },
+        { bot_spam_ticket: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', auth_url: 'https://weixin110.test/auth2', expire_time: Math.floor(Date.now() / 1000) + 600 },
+    ];
+    let ticketIdx = 0;
+    const realnameAuthStatuses = [3, 0, 1];
+
+    const mockFetch = async (url, init = {}) => {
+        const u = new URL(url);
+        const headers = init.headers || {};
+        const rawBody = init.body ? JSON.parse(String(init.body)) : null;
+        observedCalls.push({ origin: u.origin, pathname: u.pathname, search: u.search, method: init.method || 'GET', headers, body: rawBody });
+
+        if (u.pathname.endsWith('/security/acct/botrealnameverifycgi')) {
+            const step = u.searchParams.get('step');
+            if (step === 'get_auth_url') {
+                const next = realnameTickets[Math.min(ticketIdx, realnameTickets.length - 1)];
+                ticketIdx += 1;
+                return new Response(JSON.stringify({ ret: 0, data: next }), { status: 200 });
+            }
+            if (step === 'query_auth_result') {
+                const st = realnameAuthStatuses.length > 0 ? realnameAuthStatuses.shift() : 1;
+                return new Response(JSON.stringify({ ret: 0, data: { auth_status: st } }), { status: 200 });
+            }
+        }
+        if (u.pathname.endsWith('/ilink/bot/get_bot_qrcode')) {
+            qrMintSeq += 1;
+            return new Response(JSON.stringify({
+                qrcode: 'qr-ticket-' + qrMintSeq,
+                qrcode_img_content: 'https://wx.v3.test/qr/' + qrMintSeq,
+            }), { status: 200 });
+        }
+        if (u.pathname.endsWith('/ilink/bot/get_qrcode_status')) {
+            const next = pollScript.length > 0 ? pollScript.shift() : { status: 'wait' };
+            const resolved = typeof next === 'function' ? next(u) : next;
+            return new Response(JSON.stringify(resolved), { status: 200 });
+        }
+        if (u.pathname.endsWith('/ilink/bot/getupdates')) {
+            await new Promise(resolve => {
+                const t = setTimeout(resolve, 120);
+                t.unref?.();
+                init.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+            return new Response(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'buf' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ret: 0 }), { status: 200 });
+    };
+
+    let gw = null;
+    try {
+        gw = createMarshalImGateway({
+            rootDir: root,
+            listAgents: async () => agents,
+            ensureAgentSession: async () => 'sess-any',
+            sessionController: { async list() { return { items: [] }; } },
+            fetchImpl: mockFetch,
+            wechatBaseUrl: 'https://wx.v3.test',
+            wechatAcctwebBaseUrl: 'https://weixin110.test',
+            wechatRealnamePollIntervalMs: 15,
+            wechatQrPollIntervalMs: 15,
+        });
+
+        pollScript.push(
+            { status: 'scaned_but_redirect', redirect_host: 'idc-sz.wx.v3.test' },
+            { status: 'confirmed_but_need_verifycode' },
+            u => {
+                assert.equal(u.origin, 'https://idc-sz.wx.v3.test', 'switches poll host to https://<redirect_host>');
+                assert.equal(u.searchParams.get('verify_code'), '000000', 'carries wrong verify_code on next GET');
+                return { status: 'confirmed_but_need_verifycode' };
+            },
+            u => {
+                assert.equal(u.searchParams.get('verify_code'), '111111');
+                return { status: 'verify_code_blocked' };
+            },
+            u => {
+                assert.equal(u.origin, 'https://wx.v3.test', 'resets pollHost to defaultBaseUrl after QR refresh');
+                assert.equal(u.searchParams.get('qrcode'), 'qr-ticket-2', 'polls newly refreshed QR code');
+                assert.equal(u.searchParams.get('verify_code'), null, 'clears stale verify_code after verify_code_blocked');
+                return { status: 'confirmed_but_need_verifycode' };
+            },
+            u => {
+                assert.equal(u.searchParams.get('verify_code'), '654321');
+                return { status: 'scaned' };
+            },
+            u => {
+                assert.equal(u.searchParams.get('verify_code'), null, 'drops verify_code after scaned accepts PIN');
+                return {
+                    status: 'confirmed',
+                    bot_token: 'tok-hubu-v3',
+                    ilink_bot_id: 'bot_hubu@im.bot',
+                    ilink_user_id: 'u_second_wx',
+                    baseurl: 'https://idc-sz.wx.v3.test',
+                };
+            },
+        );
+
+        const qrHubu = await gw.startWechatQr({ agentKey: hubuKey, name: '微信 · 户部尚书', verifyPin: true });
+        assert.equal(qrHubu.phase, 'qr');
+        const firstQrPost = observedCalls.find(c => c.pathname.endsWith('/ilink/bot/get_bot_qrcode'));
+        assert.equal(firstQrPost.headers.AuthorizationType, 'ilink_bot_token');
+        assert.equal(firstQrPost.body.bot_spam_business_data, 'eyJ2ZXJpZnlfcGluIjoxfQ==');
+        assert.deepEqual(firstQrPost.body.local_token_list, ['tok-cx-existing']);
+
+        for (let i = 0; i < 40; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.provision.phase === 'verifycode') break;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        assert.equal((await gw.getPublicState()).wechat.provision.phase, 'verifycode');
+        const firstGetPoll = observedCalls.find(c => c.pathname.endsWith('/ilink/bot/get_qrcode_status'));
+        assert.equal(firstGetPoll.headers.AuthorizationType, undefined, 'GET poll omits AuthorizationType');
+        assert.equal(firstGetPoll.headers['Content-Type'], undefined, 'GET poll omits Content-Type');
+        assert.equal(firstGetPoll.headers['X-WECHAT-UIN'], undefined, 'GET poll omits X-WECHAT-UIN');
+
+        assert.equal(gw.submitWechatVerifyCode('000000'), true);
+        for (let i = 0; i < 40; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.provision.phase === 'verifycode' && st.wechat.provision.message.includes('不匹配')) break;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        assert.match((await gw.getPublicState()).wechat.provision.message, /不匹配/);
+        assert.equal(gw.submitWechatVerifyCode('111111'), true);
+
+        for (let i = 0; i < 50; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.provision.qrcode === 'qr-ticket-2' && st.wechat.provision.phase === 'verifycode') break;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        assert.equal((await gw.getPublicState()).wechat.provision.qrcode, 'qr-ticket-2');
+        assert.equal(gw.submitWechatVerifyCode('654321'), true);
+
+        for (let i = 0; i < 50; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.bots.some(b => b.agentKey === hubuKey && b.state === 'online')) break;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        assert.ok((await gw.getPublicState()).wechat.bots.some(b => b.agentKey === hubuKey && b.accountId === 'bot_hubu@im.bot'));
+
+        pollScript.push({
+            status: 'confirmed',
+            bot_token: 'tok-xingbu-other',
+            ilink_bot_id: 'bot_xingbu@im.bot',
+            ilink_user_id: 'u_other_person',
+            baseurl: 'https://wx.v3.test',
+        });
+        const realnameStart = await gw.startWechatQr({
+            agentKey: xingbuKey,
+            name: '微信 · 刑部尚书',
+            bindOwnerMode: 'other',
+        });
+        assert.equal(realnameStart.phase, 'realname');
+        assert.equal(realnameStart.bindOwnerMode, 'other');
+        assert.equal(realnameStart.qrUrl, 'https://weixin110.test/auth1');
+
+        for (let i = 0; i < 60; i += 1) {
+            const st = await gw.getPublicState();
+            if (st.wechat.bots.some(b => b.agentKey === xingbuKey && b.state === 'online')) break;
+            await new Promise(r => setTimeout(r, 20));
+        }
+        const finalState = await gw.getPublicState();
+        assert.equal(finalState.wechat.bots.length, 3, 'all 3 WeChat bots (丞相, 户部尚书, 刑部尚书) bound and online');
+        const otherQrPost = observedCalls.filter(c => c.pathname.endsWith('/ilink/bot/get_bot_qrcode')).pop();
+        assert.equal(otherQrPost.body.bot_spam_ticket, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'uses refreshed real-name bot_spam_ticket after auth_status=3 replacement');
     } finally {
         gw?.dispose();
         rmSync(root, { recursive: true, force: true });
