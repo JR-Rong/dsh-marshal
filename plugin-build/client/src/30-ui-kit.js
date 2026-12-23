@@ -66,6 +66,7 @@
     const nativeMemory = window.location.protocol === 'dsh-app:' && window.location.hostname === 'app';
     let desktopMemorySession;
     let memorySessionFlight;
+    let preferMarshalAgentsRoute = false;
     function readBrowserCookie(name) {
       const parts = String(document.cookie || '').split(';');
       for (const part of parts) {
@@ -134,7 +135,13 @@
       }
     }
     async function fetchJson(path, body, workspaceAuth = false, signal, beforeSend) {
-      const memory = String(path).startsWith('marshal/memory') && !String(path).startsWith('marshal/memory/session');
+      const rawPath = String(path);
+      const isAgentsApi = rawPath.startsWith('dsh-agents/api/');
+      const fallbackAgentsPath = isAgentsApi ? 'marshal/agents/' + rawPath.slice('dsh-agents/api/'.length) : null;
+      if (isAgentsApi && preferMarshalAgentsRoute) {
+        return fetchJson(fallbackAgentsPath, body, true, signal, beforeSend);
+      }
+      const memory = rawPath.startsWith('marshal/memory') && !rawPath.startsWith('marshal/memory/session');
       const authenticated = memory || workspaceAuth;
       const url = new URL(path, document.baseURI);
       const send = proof => {
@@ -155,14 +162,21 @@
       const proof = authenticated ? await ensureMemorySession(undefined, signal) : undefined;
       let response = await send(proof);
       let data = await readJson(response);
-      if (authenticated && (response.status === 401 || data?.code === 'memory-csrf-mismatch')) {
+      if (authenticated && (response.status === 401 || data?.code === 'unauthorized' || data?.code === 'memory-csrf-mismatch')) {
         signal?.throwIfAborted();
         beforeSend?.();
         response = await send(await ensureMemorySession(proof, signal));
         data = await readJson(response);
       }
+      if (isAgentsApi && !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)) {
+        try {
+          const fallbackData = await fetchJson(fallbackAgentsPath, body, true, signal, beforeSend);
+          preferMarshalAgentsRoute = true;
+          return fallbackData;
+        } catch { /* fall through and report original error */ }
+      }
       if (!response.ok || data?.ok === false) throw requestError(response, data, authenticated);
-      if (body !== undefined && String(path).startsWith('dsh-agents/api/')) {
+      if (body !== undefined && (isAgentsApi || rawPath.startsWith('marshal/agents/'))) {
         try { window.dispatchEvent(new CustomEvent('marshal:agents-changed')); } catch {}
       }
       return data;
@@ -174,7 +188,38 @@
     }
 
     async function loadAgentLibrary(signal, mvAllTeams = false) {
-      const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      let state;
+      try {
+        state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
+      } catch (err) {
+        if (signal?.aborted || ![401, 403, 404, 503].includes(err?.status)) throw err;
+        let overview, wsFallback;
+        try {
+          [overview, wsFallback] = await Promise.all([
+            fetchJson('marshal/desktop/overview', undefined, true, signal),
+            fetchJson('marshal/task-rooms/workspaces', undefined, true, signal).catch(() => ({ workspaces: [] })),
+          ]);
+        } catch { throw err; }
+        const fallbackWorkspaces = Array.isArray(wsFallback?.workspaces) ? wsFallback.workspaces : [];
+        const items = Array.isArray(overview?.agents?.items) ? overview.agents.items : [];
+        const fallbackAgents = items
+          .filter(item => mvAllTeams || item?.resident !== false)
+          .map(item => ({
+            id: item.agentId || item.id,
+            agentId: item.agentId || item.id,
+            agentKey: item.agentKey,
+            squadId: item.teamId,
+            teamId: item.teamId,
+            name: item.name,
+            model: item.model,
+            permission: item.permission,
+            brief: item.brief,
+            workspaceId: item.workspaceId,
+            workspace: fallbackWorkspaces.find(w => w.id === item.workspaceId),
+            isPrimary: Boolean(item.isPrimary),
+          }));
+        return { agents: fallbackAgents, workspaces: fallbackWorkspaces, presets: [], models: [], runs: [] };
+      }
       const workspaces = state.workspaces || [];
       const agents = [];
       for (const team of state.teams || []) {

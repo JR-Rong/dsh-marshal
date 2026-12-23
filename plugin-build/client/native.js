@@ -82,10 +82,22 @@ function marshalNative() {
       if (typeof ctx.sessions?.retainAgentScope !== 'function') throw Error('当前 DSH 版本不支持原生会话适配');
       const id = 'marshal-view:' + encodeURIComponent(targetKey(target)) + ':' + crypto.randomUUID();
       if (ctx.sessions.binding(id)) throw Error('调度官会话仍在释放，请重试');
-      const reference = ctx.sessions.retainAgentScope(id);
-      const session = reference.binding.session;
+      const scopeRef = ctx.sessions.retainAgentScope(id);
+      const session = scopeRef.binding.session;
       if (!SUPPORTED_METHODS.every(name => typeof session[name] === 'function') || !('remote' in session) || !('openState' in session)) {
-        reference.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+        scopeRef.release(); throw Error('DSH 会话接口已变化，请升级调度官适配器');
+      }
+      let reference = scopeRef;
+      if (typeof ctx.sessions.retain === 'function') {
+        try {
+          const convRef = ctx.sessions.retain(id, { source: 'marshalBridge', facets: { conversation: true }, connection: false });
+          if (convRef?.binding?.session === session) {
+            scopeRef.release();
+            reference = convRef;
+          } else {
+            convRef?.release?.();
+          }
+        } catch { /* keep scopeRef on older DSH */ }
       }
       let frames = [], timer, closed = false, pending = false, allowed = true, unavailable = '';
       const publish = () => {
@@ -101,15 +113,26 @@ function marshalNative() {
         session: new Proxy({
           async prompt(request) {
             if (closed || pending || !allowed) return errorResult(unavailable || '会话不可用或正在发送');
-            if (!Array.isArray(request.content) || request.content.some(part => part.type !== 'text')) return errorResult('此会话目前支持文本输入');
+            if (!Array.isArray(request.content) || request.content.length === 0) return errorResult('消息内容不能为空');
+            if (request.content.some(part => part.type !== 'text' && part.type !== 'image')) return errorResult('远端跨设备桥接暂仅支持文本与图片，文件附件请在本机直连会话中发送');
+            if (request.content.some(part => part.type === 'image' && (typeof part.data !== 'string' || !part.data || typeof part.mediaType !== 'string' || !part.mediaType.startsWith('image/')))) {
+              return errorResult('图片附件数据不完整或格式不支持');
+            }
             pending = true;
             try {
-              const text = request.content.map(part => part.text).join('\n');
+              const text = request.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+              const images = request.content
+                .filter(part => part.type === 'image' && typeof part.data === 'string' && typeof part.mediaType === 'string')
+                .map(part => ({ mediaType: part.mediaType, data: part.data, ...(part.name ? { name: part.name } : {}) }));
               const insertion = frames.length;
-              const result = await invoke('prompt', { text, requestId: request.requestId });
+              const payloadArgs = images.length > 0
+                ? { text, images, requestId: request.requestId }
+                : { text, requestId: request.requestId };
+              const result = await invoke('prompt', payloadArgs);
               if (closed) return errorResult('会话已切换，请回原会话核对发送结果');
               if (!result?.ok || !['accepted', 'confirmed'].includes(result.status)) return errorResult(result?.code || '发送结果未确认，请查看调度官状态后再操作');
-              const frame = { kind: 'user.message', ts: Date.now(), payload: { itemId: request.requestId, rpcId: request.requestId, text } };
+              const echoText = [text, ...images.map(img => '[图片' + (img.name ? ': ' + img.name : '') + ']')].filter(Boolean).join('\n');
+              const frame = { kind: 'user.message', ts: Date.now(), payload: { itemId: request.requestId, rpcId: request.requestId, text: echoText } };
               frames.splice(insertion, 0, frame); onLocal(frame);
               publish();
               return { ok: true, value: { accepted: true } };

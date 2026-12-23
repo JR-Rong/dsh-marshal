@@ -12,8 +12,15 @@
       const [tab, setTab] = React.useState(initialNav.tab);
       const [chatSection, setChatSection] = React.useState(initialNav.chatSection || '');
       const [groupSub, setGroupSub] = React.useState(initialNav.groupSub || 'local');
-      const [agentSub, setAgentSub] = React.useState(initialNav.agentSub || 'pool');
-      const [memoryTarget, setMemoryTarget] = React.useState({ agentId: '', layer: '' });
+      const [agentSub, setAgentSub] = React.useState(initialNav.agentSub || 'office');
+      const [memoryTarget, setMemoryTarget] = React.useState(() => {
+        if (pendingMemoryTarget) {
+          const next = pendingMemoryTarget;
+          pendingMemoryTarget = null;
+          return next;
+        }
+        return { agentId: '', layer: '' };
+      });
       const [roomTask, setRoomTask] = React.useState(null);
       const [focusedTask, focusTask] = React.useState('');
       const [deviceDrawerOpen, setDeviceDrawerOpen] = React.useState(false);
@@ -24,7 +31,7 @@
         setChatSection(resolved.chatSection || '');
         setRoomTask(null);
         if (resolved.groupSub) setGroupSub(resolved.groupSub);
-        if (resolved.tab === 'agents') setAgentSub(resolved.agentSub || 'pool');
+        if (resolved.tab === 'agents') setAgentSub(resolved.agentSub || 'office');
         setTab(resolved.tab);
       };
       const openTaskRoom = task => { setRoomTask(task); setChatSection('taskRooms'); setTab('tasks'); };
@@ -33,8 +40,19 @@
 
       React.useEffect(() => {
         const onTab = event => { if (event && typeof event.detail === 'string') chooseTab(event.detail); };
+        const onMemory = event => {
+          const detail = event?.detail;
+          if (detail && typeof detail === 'object') {
+            pendingMemoryTarget = null;
+            openAgentMemory(detail.agentId || '', detail.layer || 'agent');
+          }
+        };
         window.addEventListener('marshal:tab', onTab);
-        return () => { window.removeEventListener('marshal:tab', onTab); };
+        window.addEventListener('marshal:memory', onMemory);
+        return () => {
+          window.removeEventListener('marshal:tab', onTab);
+          window.removeEventListener('marshal:memory', onMemory);
+        };
       }, []);
 
       const [hub, refreshDeviceStatus] = mvUseHubSnapshot(MV_HUB_MONITOR_TOPICS, MV_HUB_CHROME_READS, attempt);
@@ -300,7 +318,7 @@
                   ? h(GroupsPage, { openSession, onOpenAgents: () => chooseTab('agents') })
                   : h(CrossGroupsPage))),
             chatSection === 'direct' && h(MarshalErrorBoundary, { resetKey: 'direct' },
-              h(AgentDirectChatsView, { openSession, mvOpenDirect, onOpenAgents: () => chooseTab('agents') })),
+              h(AgentDirectChatsView, { openSession, mvOpenDirect, marshalContext, SessionProvider, renderSlot, onStartVoice: mvStartVoice, onOpenMemory: id => openAgentMemory(id, 'agent'), onOpenAgents: () => chooseTab('agents') })),
             chatSection === 'remote' && h('div', { style: { display: 'flex', flex: 1, minHeight: 0 } },
               address && h('iframe', { ref: iframe, onLoad: connect, title: '调度官设备与群聊', src: address,
                 sandbox: 'allow-scripts allow-same-origin allow-forms', allow: 'clipboard-write', referrerPolicy: 'no-referrer',
@@ -331,7 +349,7 @@
                 h(Statistics, { value: state.statistics, agent: state.target?.agent })),
               !address && h('p', { role: 'status', style: { margin: 'auto', padding: 24 } }, notice)))),
         tab === 'agents' && !chatSection && h(MarshalErrorBoundary, { resetKey: 'agents' },
-          h(MarshalHubAgentsView, { key: agentSub, onOpenChats: () => chooseTab('direct'), onOpenMemory: openAgentMemory,
+          h(MarshalHubAgentsView, { key: agentSub, marshalContext, onOpenChats: () => chooseTab('direct'), onOpenMemory: openAgentMemory,
             openSession, mvOpenDirect, onStartVoice: mvStartVoice, initialSubTab: agentSub })),
         tab === 'monitor' && h(MarshalErrorBoundary, { resetKey: 'monitor' },
           h(MarshalHubMonitorView, { openTaskRoom, onOpenMemory: openAgentMemory, onOpenDirect: mvOpenDirect })),

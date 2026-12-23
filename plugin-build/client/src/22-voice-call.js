@@ -10,6 +10,59 @@
     };
     const mvVoiceNow = () => performance.now();
 
+    /** Prepend a sub-audible warm-up cushion (default 240ms) so macOS CoreAudio / Bluetooth / AEC never clips the first syllable. */
+    function mvPrependLeadInBuffer(ctx, srcBuffer, leadSec = 0.24) {
+      if (!ctx || !srcBuffer || typeof ctx.createBuffer !== 'function' || !(leadSec > 0)) return srcBuffer;
+      try {
+        const channels = Math.max(1, srcBuffer.numberOfChannels || 1);
+        const rate = srcBuffer.sampleRate || ctx.sampleRate || 24000;
+        const leadFrames = Math.max(1, Math.round(rate * leadSec));
+        const totalFrames = leadFrames + srcBuffer.length;
+        const padded = ctx.createBuffer(channels, totalFrames, rate);
+        for (let ch = 0; ch < channels; ch += 1) {
+          const dst = padded.getChannelData(ch);
+          for (let i = 0; i < leadFrames; i += 1) {
+            dst[i] = 0.00014 * Math.sin((2 * Math.PI * 30 * i) / rate);
+          }
+          dst.set(srcBuffer.getChannelData(ch), leadFrames);
+        }
+        return padded;
+      } catch {
+        return srcBuffer;
+      }
+    }
+
+    function mvStripTrailingPunct(raw) {
+      return String(raw || '').trim().replace(/[。，、！？；：,.!?;:…~～\s]+$/g, '').trim();
+    }
+
+    /** Detect mid-sentence pause fragments (e.g. '我让你查的是。', '帮我查一下本地的') so VAD waits to merge the rest of the sentence. */
+    function mvIsIncompleteUtterance(raw) {
+      const clean = mvStripTrailingPunct(raw);
+      if (!clean) return false;
+      if (/^(?:好|好的|行|可以|是的|对|对的|没错|嗯|明白|收到|不用|算了|没有|装了|有的|在吗|你好|喂|继续|停|停下|打住|谢谢)$/u.test(clean)) {
+        return false;
+      }
+      if (/(?:的是|查的是|说的是|指的是|问的是|看的是|找的是|叫做|名叫|本地的|本机的|关于|对于|但是|不过|因为|所以|如果|要是|还有|以及|或者|[的地得着把被给向往跟和与])$/u.test(clean)) {
+        return true;
+      }
+      if (clean.length <= 8 && /^(?:我?(?:想|要|准备|打算)?(?:问|查|看|找|说)(?:一下|看看)?|(?:帮我|请你|麻烦)?(?:看看|查查|查一下|看一下|找一下|搜一下)|那个|这个|就是(?:说)?|比如(?:说)?)$/u.test(clean)) {
+        return true;
+      }
+      return false;
+    }
+
+    function mvBase64ToBlob(b64, mime = 'audio/mpeg') {
+      try {
+        const bin = globalThis.atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new globalThis.Blob([bytes], { type: mime });
+      } catch {
+        return null;
+      }
+    }
+
     function mvBytesToBase64(bytes) {
       let binary = '';
       const step = 0x8000;
@@ -286,7 +339,11 @@
           store.set({
             status: 'connecting', agent, targetTicketId, ticketNo, expanded: true, muted: false,
             notes: '', transcript: [], phase: adapter.local ? 'notes' : 'listening',
-            mode: 'vad', pttActive: false, level: 0, ttsProvider: 'edge', ttsVoice: '',
+            mode: 'vad', pttActive: false, level: 0,
+            ttsProvider: agent?.voiceProfile?.provider || 'edge',
+            ttsVoice: agent?.voiceProfile?.voice || '',
+            ttsRate: agent?.voiceProfile?.rate ?? 1,
+            ttsPitch: agent?.voiceProfile?.pitch ?? 0,
             sttNeedsPrepare: false, preparingStt: false, fallbackLocal: adapter.local === true,
           });
           if (session !== call) return;
@@ -344,12 +401,29 @@
           patch({ pttActive: next });
           adapter.setPttActive?.(next);
         },
-        setTts(providerId, voice) {
-          if (get().status !== 'active' || !providerId) return;
-          const changedProvider = providerId !== get().ttsProvider;
-          const nextVoice = voice !== undefined ? voice : (changedProvider ? '' : undefined);
-          patch({ ttsProvider: providerId, ...(nextVoice !== undefined ? { ttsVoice: nextVoice } : {}) });
-          adapter.setTts?.({ provider: providerId, voice: nextVoice });
+        setTts(providerOrPatch, voiceArg, extra) {
+          if (get().status !== 'active') return;
+          const cur = get();
+          const input = (providerOrPatch && typeof providerOrPatch === 'object')
+            ? providerOrPatch
+            : { provider: providerOrPatch, voice: voiceArg, ...(extra || {}) };
+          const providerId = input.provider || cur.ttsProvider;
+          if (!providerId) return;
+          const changedProvider = providerId !== cur.ttsProvider;
+          const nextVoice = input.voice !== undefined ? input.voice : (changedProvider ? '' : undefined);
+          const nextRate = input.rate !== undefined ? Number(input.rate) || 1 : cur.ttsRate;
+          const nextPitch = input.pitch !== undefined ? Number(input.pitch) || 0 : cur.ttsPitch;
+          patch({
+            ttsProvider: providerId,
+            ...(nextVoice !== undefined ? { ttsVoice: nextVoice } : {}),
+            ttsRate: nextRate,
+            ttsPitch: nextPitch,
+          });
+          adapter.setTts?.({ provider: providerId, voice: nextVoice, rate: nextRate, pitch: nextPitch, persist: Boolean(input.persist) });
+        },
+        previewVoice(sampleText) {
+          if (get().status !== 'active') return;
+          void adapter.previewVoice?.(sampleText);
         },
         interrupt() {
           if (get().status !== 'active') return;
@@ -417,17 +491,26 @@
       let localFallback = false;
       let ttsProvider = 'edge';
       let ttsVoice = '';
+      let ttsRate = 1;
+      let ttsPitch = 0;
+      let userPinnedTts = false;
       let history = [];
       let stream = null;
       let audioCtx = null;
       let sourceNode = null;
       let processorNode = null;
       let sinkGain = null;
+      let keepAliveOsc = null;
+      let keepAliveGain = null;
       let sampleRate = 16000;
+      let sttAbort = null;
       let turnAbort = null;
       let ttsAbort = null;
       let callAbort = null;
       let prepareTimer = null;
+      let continuationTimer = null;
+      let pendingUtterancePrefix = '';
+      let pendingHoldCount = 0;
       let disposed = false;
       let activeAudio = null;
       let stopActiveAudio = null;
@@ -436,7 +519,7 @@
       let ttsInflight = 0;
       const MAX_TTS_INFLIGHT = 2;
       let drainingSeq = 0;
-      let playbackSeq = 0;
+      let playbackSeq = 1;
       let utteranceSeq = 0;
       let connectSeq = 0;
 
@@ -449,7 +532,9 @@
       let silenceMs = 0;
       let bargeMs = 0;
       let lastLevelEmit = 0;
-      const PRE_ROLL_MAX = 4;
+      const PRE_ROLL_MAX = 5;
+      const callbackBundles = new Map();
+      let deferredCallbacks = [];
 
       const getFetch = () => env.fetch ?? fetch;
       const liveFetchJson = async (path, body, signal) => {
@@ -493,18 +578,29 @@
         }
       };
 
+      const clearPendingContinuation = () => {
+        if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
+        pendingUtterancePrefix = '';
+        pendingHoldCount = 0;
+      };
+
       const cancelTurn = () => {
+        if (sttAbort) { try { sttAbort.abort(); } catch {} sttAbort = null; }
         if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
         if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        clearPendingContinuation();
         stopAudioPlayback();
       };
 
       const releaseCapture = () => {
+        clearPendingContinuation();
         if (prepareTimer) { clearTimeout(prepareTimer); prepareTimer = null; }
         if (processorNode) {
           try { processorNode.onaudioprocess = null; processorNode.disconnect(); } catch {}
           processorNode = null;
         }
+        if (keepAliveOsc) { try { keepAliveOsc.stop?.(); keepAliveOsc.disconnect?.(); } catch {} keepAliveOsc = null; }
+        if (keepAliveGain) { try { keepAliveGain.disconnect?.(); } catch {} keepAliveGain = null; }
         if (sourceNode) { try { sourceNode.disconnect(); } catch {} sourceNode = null; }
         if (sinkGain) { try { sinkGain.disconnect(); } catch {} sinkGain = null; }
         if (stream) {
@@ -522,8 +618,51 @@
         pttRecording = false;
       };
 
-      const playBlob = (blob, seq) => new Promise(resolve => {
-        if (disposed || seq !== playbackSeq) { resolve(); return; }
+      const predecodeAudioBlob = blob => {
+        if (!blob) return Promise.resolve(null);
+        if (audioCtx && typeof audioCtx.decodeAudioData === 'function' && typeof audioCtx.createBufferSource === 'function' && typeof blob.arrayBuffer === 'function') {
+          return blob.arrayBuffer()
+            .then(ab => audioCtx.decodeAudioData(ab.slice(0)))
+            .then(audioBuffer => ({ blob, audioBuffer }))
+            .catch(() => blob);
+        }
+        return Promise.resolve(blob);
+      };
+
+      const playBlob = (item, seq, opts = {}) => new Promise(resolve => {
+        if (disposed || seq !== playbackSeq || !item) { resolve(); return; }
+        if (item.audioBuffer && audioCtx && typeof audioCtx.createBufferSource === 'function') {
+          let done = false;
+          let source = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (stopActiveAudio === abortBufferPlayback) stopActiveAudio = null;
+            resolve();
+          };
+          const abortBufferPlayback = () => {
+            try { source?.stop?.(); } catch {}
+            try { source?.disconnect?.(); } catch {}
+            finish();
+          };
+          try {
+            if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+              void audioCtx.resume().catch(() => {});
+            }
+            const targetBuffer = opts.leadIn
+              ? mvPrependLeadInBuffer(audioCtx, item.audioBuffer, 0.24)
+              : item.audioBuffer;
+            source = audioCtx.createBufferSource();
+            source.buffer = targetBuffer;
+            source.onended = finish;
+            source.connect(audioCtx.destination);
+            stopActiveAudio = abortBufferPlayback;
+            const startAt = typeof audioCtx.currentTime === 'number' ? audioCtx.currentTime + 0.02 : 0;
+            source.start(startAt);
+          } catch { finish(); }
+          return;
+        }
+        const blob = item.blob || item;
         const AudioCtor = getAudioCtor();
         const urlApi = getUrlApi();
         if (!AudioCtor || typeof urlApi?.createObjectURL !== 'function') { resolve(); return; }
@@ -557,14 +696,17 @@
       const drainPlayQueue = async seq => {
         if (drainingSeq === seq) return;
         drainingSeq = seq;
+        let burstStarted = phase === 'speaking';
         try {
           while (!disposed && seq === playbackSeq && playQueue.length > 0) {
             const job = playQueue.shift();
             const blob = await job;
             if (disposed || seq !== playbackSeq) break;
             if (blob) {
+              const needLeadIn = !burstStarted;
+              burstStarted = true;
               setPhase('speaking');
-              await playBlob(blob, seq);
+              await playBlob(blob, seq, { leadIn: needLeadIn });
             }
           }
         } finally {
@@ -588,12 +730,14 @@
               const response = await mvVoiceAuthFetch('marshal/voice/tts', {
                 provider: ttsProvider,
                 voice: ttsVoice || undefined,
+                ...(ttsRate !== 1 ? { rate: ttsRate } : {}),
+                ...(ttsPitch !== 0 ? { pitch: ttsPitch } : {}),
                 text: item.sentence,
               }, item.signal, getFetch());
               if (!response.ok || item.signal.aborted || item.seq !== playbackSeq) return null;
               const fallback = response.headers?.get?.('x-marshal-tts-fallback');
               if (fallback) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
-              return await response.blob();
+              return await predecodeAudioBlob(await response.blob());
             } catch {
               return null;
             }
@@ -616,51 +760,292 @@
         void drainPlayQueue(seq);
       };
 
+      const getCallbackBundle = taskId => {
+        const key = String(taskId || 'default');
+        let bundle = callbackBundles.get(key);
+        if (!bundle) {
+          bundle = {
+            taskId: key,
+            slots: new Map(),
+            textParts: new Map(),
+            sawServerAudio: false,
+            deferred: false,
+            fullText: '',
+            done: false,
+          };
+          callbackBundles.set(key, bundle);
+        }
+        return bundle;
+      };
+
+      const ensureCallbackSlot = (bundle, idx) => {
+        let slot = bundle.slots.get(idx);
+        if (!slot) {
+          let resolve;
+          const promise = new Promise(r => { resolve = r; });
+          slot = { promise, resolve, settled: false, enqueued: false, text: '' };
+          bundle.slots.set(idx, slot);
+        }
+        return slot;
+      };
+
+      const orderedBundleText = bundle => [...bundle.textParts.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(entry => entry[1])
+        .join('');
+
+      const isUserSpeakingOrMidSentence = () => Boolean(inSpeech || pttRecording || sttAbort || turnAbort || pendingUtterancePrefix);
+
+      const flushDeferredCallbacks = () => {
+        if (disposed || localFallback || isUserSpeakingOrMidSentence()) return;
+        while (deferredCallbacks.length > 0) {
+          const bundle = deferredCallbacks.shift();
+          const text = (bundle.fullText || orderedBundleText(bundle)).trim();
+          if (text) {
+            emitUpdateTranscript('agent-cb-' + bundle.taskId, text, activeAgent?.name || '智能体');
+            history = [...history.slice(-10), { role: 'assistant', text }];
+          }
+          const curSeq = playbackSeq;
+          const orderedSlots = [...bundle.slots.entries()].sort((a, b) => a[0] - b[0]);
+          for (const [, slot] of orderedSlots) {
+            if (!slot.enqueued) {
+              slot.enqueued = true;
+              playQueue.push(slot.promise);
+            }
+          }
+          if (orderedSlots.length > 0) void drainPlayQueue(curSeq);
+        }
+      };
+
+      const startVoiceEventsLoop = (agentKey, loopSignal) => {
+        if (!agentKey || !loopSignal) return;
+        const delays = [800, 2000, 4000];
+        let retry = 0;
+        void (async () => {
+          while (!disposed && !loopSignal.aborted) {
+            try {
+              const res = await mvVoiceAuthFetch(
+                'marshal/voice/events?' + new URLSearchParams({ agentKey }),
+                undefined,
+                loopSignal,
+                getFetch(),
+              );
+              if (loopSignal.aborted || disposed) return;
+              if (res.ok && res.body) {
+                retry = 0;
+                for await (const { event, data } of mvReadSseEvents(res, loopSignal)) {
+                  if (loopSignal.aborted || disposed) return;
+                  if (event === 'task-status' && data && typeof data === 'object') {
+                    emitState({ bgTask: data });
+                  } else if (event === 'callback-sentence' && typeof data?.text === 'string') {
+                    const bundle = getCallbackBundle(data.taskId);
+                    const idx = typeof data.index === 'number' ? data.index : bundle.textParts.size;
+                    bundle.textParts.set(idx, data.text);
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    slot.text = data.text;
+                    const userBusy = isUserSpeakingOrMidSentence();
+                    if (userBusy || bundle.deferred) {
+                      bundle.deferred = true;
+                    } else {
+                      const preview = orderedBundleText(bundle);
+                      if (preview) emitUpdateTranscript('agent-cb-' + bundle.taskId, preview, activeAgent?.name || '智能体');
+                      if (!slot.enqueued) {
+                        slot.enqueued = true;
+                        playQueue.push(slot.promise);
+                        void drainPlayQueue(playbackSeq);
+                      }
+                    }
+                  } else if (event === 'callback-audio') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.sawServerAudio = true;
+                    if (data?.fallbackFrom) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
+                    const idx = typeof data?.index === 'number' ? data.index : 0;
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    if (!slot.settled) {
+                      slot.settled = true;
+                      const rawBlob = typeof data?.audioBase64 === 'string' && data.audioBase64
+                        ? mvBase64ToBlob(data.audioBase64, data.mime || 'audio/mpeg')
+                        : null;
+                      slot.resolve(predecodeAudioBlob(rawBlob));
+                    }
+                    if (!bundle.deferred && !isUserSpeakingOrMidSentence() && !slot.enqueued) {
+                      slot.enqueued = true;
+                      playQueue.push(slot.promise);
+                      void drainPlayQueue(playbackSeq);
+                    }
+                  } else if (event === 'callback-audio-error') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.sawServerAudio = true;
+                    const idx = typeof data?.index === 'number' ? data.index : 0;
+                    const slot = ensureCallbackSlot(bundle, idx);
+                    if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+                  } else if (event === 'callback-done') {
+                    const bundle = getCallbackBundle(data?.taskId);
+                    bundle.done = true;
+                    bundle.fullText = (typeof data?.text === 'string' && data.text.trim())
+                      ? data.text.trim()
+                      : orderedBundleText(bundle).trim();
+                    for (const slot of bundle.slots.values()) {
+                      if (!slot.settled) {
+                        slot.settled = true;
+                        if (!bundle.sawServerAudio && slot.text && callAbort && !callAbort.signal.aborted) {
+                          pendingTts.push({ sentence: slot.text, seq: playbackSeq, signal: callAbort.signal, resolve: slot.resolve });
+                          pumpTtsQueue();
+                        } else {
+                          slot.resolve(null);
+                        }
+                      }
+                    }
+                    if (bundle.deferred) {
+                      deferredCallbacks.push(bundle);
+                      flushDeferredCallbacks();
+                    } else if (bundle.fullText) {
+                      emitUpdateTranscript('agent-cb-' + bundle.taskId, bundle.fullText, activeAgent?.name || '智能体');
+                      history = [...history.slice(-10), { role: 'assistant', text: bundle.fullText }];
+                    }
+                  }
+                }
+              } else if (res.status === 403 || res.status === 404) {
+                return;
+              }
+            } catch {
+              if (loopSignal.aborted || disposed) return;
+            }
+            if (loopSignal.aborted || disposed) return;
+            const wait = delays[Math.min(retry++, delays.length - 1)];
+            await new Promise(resolve => {
+              const t = setTimeout(resolve, wait);
+              loopSignal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+          }
+        })();
+      };
+
       const processUtterance = async wavBytes => {
         if (disposed || localFallback || !wavBytes || wavBytes.length <= 44) return;
+        if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
+        if (sttAbort) { try { sttAbort.abort(); } catch {} sttAbort = null; }
+        if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
+        if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        stopAudioPlayback();
         const myUtterance = ++utteranceSeq;
-        cancelTurn();
-        const mySeq = playbackSeq;
-        const ctrl = new AbortController();
-        const myTtsAbort = new AbortController();
-        turnAbort = ctrl;
-        ttsAbort = myTtsAbort;
-        setPhase('transcribing');
-        emitState({ message: '' });
+        const sttCtrl = new AbortController();
+        sttAbort = sttCtrl;
+        if (!inSpeech) setPhase('transcribing');
         let recognized = '';
         try {
           const sttRes = await liveFetchJson('marshal/voice/transcribe', {
             audioBase64: mvBytesToBase64(wavBytes),
             language: 'auto',
-          }, ctrl.signal);
+            ttsProvider,
+          }, sttCtrl.signal);
           recognized = typeof sttRes?.text === 'string' ? sttRes.text.trim() : '';
         } catch (error) {
-          if (ctrl.signal.aborted || disposed) return;
+          if (sttAbort === sttCtrl) sttAbort = null;
+          if (sttCtrl.signal.aborted || disposed) return;
           if (error?.code === 'stt-not-ready') {
             emitState({ sttNeedsPrepare: true, message: 'SenseVoice 模型尚未就绪，请先点击「准备本地语音识别模型」。' });
           } else {
             emitState({ message: error?.message || '语音识别失败，请重试。' });
           }
-          if (turnAbort === ctrl) turnAbort = null;
           setPhase(mode === 'ptt' ? 'ptt' : 'listening');
           return;
         }
-        if (ctrl.signal.aborted || disposed || myUtterance !== utteranceSeq) return;
+        if (sttAbort === sttCtrl) sttAbort = null;
+        if (sttCtrl.signal.aborted || disposed || myUtterance !== utteranceSeq) return;
         if (!recognized) {
-          if (turnAbort === ctrl) turnAbort = null;
+          if (pendingUtterancePrefix && !inSpeech && mode === 'vad') {
+            continuationTimer = setTimeout(() => {
+              continuationTimer = null;
+              if (disposed || inSpeech || pttRecording) return;
+              const flushed = pendingUtterancePrefix;
+              pendingUtterancePrefix = '';
+              pendingHoldCount = 0;
+              if (flushed) void submitVoiceTurnText(flushed, ++utteranceSeq);
+            }, 500);
+          } else {
+            flushDeferredCallbacks();
+          }
           setPhase(mode === 'ptt' ? 'ptt' : 'listening');
           return;
         }
 
+        const combined = pendingUtterancePrefix
+          ? (mvStripTrailingPunct(pendingUtterancePrefix) + ' ' + recognized).trim()
+          : recognized;
+
+        if (mode === 'vad' && inSpeech) {
+          pendingUtterancePrefix = mvStripTrailingPunct(combined);
+          setPhase('listening');
+          emitState({ message: '正在听您继续说完…' });
+          return;
+        }
+
+        if (mode === 'vad' && pendingHoldCount < 2 && mvIsIncompleteUtterance(combined)) {
+          pendingUtterancePrefix = mvStripTrailingPunct(combined);
+          pendingHoldCount += 1;
+          setPhase('listening');
+          emitState({ message: '等待您说完：「' + pendingUtterancePrefix.slice(-18) + '…」' });
+          continuationTimer = setTimeout(() => {
+            continuationTimer = null;
+            if (disposed || inSpeech || pttRecording) return;
+            const flushed = pendingUtterancePrefix;
+            pendingUtterancePrefix = '';
+            pendingHoldCount = 0;
+            if (flushed) void submitVoiceTurnText(flushed, ++utteranceSeq);
+          }, 1150);
+          return;
+        }
+
+        pendingUtterancePrefix = '';
+        pendingHoldCount = 0;
+        await submitVoiceTurnText(combined, myUtterance);
+      };
+      const submitVoiceTurnText = async (recognized, myUtterance) => {
+        if (disposed || localFallback || !recognized) return;
+        if (turnAbort) { try { turnAbort.abort(); } catch {} turnAbort = null; }
+        if (ttsAbort) { try { ttsAbort.abort(); } catch {} ttsAbort = null; }
+        stopAudioPlayback();
+        const mySeq = playbackSeq;
+        const ctrl = new AbortController();
+        const myTtsAbort = new AbortController();
+        turnAbort = ctrl;
+        ttsAbort = myTtsAbort;
+        emitState({ message: '' });
         emitTranscript({ speaker: '我', text: recognized });
         setPhase('thinking');
         const replyLineId = 'agent-turn-' + myUtterance;
         let replyText = '';
+        const inlineSlots = new Map();
+        let nextSentenceIdx = 0;
+        let sawServerAudio = false;
+        const ensureInlineSlot = idx => {
+          let slot = inlineSlots.get(idx);
+          if (!slot) {
+            let resolve;
+            const promise = new Promise(r => { resolve = r; });
+            slot = { promise, resolve, settled: false, enqueued: false, text: '' };
+            inlineSlots.set(idx, slot);
+          }
+          return slot;
+        };
+        const abortSlots = () => {
+          for (const slot of inlineSlots.values()) {
+            if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+          }
+        };
+        myTtsAbort.signal.addEventListener('abort', abortSlots, { once: true });
+
         try {
           const response = await mvVoiceAuthFetch('marshal/voice/turn', {
             agentKey: activeAgent.agentKey,
             text: recognized,
             history: history.slice(-12),
+            inlineTts: true,
+            ttsProvider,
+            ...(ttsVoice ? { ttsVoice } : {}),
+            ...(ttsRate !== 1 ? { ttsRate } : {}),
+            ...(ttsPitch !== 0 ? { ttsPitch } : {}),
             ...(activeTicketId ? { targetTicketId: activeTicketId } : {}),
           }, ctrl.signal, getFetch());
           if (!response.ok) {
@@ -673,7 +1058,39 @@
               replyText += data.text;
               emitUpdateTranscript(replyLineId, replyText, activeAgent.name);
             } else if (event === 'sentence' && typeof data?.text === 'string') {
-              enqueueTtsSentence(data.text, mySeq, myTtsAbort.signal);
+              const idx = typeof data.index === 'number' ? data.index : nextSentenceIdx++;
+              if (idx >= nextSentenceIdx) nextSentenceIdx = idx + 1;
+              const slot = ensureInlineSlot(idx);
+              slot.text = data.text;
+              if (!slot.enqueued) {
+                slot.enqueued = true;
+                playQueue.push(slot.promise);
+                void drainPlayQueue(mySeq);
+              }
+            } else if (event === 'audio') {
+              sawServerAudio = true;
+              if (data?.fallbackFrom) emitState({ message: '网络语音暂不可用，已自动切换本机离线朗读。' });
+              const idx = typeof data?.index === 'number' ? data.index : 0;
+              const slot = ensureInlineSlot(idx);
+              if (!slot.settled) {
+                slot.settled = true;
+                const rawBlob = typeof data?.audioBase64 === 'string' && data.audioBase64
+                  ? mvBase64ToBlob(data.audioBase64, data.mime || 'audio/mpeg')
+                  : null;
+                slot.resolve(predecodeAudioBlob(rawBlob));
+              }
+              if (!slot.enqueued) {
+                slot.enqueued = true;
+                playQueue.push(slot.promise);
+                void drainPlayQueue(mySeq);
+              }
+            } else if (event === 'audio-error') {
+              sawServerAudio = true;
+              const idx = typeof data?.index === 'number' ? data.index : 0;
+              const slot = ensureInlineSlot(idx);
+              if (!slot.settled) { slot.settled = true; slot.resolve(null); }
+            } else if (event === 'task-status' && data && typeof data === 'object') {
+              emitState({ bgTask: data });
             } else if (event === 'error') {
               emitState({ message: data?.message || '语音对话异常，请重试。' });
             }
@@ -686,7 +1103,19 @@
             emitState({ message: error?.message || '对话流中断，请重试。' });
           }
         } finally {
+          for (const slot of inlineSlots.values()) {
+            if (!slot.settled) {
+              slot.settled = true;
+              if (!sawServerAudio && !ctrl.signal.aborted && !disposed && mySeq === playbackSeq && slot.text) {
+                pendingTts.push({ sentence: slot.text, seq: mySeq, signal: myTtsAbort.signal, resolve: slot.resolve });
+                pumpTtsQueue();
+              } else {
+                slot.resolve(null);
+              }
+            }
+          }
           if (turnAbort === ctrl) turnAbort = null;
+          flushDeferredCallbacks();
           if (!disposed && drainingSeq !== mySeq && playQueue.length === 0 && mySeq === playbackSeq) {
             setPhase(localFallback ? 'notes' : (mode === 'ptt' ? 'ptt' : 'listening'));
           }
@@ -745,9 +1174,10 @@
           }
           return;
         }
-        if (phase === 'transcribing') return;
-        if (rms >= threshold) {
+        const activeSpeechThreshold = inSpeech ? 0.014 : threshold;
+        if (rms >= activeSpeechThreshold) {
           if (!inSpeech) {
+            if (continuationTimer) { clearTimeout(continuationTimer); continuationTimer = null; }
             inSpeech = true;
             speechChunks = preRoll.slice();
             preRoll = [];
@@ -768,7 +1198,7 @@
           speechChunks.push(copy);
           silenceMs += frameMs;
           captureMs += frameMs;
-          if (silenceMs >= 700 || captureMs >= 28_000) {
+          if (silenceMs >= 720 || captureMs >= 28_000) {
             const wav = speechMs >= 240 ? mvEncodePcm16Wav(speechChunks, sampleRate) : null;
             inSpeech = false; speechChunks = []; speechMs = 0; captureMs = 0; silenceMs = 0;
             if (wav) void processUtterance(wav);
@@ -787,7 +1217,16 @@
           const providers = caps?.tts?.providers ?? [];
           const defaultTts = caps?.tts?.defaultProvider || 'edge';
           const defaultVoice = caps?.tts?.defaultVoice || '';
-          const resolvedProvider = providers.some(p => p.id === ttsProvider) ? ttsProvider : defaultTts;
+          const savedProfile = !userPinnedTts
+            ? (activeAgent?.voiceProfile || caps?.agentProfiles?.[activeAgent?.agentId] || caps?.agentProfiles?.[activeAgent?.agentKey])
+            : null;
+          if (savedProfile) {
+            if (savedProfile.provider && providers.some(p => p.id === savedProfile.provider && p.ready)) ttsProvider = savedProfile.provider;
+            if (savedProfile.voice) ttsVoice = savedProfile.voice;
+            if (savedProfile.rate !== undefined) ttsRate = Number(savedProfile.rate) || 1;
+            if (savedProfile.pitch !== undefined) ttsPitch = Number(savedProfile.pitch) || 0;
+          }
+          const resolvedProvider = providers.some(p => p.id === ttsProvider && p.ready) ? ttsProvider : defaultTts;
           if (resolvedProvider !== ttsProvider) {
             ttsProvider = resolvedProvider;
             ttsVoice = resolvedProvider === defaultTts ? defaultVoice : '';
@@ -800,6 +1239,8 @@
             preparingStt: mvIsSttPreparing(stt),
             ttsProvider: resolvedProvider,
             ttsVoice,
+            ttsRate,
+            ttsPitch,
           });
           return caps;
         } catch {
@@ -841,7 +1282,15 @@
           mode = 'vad';
           pttRecording = false;
           localFallback = false;
+          userPinnedTts = false;
+          ttsProvider = agent?.voiceProfile?.provider || 'edge';
+          ttsVoice = agent?.voiceProfile?.voice || '';
+          ttsRate = agent?.voiceProfile?.rate ?? 1;
+          ttsPitch = agent?.voiceProfile?.pitch ?? 0;
           history = [];
+          callbackBundles.clear();
+          deferredCallbacks = [];
+          emitState({ bgTask: null });
           const caps = await refreshCapabilities(signal);
           signal.throwIfAborted();
           if (myConnect !== connectSeq || disposed) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -859,6 +1308,15 @@
             localFallback = true;
             emitState({ fallbackLocal: true, phase: 'notes', message: '当前环境不支持麦克风采集，已切换本地笔记模式。' });
             return;
+          }
+          if (caps?.warmupSupported) {
+            void liveFetchJson('marshal/voice/warmup', {
+              agentKey: agent?.agentKey,
+              provider: ttsProvider,
+            }, callAbort.signal).catch(() => {});
+          }
+          if (caps?.voiceEventsSupported && agent?.agentKey) {
+            startVoiceEventsLoop(agent.agentKey, callAbort.signal);
           }
           let micStream = null;
           let localCtx = null;
@@ -891,8 +1349,27 @@
             localSource.connect(localProcessor);
             localProcessor.connect(localSink);
             localSink.connect(localCtx.destination);
+            let localOsc = null;
+            let localOscGain = null;
+            if (typeof localCtx.createOscillator === 'function' && typeof localCtx.createGain === 'function') {
+              try {
+                localOsc = localCtx.createOscillator();
+                localOscGain = localCtx.createGain();
+                localOsc.type = 'sine';
+                if (localOsc.frequency) localOsc.frequency.value = 24;
+                localOscGain.gain.value = 0.00004;
+                localOsc.connect(localOscGain);
+                localOscGain.connect(localCtx.destination);
+                localOsc.start?.(0);
+              } catch {
+                localOsc = null;
+                localOscGain = null;
+              }
+            }
             if (typeof localCtx.resume === 'function') { try { await localCtx.resume(); } catch {} }
             if (signal.aborted || disposed || myConnect !== connectSeq) {
+              try { localOsc?.stop?.(); localOsc?.disconnect?.(); } catch {}
+              try { localOscGain?.disconnect?.(); } catch {}
               try { localProcessor.onaudioprocess = null; localProcessor.disconnect(); } catch {}
               try { localSource.disconnect(); } catch {}
               try { localSink.disconnect(); } catch {}
@@ -906,6 +1383,8 @@
             sourceNode = localSource;
             processorNode = localProcessor;
             sinkGain = localSink;
+            keepAliveOsc = localOsc;
+            keepAliveGain = localOscGain;
             micStream = null;
             localCtx = null;
             setPhase('listening');
@@ -926,6 +1405,7 @@
             }
           }
           if (muted) {
+            clearPendingContinuation();
             const wasPttRecording = pttRecording;
             inSpeech = false; speechChunks = []; preRoll = [];
             speechMs = 0; captureMs = 0; silenceMs = 0; bargeMs = 0; pttRecording = false;
@@ -934,6 +1414,7 @@
           }
         },
         setMode(nextMode) {
+          clearPendingContinuation();
           mode = nextMode;
           inSpeech = false; speechChunks = []; speechMs = 0; captureMs = 0; silenceMs = 0; pttRecording = false;
           if (phase !== 'speaking' && phase !== 'thinking' && phase !== 'transcribing') {
@@ -960,11 +1441,50 @@
             else setPhase('ptt');
           }
         },
-        setTts({ provider, voice }) {
+        setTts({ provider, voice, rate, pitch, persist }) {
+          userPinnedTts = true;
           const changed = Boolean(provider && provider !== ttsProvider);
           if (provider) ttsProvider = provider;
           if (voice !== undefined) ttsVoice = voice;
           else if (changed) ttsVoice = '';
+          if (rate !== undefined) ttsRate = Number(rate) || 1;
+          if (pitch !== undefined) ttsPitch = Number(pitch) || 0;
+          if (persist && activeAgent?.agentKey && callAbort && !callAbort.signal.aborted) {
+            void liveFetchJson('marshal/voice/agent-profile', {
+              agentKey: activeAgent.agentKey,
+              provider: ttsProvider,
+              voice: ttsVoice,
+              rate: ttsRate,
+              pitch: ttsPitch,
+            }, callAbort.signal).catch(() => {});
+          }
+        },
+        async previewVoice(sampleText) {
+          if (disposed || !callAbort || callAbort.signal.aborted) return;
+          const mySeq = ++playbackSeq;
+          stopAudioPlayback();
+          playQueue = [];
+          const previewLine = sampleText || ('你好，我是' + (activeAgent?.name || '智能体') + '，当前音色已就绪。');
+          try {
+            const response = await mvVoiceAuthFetch('marshal/voice/tts', {
+              provider: ttsProvider,
+              voice: ttsVoice || undefined,
+              ...(ttsRate !== 1 ? { rate: ttsRate } : {}),
+              ...(ttsPitch !== 0 ? { pitch: ttsPitch } : {}),
+              text: previewLine,
+            }, callAbort.signal, getFetch());
+            if (!response.ok || disposed || mySeq !== playbackSeq) return;
+            const decoded = await predecodeAudioBlob(await response.blob());
+            if (decoded && !disposed && mySeq === playbackSeq) {
+              setPhase('speaking');
+              await playBlob(decoded, mySeq, { leadIn: true });
+              if (!disposed && mySeq === playbackSeq && !turnAbort) {
+                setPhase(localFallback ? 'notes' : (mode === 'ptt' ? 'ptt' : 'listening'));
+              }
+            }
+          } catch {
+            emitState({ message: '音色试听失败，请检查当前语音引擎配置。' });
+          }
         },
         interrupt() {
           cancelTurn();
@@ -1030,6 +1550,8 @@
           cancelTurn();
           releaseCapture();
           history = [];
+          callbackBundles.clear();
+          deferredCallbacks = [];
         },
       });
     }
@@ -1114,7 +1636,7 @@
         h(MvButton, { icon: call.expanded ? 'down' : 'phone', label: label, className: 'mv-capsule',
           'aria-expanded': call.expanded, 'aria-controls': call.expanded ? 'marshal-voice-detail' : undefined,
           onClick: () => voice.setExpanded(!call.expanded) },
-          (phaseLabel || label) + ' · ' + call.agent.name, h(MvVoiceTimer, { call })),
+          (phaseLabel || label) + (call.bgTask?.status === 'running' ? ' · 办差中' : '') + ' · ' + call.agent.name, h(MvVoiceTimer, { call })),
         call.expanded && (summary ? h(MarshalVoiceSummaryCard, { voice, call, guidanceRuntime })
           : h('section', { id: 'marshal-voice-detail', className: 'mv-voice-panel mv-stack', role: 'region', 'aria-label': '语音小会话' },
             h('div', { className: 'mv-line' },
@@ -1123,6 +1645,17 @@
                 h('div', { className: 'mv-muted', role: 'status' }, phaseLabel ? label + ' · ' + phaseLabel : label))),
             !isLocal && call.status === 'active' && h('div', { className: 'mv-voice-meter', 'aria-hidden': true },
               h('div', { className: 'mv-voice-meter-fill', style: { width: Math.round((call.level || 0) * 100) + '%' } })),
+            !isLocal && call.bgTask && call.bgTask.task && h('div', {
+              className: 'mv-voice-task-bar',
+              'data-status': call.bgTask.status || 'running',
+              role: 'status',
+              'aria-live': 'polite',
+            },
+              h('div', { className: 'mv-line' },
+                h('span', { className: 'mv-voice-task-dot', 'aria-hidden': true }),
+                h('strong', null, call.bgTask.status === 'running' ? '后台办差中' : call.bgTask.status === 'failed' ? '后台执行异常' : '后台办差已完成'),
+                h('span', { className: 'mv-muted' }, call.bgTask.stepLabel || '')),
+              h('div', { className: 'mv-muted mv-voice-task-desc' }, '任务：' + call.bgTask.task)),
             !isLocal && call.sttNeedsPrepare && h('div', { className: 'mv-voice-banner' },
               h('span', null, call.preparingStt
                 ? ('正在准备 SenseVoice 语音识别模型' + (sttProgress !== null ? '（' + sttProgress + '%）' : '') + '…')
@@ -1134,15 +1667,54 @@
                 onClick: () => voice.setMode('vad') }),
               h(MvButton, { className: 'mv-chip', label: '按住说话', 'aria-pressed': call.mode === 'ptt',
                 onClick: () => voice.setMode('ptt') }),
-              ttsProviders.filter(item => item.id === 'edge' || item.id === 'local' || item.id === 'system').map(item =>
+              ttsProviders.filter(item => item.id === 'edge' || item.id === 'local' || item.id === 'custom' || item.id === 'system').map(item =>
                 h(MvButton, {
                   key: item.id, className: 'mv-chip',
-                  label: item.id === 'edge' ? 'T1 神经语音' : item.id === 'local' ? 'T2 本地离线' : '系统离线',
+                  label: item.id === 'edge' ? 'T1 神经语音' : item.id === 'local' ? 'T2 本地离线' : item.id === 'custom' ? 'T3 克隆接口' : '系统离线',
                   title: item.ready ? item.label : (item.installHint || item.reason || '未就绪'),
                   disabled: !item.ready,
                   'aria-pressed': call.ttsProvider === item.id,
-                  onClick: () => voice.setTts(item.id),
+                  onClick: () => {
+                    const firstVoice = item.voices?.[0]?.id || '';
+                    voice.setTts({ provider: item.id, voice: firstVoice, persist: Boolean(call.capabilities?.warmupSupported) });
+                  },
                 }))),
+            !isLocal && call.status === 'active' && (() => {
+              const activeProv = ttsProviders.find(p => p.id === call.ttsProvider);
+              const voices = activeProv?.voices ?? [];
+              if (!voices.length) return null;
+              return h('div', { className: 'mv-voice-controls', role: 'group', 'aria-label': '音色与韵律' },
+                h('select', {
+                  'aria-label': '通话音色',
+                  className: 'mv-field',
+                  style: { width: 'auto', minWidth: 148, padding: '4px 8px', fontSize: 12 },
+                  value: call.ttsVoice || voices[0]?.id || '',
+                  onChange: event => voice.setTts({ provider: call.ttsProvider, voice: event.target.value, persist: true }),
+                }, ...voices.map(v => h('option', { key: v.id, value: v.id }, v.label || v.id))),
+                h('select', {
+                  'aria-label': '通话语速',
+                  className: 'mv-field',
+                  style: { width: 'auto', padding: '4px 6px', fontSize: 12 },
+                  value: String(call.ttsRate ?? 1),
+                  onChange: event => voice.setTts({ rate: Number(event.target.value), persist: true }),
+                },
+                  h('option', { value: '0.85' }, '0.85x 沉稳'),
+                  h('option', { value: '1' }, '1.0x 标准'),
+                  h('option', { value: '1.12' }, '1.12x 干练'),
+                  h('option', { value: '1.25' }, '1.25x 快速')),
+                call.ttsProvider !== 'system' && call.ttsProvider !== 'local' && h('select', {
+                  'aria-label': '通话音调',
+                  className: 'mv-field',
+                  style: { width: 'auto', padding: '4px 6px', fontSize: 12 },
+                  value: String(call.ttsPitch ?? 0),
+                  onChange: event => voice.setTts({ pitch: Number(event.target.value), persist: true }),
+                },
+                  h('option', { value: '-10' }, '低沉 -10Hz'),
+                  h('option', { value: '-5' }, '浑厚 -5Hz'),
+                  h('option', { value: '0' }, '原声 0Hz'),
+                  h('option', { value: '5' }, '清亮 +5Hz')),
+                h(MvButton, { className: 'mv-chip', label: '试听', onClick: () => voice.previewVoice() }));
+            })(),
             !isLocal && call.status === 'active' && call.mode === 'ptt' && h(MvButton, {
               icon: 'mic', className: 'mv-voice-ptt',
               label: call.pttActive ? '松开发送' : '按住说话（或按住空格）',

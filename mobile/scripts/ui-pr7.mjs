@@ -22,6 +22,9 @@ const oldCatalog = [{
   id: 'codex:old-model', agent: 'codex', model: '旧凭证模型', deviceId: 'node-a', deviceName: '测试电脑',
 }]
 const edits = []
+const commands = []
+const memoryDecisions = []
+let richAgentMode = false
 const errors = []
 
 const browser = await chromium.launch({ channel: 'chrome', args: ['--disable-breakpad', '--disable-crash-reporter'] })
@@ -47,10 +50,25 @@ try {
     if (url.origin !== origin) return route.abort()
     const json = body => route.fulfill({ json: body })
     switch (url.pathname) {
-      case '/marshal/api/devices': return json({ devices })
+      case '/marshal/api/devices': return json({
+        devices: richAgentMode
+          ? [{ id: 'node-a', name: '测试电脑', agents: ['codex', 'dsh'], lastSeen: now }]
+          : devices,
+      })
       case '/marshal/api/sessions': return json({ sessions })
-      case '/marshal/api/roster': return json({ agents: [{ id: 'codex', deviceId: 'node-a', name: '测试成员' }] })
-      case '/marshal/api/inputs': return json({ cards: cards[Number(route.request().postDataJSON().target.sessionId.slice(1))] })
+      case '/marshal/api/roster': return json({
+        agents: richAgentMode
+          ? [
+              { id: 'chengxiang', deviceId: 'node-a', name: '丞相', isPrimary: true, model: 'deepseek/deepseek-chat' },
+              { id: 'zhongshuling', deviceId: 'node-a', name: '中书令', isPrimary: false, brief: '专司架构与方案评审', model: 'deepseek/deepseek-reasoner' },
+            ]
+          : [{ id: 'codex', deviceId: 'node-a', name: '测试成员' }],
+      })
+      case '/marshal/api/inputs': {
+        const sid = String(route.request().postDataJSON()?.target?.sessionId ?? '')
+        const idx = Number(sid.slice(1))
+        return json({ cards: Number.isInteger(idx) && cards[idx] ? cards[idx] : [] })
+      }
       case '/marshal/api/board': {
         if (route.request().method() === 'GET') return json({ tasks: [{ id: 'task', title, status, deviceId: 'node-a', revision }], revisions: { 'node-a': revision }, receipts: receipt ? [receipt] : [] })
         const body = route.request().postDataJSON()
@@ -73,7 +91,17 @@ try {
         return json({ code: 'queued', commandId: receipt.id })
       }
       case '/marshal/api/history': return json({ result: { items: [] } })
-      case '/marshal/api/command': return json({ ok: true, status: 'accepted', result: {} })
+      case '/marshal/api/command': {
+        const body = route.request().postDataJSON()
+        commands.push(body)
+        if (body?.op === 'create' && body?.args?.createAgent) {
+          return json({ ok: true, status: 'accepted', result: { sessionId: 'S_NEW_AGENT' } })
+        }
+        if (body?.op === 'create' && body?.args?.rosterAgentId) {
+          return json({ ok: true, status: 'accepted', result: { sessionId: 'S_SPECIALIST' } })
+        }
+        return json({ ok: true, status: 'accepted', result: {} })
+      }
       case '/marshal/api/discussions': {
         const detail = url.searchParams.has('room')
         if (!detail) {
@@ -91,7 +119,42 @@ try {
           messages: roomMessage ? [{ id: 'message', author: 'user', text: roomMessage }] : [] }
         return json(detail ? { room } : { rooms: [room], catalog: oldCatalog })
       }
-      case '/marshal/api/memory': return json({ entries: [] })
+      case '/marshal/api/memory': {
+        if (route.request().method() === 'POST') {
+          const body = route.request().postDataJSON()
+          memoryDecisions.push(body)
+          return json({ ok: true, commandId: 'mem-cmd-1' })
+        }
+        return json({
+          entries: richAgentMode
+            ? [
+                {
+                  id: 'prop-1',
+                  title: '跨端全局铁律提案',
+                  text: '智能体不再创建假宿主工作区',
+                  layer: 'global',
+                  kind: 'decision',
+                  clarity: 'clear',
+                  pending: true,
+                  deviceId: 'node-a',
+                  agent: 'chengxiang',
+                  updatedAt: now,
+                },
+                {
+                  id: 'mem-priv-1',
+                  title: '中书令私有偏好',
+                  text: '先写架构文档再改代码',
+                  layer: 'private',
+                  kind: 'preference',
+                  clarity: 'clear',
+                  deviceId: 'node-a',
+                  agent: 'zhongshuling',
+                  updatedAt: now - 1000,
+                },
+              ]
+            : [],
+        })
+      }
       case '/': return route.fulfill({ path: 'dist/index.html' })
       default: return /^\/assets\/[\w.-]+$/.test(url.pathname)
         ? route.fulfill({ path: 'dist' + url.pathname }) : json({})
@@ -102,20 +165,25 @@ try {
   const button = label => page.getByRole('button', { name: label, exact: true })
   const badge = (label, text) => tab(label).getByText(text, { exact: true }).waitFor()
   await page.goto(origin)
-  await screen('board')
-  await badge('会话', '99+')
+  await screen('sessions')
+  await badge('智能体', '99+')
   await page.emulateMedia({ colorScheme: 'dark' })
   assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).colorScheme), 'dark')
   await page.emulateMedia({ colorScheme: 'light' })
   assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).colorScheme), 'light')
-  assert.deepEqual(await page.locator('.tab-label').allTextContents(), ['工单', '会话', '智能体', '节点'])
+  assert.deepEqual(await page.locator('.tab-label').allTextContents(), ['智能体', '工单', '记忆', '节点'])
   for (const item of await page.locator('.tab-item').all()) {
     assert.ok((await item.boundingBox()).height >= 44)
     assert.ok(await item.locator('svg').count())
     assert.ok(await item.evaluate(el => parseFloat(getComputedStyle(el).fontSize)) >= 12)
   }
 
+  const boardLoaded = page.waitForResponse(r => r.url().endsWith('/marshal/api/board') && r.request().method() === 'GET')
+  await tab('工单').click()
+  await boardLoaded
+  await screen('board')
   const card = page.locator('.ticket-card').first()
+  await card.waitFor()
   const drawer = page.getByRole('dialog')
   const add = button('新建编排工单')
   assert.ok(await add.locator('svg').count())
@@ -182,15 +250,16 @@ try {
   assert.deepEqual(edits[4], { action: 'delete', deviceId: 'node-a', taskId: 'task', baseRevision: 2 })
   await button('关闭').click()
 
-  await tab('智能体').click()
-  await page.getByText('测试成员', { exact: true }).waitFor()
-  await button('记忆与星系').click()
+  await tab('记忆').click()
+  await screen('memory')
   assert.equal(await page.locator('#memory-galaxy').count(), 1)
   status = 'doing'
   await page.clock.fastForward(31_000)
   await badge('工单', '1')
 
-  await tab('会话').click()
+  await tab('智能体').click()
+  await screen('sessions')
+  await page.getByText('测试成员', { exact: true }).waitFor()
   await page.getByText('甲', { exact: true }).click()
   await screen('session')
   await button('控制').click()
@@ -198,18 +267,18 @@ try {
   await page.locator('.topbar').getByRole('button', { name: '返回' }).click()
   await page.locator('.topbar').getByRole('button', { name: '返回' }).click()
   await screen('sessions')
-  await badge('会话', '99+')
+  await badge('智能体', '99+')
   cards = [[], [{ requestId: 'missed-during-disconnect' }]]
   await page.evaluate(() => {
     window.mockStream.dispatchEvent(new MessageEvent('reset', { data: '{}' }))
   })
-  await badge('会话', '1')
+  await badge('智能体', '1')
   await page.evaluate(() => {
     window.mockStream.onmessage({ data: JSON.stringify({
       deviceId: 'node-a', agent: 'codex', sessionId: 'S1', kind: 'input.requested', payload: { requestId: 'live-other-session' },
     }) })
   })
-  await badge('会话', '2')
+  await badge('智能体', '2')
   const category = name => page.getByRole('group', { name: '会话类型' }).getByRole('button', { name, exact: true })
   await category('工单群').click()
   await page.getByText('暂无已关联群聊的工单。').waitFor()
@@ -264,8 +333,7 @@ try {
   await page.getByText('高级：管理令牌', { exact: true }).click()
   await page.locator('input[type="password"]').fill('mph1.replacement-fixture')
   await button('保存').click()
-  await screen('board')
-  await tab('会话').click()
+  await screen('groups')
   await page.getByText('读取群聊…', { exact: true }).waitFor()
   assert.equal(await page.getByText(roomTitle, { exact: true }).count(), 0)
   replacementRoomList.resolve()
@@ -286,12 +354,46 @@ try {
   assert.equal(await page.getByText('旧凭证模型', { exact: true }).count(), 0)
   await page.locator('.topbar').getByRole('button', { name: '返回' }).click()
   await screen('groups')
-  await tab('智能体').click()
-  await screen('agents')
-  await button('成员与预设').click()
-  await page.getByRole('button', { name: /测试成员/ }).waitFor()
-  await button('记忆与星系').click()
-  await page.getByRole('button', { name: '记忆与星系', pressed: true }).waitFor()
+  await category('单聊').click()
+  await screen('sessions')
+  await page.getByText('测试成员', { exact: true }).waitFor()
+
+  // Rich Agent-First roster, 1:1 wake, zero-workspace Agent creation, and Memory Proposal approval
+  richAgentMode = true
+  await button('刷新').click()
+  await page.getByText('丞相 · 主智能体', { exact: true }).waitFor()
+  await page.getByText('专职智能体（1）· 点击随时单聊', { exact: true }).waitFor()
+  await page.getByText('中书令', { exact: true }).click()
+  await screen('session')
+  assert.ok(commands.some(c => c?.op === 'create' && c?.args?.rosterAgentId === 'zhongshuling'))
+  await page.locator('.topbar').getByRole('button', { name: '返回' }).click()
+  await screen('sessions')
+
+  await button('新建会话').click()
+  const sheet = page.locator('dialog.chat-sheet')
+  await sheet.waitFor()
+  await sheet.getByPlaceholder('智能体名称（如：架构师、审查员）').fill('侍中')
+  await sheet.getByPlaceholder('角色职责与人设说明（无需绑定工作区，自带独立记忆）').fill('负责代码审查')
+  await sheet.getByRole('button', { name: '创建并进入单聊', exact: true }).click()
+  await screen('session')
+  const createAgentCmd = commands.find(c => c?.op === 'create' && c?.args?.createAgent)
+  assert.deepEqual(createAgentCmd?.args?.createAgent, { name: '侍中', brief: '负责代码审查' })
+  await page.locator('.topbar').getByRole('button', { name: '返回' }).click()
+  await screen('sessions')
+
+  await page.getByRole('button', { name: '查看 中书令 记忆', exact: true }).click()
+  await screen('memory')
+  assert.equal(await page.locator('#memory-galaxy').count(), 1)
+  await page.locator('.memory-inspector').getByRole('heading', { name: '中书令私有偏好' }).waitFor()
+
+  await page.getByRole('group', { name: '记忆层级' }).getByRole('button', { name: '全局', exact: true }).click()
+  await page.getByLabel('按智能体筛选记忆').selectOption('')
+  await page.locator('.memory-inspector').getByRole('heading', { name: '跨端全局铁律提案' }).waitFor()
+  await button('批准入全局库').click()
+  assert.equal(memoryDecisions.length, 1)
+  assert.equal(memoryDecisions[0]?.action, 'decide-proposal')
+  assert.equal(memoryDecisions[0]?.proposalId, 'prop-1')
+  assert.equal(memoryDecisions[0]?.decision, 'approve')
   await tab('节点').click()
   await button('设置').click()
   await screen('settings')
@@ -299,7 +401,7 @@ try {
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'codex')
   await page.waitForFunction(() => JSON.parse(localStorage.getItem('dsh-marshal-mobile.config')).theme === 'codex')
   await page.reload()
-  await screen('board')
+  await screen('sessions')
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'codex')
   assert.deepEqual(errors, [])
   console.log('PR7 mock UI assertions passed: navigation, badges, polling, edit conflict, group auth recovery and credential isolation, theme persistence; pageErrors=0')

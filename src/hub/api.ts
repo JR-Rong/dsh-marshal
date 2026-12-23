@@ -902,13 +902,27 @@ export function registerMarshalRoutes(options: ApiOptions): { dispose(): void } 
       if (!auth?.ok) { deny(res, 401, 'unauthorized'); return }
       json(res, 200, { ok: true, entries: phone.readMemory(auth) }); return
     }
-    if (req.method !== 'POST' || parsed.kind !== 'node') { deny(res, 403, 'forbidden'); return }
+    if (req.method !== 'POST') { deny(res, 405, 'method-not-allowed'); return }
+    if (parsed.kind === 'phone') {
+      const auth = phone.authenticate(parsed.token)
+      if (!auth.ok) { deny(res, 401, 'unauthorized'); return }
+      const read = await readJsonBody(req, res, SMALL_BODY_LIMIT)
+      if (!read.ok) return
+      try {
+        const queued = phone.queueMemoryDecision(auth, asRecord(read.value) ?? {})
+        json(res, 200, { ok: true, code: 'queued', ...queued })
+      } catch (err) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : 'invalid'
+        json(res, code === 'forbidden' ? 403 : code === 'size-limit' ? 429 : 400, { ok: false, code })
+      }
+      return
+    }
     const auth = phone.authenticateNode(parsed.token)
     if (!auth.ok) { deny(res, 401, 'unauthorized'); return }
     const read = await readJsonBody(req, res, 65_536)
     if (!read.ok) return
-    phone.writeMemory(auth, asRecord(read.value) ?? {})
-    json(res, 200, { ok: true })
+    const out = phone.writeMemory(auth, asRecord(read.value) ?? {})
+    json(res, 200, { ok: true, ...(out?.decisions?.length ? { decisions: out.decisions } : {}) })
   }))
 
   register('/marshal/api/roster', guard(async (req, res) => {
@@ -988,9 +1002,9 @@ export function registerMarshalRoutes(options: ApiOptions): { dispose(): void } 
     const query = new URL(req.url ?? '/', 'http://localhost').searchParams
     // 空串 `?device=` 与缺参等价；按最近更新时间倒序返回，避免客户端分页截断最新会话。
     const device = query.get('device') || undefined
-    const sessions = relay.sessions(device)
-      .map(row => publicSession(row, relay))
+    const sessions = [...relay.sessions(device)]
       .sort((a, b) => (b.updatedAt - a.updatedAt) || a.sessionId.localeCompare(b.sessionId))
+      .map(row => publicSession(row, relay))
     json(res, 200, { sessions })
   }))
 

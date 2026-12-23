@@ -1,39 +1,144 @@
-    function MemoryGalaxy({ graph, selectedId, onSelect, paused }) {
+    function MemoryGalaxy({ graph, selectedId, onSelect, paused, viewMode = '3d', focusKind = '', controlRef, onZoomChange }) {
       const canvasRef = React.useRef(null);
       const pausedRef = React.useRef(paused);
       pausedRef.current = paused;
-      const cameraRef = React.useRef({ yaw: 0.35, pitch: -0.16, zoom: 1 });
+      const cameraRef = React.useRef({ yaw: 0.35, pitch: -0.16, zoom: 1, panX: 0, panY: 0 });
       const selectRef = React.useRef(onSelect);
       selectRef.current = onSelect;
       const selectedRef = React.useRef(selectedId);
       selectedRef.current = selectedId;
+      const modeRef = React.useRef(viewMode);
+      modeRef.current = viewMode;
+      const focusKindRef = React.useRef(focusKind);
+      focusKindRef.current = focusKind;
+      const zoomCbRef = React.useRef(onZoomChange);
+      zoomCbRef.current = onZoomChange;
       const kinds = ['profile', 'decision', 'fact', 'episode', 'handoff', 'scene'];
       const layout = React.useMemo(() => {
-        const domains = new Set((graph.nodes || []).map(node => node.scope));
+        const rawNodes = (graph.nodes || []).slice(0, 420);
+        const domains = new Set(rawNodes.map(node => node.scope));
         const hash = value => {
-          let h = 2166136261;
-          for (const character of value) h = Math.imul(h ^ character.codePointAt(0), 16777619);
-          return h >>> 0;
+          let hVal = 2166136261;
+          for (const character of value) hVal = Math.imul(hVal ^ character.codePointAt(0), 16777619);
+          return hVal >>> 0;
         };
-        const nodes = (graph.nodes || []).slice(0, 420).map((node, index) => {
-          const seed = hash(String(node.id ?? index));
-          const domain = ({ global: 0, workspace: 1, agent: 2 })[node.scope] ?? 0;
-          const orbit = Math.max(0, kinds.indexOf(node.kind)) * Math.PI / 3;
-          const angle = seed / 0x100000000 * Math.PI * 2;
-          const radius = 12 + (hash('radius:' + seed) % 1000) / 1000 * 42;
-          return { ...node,
-            x: (domains.size > 1 ? (domain - 1) * 160 : 0) + Math.cos(orbit) * 78 + Math.cos(angle) * radius,
-            y: Math.sin(orbit) * 78 + Math.sin(angle) * radius,
-            z: (hash('depth:' + seed) % 1000) / 1000 * 140 - 70,
-          };
-        });
-        const ids = new Set(nodes.map(node => node.id));
+        if (rawNodes.length === 0) {
+          return { nodes: [], edges: [], neighbors: new Map(), labelIds: new Set(), pinnedCount: 0, spanX: 360, spanY: 260, span3d: 260 };
+        }
+        if (rawNodes.length === 1) {
+          const only = { ...rawNodes[0], x2d: 0, y2d: 0, x: 0, y: 0, z: 0 };
+          return { nodes: [only], edges: [], neighbors: new Map(), labelIds: new Set([only.id]), pinnedCount: only.pinned ? 1 : 0, spanX: 360, spanY: 260, span3d: 260 };
+        }
+        const groupOrder = ['global', 'workspace', 'agent'];
+        const buckets = new Map();
+        for (const node of rawNodes) {
+          const dIdx = Math.max(0, groupOrder.indexOf(node.scope));
+          const kIdx = kinds.includes(node.kind) ? kinds.indexOf(node.kind) : kinds.length;
+          const key = (domains.size > 1 ? dIdx + ':' : '') + kIdx;
+          if (!buckets.has(key)) buckets.set(key, []);
+          buckets.get(key).push(node);
+        }
+        const sortedKeys = [...buckets.keys()].sort();
+        const total = rawNodes.length;
+        const golden = 2.399963229728653;
+        const placed = [];
+        let cursorAngle = -Math.PI / 2;
+        for (const key of sortedKeys) {
+          const group = buckets.get(key).slice().sort((a, b) =>
+            (Number(b.pinned) - Number(a.pinned)) || ((Number(b.importance) || 0) - (Number(a.importance) || 0)) || String(a.id).localeCompare(String(b.id)));
+          const span = (group.length / total) * Math.PI * 2;
+          const singleGroup = sortedKeys.length === 1;
+          const pad = singleGroup ? 0 : Math.min(0.16, span * 0.12);
+          for (let k = 0; k < group.length; k++) {
+            const node = group[k];
+            const seed = hash(String(node.id ?? k));
+            let theta, r;
+            if (singleGroup) {
+              theta = k * golden + ((seed % 1000) / 1000) * 0.08;
+              r = 92 * Math.sqrt(k + 0.7);
+            } else {
+              const u = ((k * 0.618033988749895) + ((seed % 997) / 997) * 0.14) % 1;
+              theta = cursorAngle + pad * 0.5 + u * Math.max(0.06, span - pad);
+              r = 58 + 90 * Math.sqrt((k + 0.6) * (Math.PI * 2 / Math.max(0.45, span))) * 0.56;
+            }
+            placed.push({
+              ...node,
+              _seed: seed,
+              x2d: Math.cos(theta) * r * 1.36,
+              y2d: Math.sin(theta) * r * 0.92,
+            });
+          }
+          cursorAngle += span;
+        }
+        const byId = new Map(placed.map((n, i) => [n.id, i]));
+        const ids = new Set(placed.map(n => n.id));
         const edges = (graph.edges || []).filter(edge => ids.has(edge.source) && ids.has(edge.target) && edge.source !== edge.target).slice(0, 1400);
-        // Keep a few landmark titles readable without labelling every node.
+        const neighbors = new Map();
+        for (const edge of edges) {
+          if (!neighbors.has(edge.source)) neighbors.set(edge.source, new Set());
+          if (!neighbors.has(edge.target)) neighbors.set(edge.target, new Set());
+          neighbors.get(edge.source).add(edge.target);
+          neighbors.get(edge.target).add(edge.source);
+        }
+        const edgePairs = edges.map(e => [byId.get(e.source), byId.get(e.target)]).filter(p => p[0] !== undefined && p[1] !== undefined);
+        const minRx = 152, minRy = 86;
+        for (let iter = 0; iter < 26; iter++) {
+          for (let eIdx = 0; eIdx < edgePairs.length; eIdx++) {
+            const a = placed[edgePairs[eIdx][0]], b = placed[edgePairs[eIdx][1]];
+            const dx = b.x2d - a.x2d, dy = b.y2d - a.y2d;
+            const dist = Math.hypot(dx, dy) || 1;
+            if (dist > 170) {
+              const pull = (dist - 170) * 0.024 / dist;
+              a.x2d += dx * pull; a.y2d += dy * pull;
+              b.x2d -= dx * pull; b.y2d -= dy * pull;
+            }
+          }
+          for (let i = 0; i < placed.length; i++) {
+            const a = placed[i];
+            for (let j = i + 1; j < placed.length; j++) {
+              const b = placed[j];
+              let dx = b.x2d - a.x2d, dy = b.y2d - a.y2d;
+              if (dx === 0 && dy === 0) { dx = 0.5; dy = ((i + j) % 2 ? 0.5 : -0.5); }
+              const nx = dx / minRx, ny = dy / minRy;
+              const norm = Math.hypot(nx, ny) || 0.001;
+              if (norm < 1) {
+                const push = (1 - norm) * 0.44 / norm;
+                const px = nx * minRx * push, py = ny * minRy * push;
+                a.x2d -= px; a.y2d -= py;
+                b.x2d += px; b.y2d += py;
+              } else if (norm < 1.45) {
+                const soft = (1.45 - norm) * 0.04 / norm;
+                const px = nx * minRx * soft, py = ny * minRy * soft;
+                a.x2d -= px; a.y2d -= py;
+                b.y2d += py; b.x2d += px;
+              }
+            }
+          }
+        }
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, pinnedCount = 0;
+        for (const n of placed) {
+          if (n.x2d < minX) minX = n.x2d;
+          if (n.x2d > maxX) maxX = n.x2d;
+          if (n.y2d < minY) minY = n.y2d;
+          if (n.y2d > maxY) maxY = n.y2d;
+          if (n.pinned) pinnedCount++;
+        }
+        const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+        const spanX = Math.max(360, (maxX - minX) + 180);
+        const spanY = Math.max(260, (maxY - minY) + 120);
+        const zSpread = Math.min(260, Math.max(110, Math.sqrt(placed.length) * 22));
+        const nodes = placed.map(n => {
+          const x2d = n.x2d - cx;
+          const y2d = n.y2d - cy;
+          const z = ((hash('depth:' + n._seed) % 1000) / 1000 - 0.5) * zSpread;
+          const { _seed, ...rest } = n;
+          return { ...rest, x2d, y2d, x: x2d * 0.58, y: y2d * 0.68, z };
+        });
+        const span3d = Math.max(280, Math.hypot(spanX * 0.58, spanY * 0.68) * 0.62);
         const labelIds = new Set([...nodes]
           .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (Number(b.importance) || 0) - (Number(a.importance) || 0))
-          .slice(0, nodes.length > 40 ? 5 : 8).map(node => node.id));
-        return { nodes, edges, labelIds };
+          .slice(0, nodes.length > 40 ? 18 : 24).map(node => node.id));
+        return { nodes, edges, neighbors, labelIds, pinnedCount, spanX, spanY, span3d };
       }, [graph]);
       const layoutRef = React.useRef(layout);
       layoutRef.current = layout;
@@ -54,7 +159,23 @@
         if (!ctx) return undefined;
         let raf = null;
         let disposed = false;
-        const toScreen = (node, width, height) => {
+        const fit2dScale = (w, h) => {
+          const cur = layoutRef.current;
+          return Math.max(0.12, Math.min((w - 136) / (cur.spanX || 360), (h - 92) / (cur.spanY || 260), 1.3));
+        };
+        const toScreen = (node, w, h) => {
+          if (modeRef.current === '2d') {
+            const fit = fit2dScale(w, h);
+            const ws = fit * camera.zoom;
+            const dotScale = Math.min(1.38, Math.max(0.64, Math.pow(camera.zoom, 0.32) * 0.86));
+            return {
+              x: w / 2 + (camera.panX || 0) + (node.x2d || 0) * ws,
+              y: h / 2 + (camera.panY || 0) + (node.y2d || 0) * ws,
+              scale: dotScale,
+              depth: 0,
+            };
+          }
+          const cur = layoutRef.current;
           const cy = Math.cos(rotY), sy = Math.sin(rotY);
           const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
           let x = node.x * cy - node.z * sy;
@@ -62,11 +183,22 @@
           let y = node.y * cp - z * sp;
           z = node.y * sp + z * cp;
           const focal = 900;
-          const scale = focal / (focal + z) * camera.zoom * Math.min(1.2, width / 560, height / 340);
-          return { x: width / 2 + x * scale, y: height / 2 + y * scale, scale, depth: z };
+          const denomX = Math.max(560, (cur.span3d || 260) * 1.35);
+          const denomY = Math.max(340, (cur.span3d || 260) * 0.95);
+          const scale = focal / (focal + z) * camera.zoom * Math.min(1.2, w / denomX, h / denomY);
+          return { x: w / 2 + x * scale, y: h / 2 + y * scale, scale, depth: z };
+        };
+        const estimateWidth = (str, bold) => {
+          if (typeof ctx.measureText === 'function') {
+            try { return ctx.measureText(str).width; } catch {}
+          }
+          let w = 0;
+          for (const ch of str) w += ch.codePointAt(0) > 255 ? 11.5 : 6.6;
+          return bold ? w * 1.06 : w;
         };
         const draw = () => {
-          if (disposed) return;
+          if (disposed) return false;
+          const is2d = modeRef.current === '2d';
           const dpr = Math.min(2, window.devicePixelRatio || 1);
           width = canvas.clientWidth || 600; height = canvas.clientHeight || 480;
           if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
@@ -76,83 +208,189 @@
           ctx.clearRect(0, 0, width, height);
           const theme = window.getComputedStyle(canvas);
           const ink = theme.color;
-          const colors = tokens.map((token, index) => theme.getPropertyValue('--dsw-alias-' + token).trim() || 'hsl(' + fallbackHues[index] + ' 48% 48%)');
-          // A very soft vignette keeps the canvas from reading as a flat empty box.
+          const surfaceBg = theme.getPropertyValue('--dsw-alias-marshal-surface').trim();
+          const colors = tokens.map((token, index) => theme.getPropertyValue('--dsw-alias-' + token).trim() || 'hsl(' + fallbackHues[index] + ' 56% 50%)');
           if (typeof ctx.createRadialGradient === 'function' && typeof ctx.fillRect === 'function') {
             try {
               const vignette = ctx.createRadialGradient(width / 2, height * 0.46, Math.min(width, height) * 0.12,
                 width / 2, height / 2, Math.max(width, height) * 0.72);
               vignette.addColorStop(0, ink);
               vignette.addColorStop(1, 'transparent');
-              ctx.globalAlpha = 0.06; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
+              ctx.globalAlpha = is2d ? 0.035 : 0.06; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
             } catch { /* A host colour the canvas cannot parse simply skips the wash. */ }
           }
-          ctx.globalAlpha = 0.16; ctx.fillStyle = ink;
-          for (const star of stars) {
-            ctx.beginPath(); ctx.arc(star.x * width, star.y * height, star.r, 0, Math.PI * 2); ctx.fill();
+          if (is2d && typeof ctx.fillRect === 'function') {
+            const step = Math.max(28, Math.min(72, Math.round(38 * Math.pow(camera.zoom, 0.35))));
+            const ox = (((width / 2 + (camera.panX || 0)) % step) + step) % step;
+            const oy = (((height / 2 + (camera.panY || 0)) % step) + step) % step;
+            ctx.globalAlpha = 0.09; ctx.fillStyle = ink;
+            for (let gx = ox; gx < width; gx += step) {
+              for (let gy = oy; gy < height; gy += step) ctx.fillRect(gx, gy, 1.3, 1.3);
+            }
+          } else {
+            ctx.globalAlpha = 0.16; ctx.fillStyle = ink;
+            for (const star of stars) {
+              ctx.beginPath(); ctx.arc(star.x * width, star.y * height, star.r, 0, Math.PI * 2); ctx.fill();
+            }
           }
-          const { nodes, edges, labelIds } = layoutRef.current;
+          const { nodes, edges, neighbors, labelIds, pinnedCount } = layoutRef.current;
           if (!dragging && hover !== undefined && !nodes.some(node => node.id === hover)) {
             hover = undefined;
             canvas.style.cursor = 'grab';
           }
-          const target = hover !== undefined || dragging ? 0 : 1;
-          drift += (target - drift) * 0.09;
-          if (Math.abs(drift - target) < 0.001) drift = target;
-          if (!pausedRef.current) {
-            if (drift === 1) rotY += 0.00028;
-            else rotY += 0.00028 * drift;
-          }
-          camera.yaw = rotY;
-          const projected = nodes.map(node => ({ node, ...toScreen(node, width, height) })).sort((a, b) => b.depth - a.depth);
-          const points = new Map(projected.map(entry => [entry.node.id, entry]));
-          ctx.lineWidth = 0.7;
-          for (const edge of edges) {
-            const a = points.get(edge.source), b = points.get(edge.target);
-            if (!a || !b) continue;
-            const depth = Math.max(0.12, Math.min(1, 1 - (a.depth + 350) / 900));
-            ctx.globalAlpha = 0.05 + depth * 0.12;
-            ctx.strokeStyle = ink;
-            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+          if (!is2d) {
+            const target = hover !== undefined || dragging ? 0 : 1;
+            drift += (target - drift) * 0.09;
+            if (Math.abs(drift - target) < 0.001) drift = target;
+            if (!pausedRef.current) {
+              if (drift === 1) rotY += 0.00028;
+              else rotY += 0.00028 * drift;
+            }
+            camera.yaw = rotY;
           }
           const focusId = hover ?? selectedRef.current;
+          const focusNeighbors = focusId && neighbors ? neighbors.get(focusId) : undefined;
+          const kindFilter = focusKindRef.current;
+          const projected = nodes.map(node => ({ node, ...toScreen(node, width, height) }));
+          if (!is2d) projected.sort((a, b) => b.depth - a.depth);
+          const points = new Map(projected.map(entry => [entry.node.id, entry]));
+          if (typeof ctx.moveTo === 'function' && typeof ctx.stroke === 'function') {
+            const dense = edges.length > 90;
+            for (const edge of edges) {
+              const a = points.get(edge.source), b = points.get(edge.target);
+              if (!a || !b) continue;
+              const isFocusEdge = focusId !== undefined && focusId !== null && (edge.source === focusId || edge.target === focusId);
+              if (is2d) {
+                ctx.lineWidth = isFocusEdge ? 1.6 : 0.8;
+                ctx.globalAlpha = isFocusEdge ? 0.58 : (focusId ? 0.035 : (dense ? 0.065 : 0.14));
+              } else {
+                const depth = Math.max(0.12, Math.min(1, 1 - (a.depth + 350) / 900));
+                ctx.lineWidth = isFocusEdge ? 1.4 : 0.7;
+                ctx.globalAlpha = isFocusEdge ? 0.55 : (0.04 + depth * 0.1);
+              }
+              ctx.strokeStyle = isFocusEdge ? (colors[1] || ink) : ink;
+              ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+            }
+          }
+          const sparsePinned = (pinnedCount || 0) <= 12;
+          const entryRadii = new Map();
           for (const entry of projected) {
             const node = entry.node;
-            const base = 3.2 + Math.sqrt(Math.max(0.01, (Number(node.importance) || 0))) * 8 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 1.6;
-            const radius = Math.max(2, base * entry.scale);
-            const clarityAlpha = node.clarity === 'fuzzy' ? 0.5 : node.clarity === 'trace' ? 0.28 : node.clarity === 'clear' ? 0.85 : 1;
-            const alpha = Math.max(0.12, Math.min(1, 1 - (entry.depth + 350) / 900)) * clarityAlpha;
-            const color = colors[kinds.indexOf(node.kind)] || ink;
+            const base = is2d
+              ? (4.2 + Math.sqrt(Math.max(0.05, Number(node.importance) || 0.5)) * 4.6 + Math.min(2.4, Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 0.9))
+              : (3.2 + Math.sqrt(Math.max(0.01, Number(node.importance) || 0)) * 8 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 1.6);
+            const radius = Math.max(is2d ? 3.8 : 2, base * entry.scale);
+            entryRadii.set(node.id, radius);
+            const clarityAlpha = node.clarity === 'fuzzy' ? 0.55 : node.clarity === 'trace' ? 0.34 : node.clarity === 'clear' ? 0.88 : 1;
+            let alpha = is2d ? clarityAlpha : Math.max(0.14, Math.min(1, 1 - (entry.depth + 350) / 900)) * clarityAlpha;
             const active = focusId === node.id;
-            // Landmarks and the focused node glow; the rest stay flat so a dense
-            // workspace graph never turns into a bloom storm.
-            if ((active || node.pinned || labelIds.has(node.id)) && typeof ctx.createRadialGradient === 'function' && radius > 3) {
+            const isNeighbor = Boolean(focusNeighbors?.has(node.id));
+            if (kindFilter && node.kind !== kindFilter && !active) alpha *= 0.2;
+            else if (focusId && !active && !isNeighbor) alpha *= is2d ? 0.48 : 0.6;
+            const color = colors[kinds.indexOf(node.kind)] || ink;
+            if ((active || isNeighbor || (sparsePinned && node.pinned)) && typeof ctx.createRadialGradient === 'function' && radius > 3) {
               try {
-                const halo = ctx.createRadialGradient(entry.x, entry.y, radius * 0.6, entry.x, entry.y, radius * 3.4);
+                const haloR = active ? radius * 3.2 : radius * 2.3;
+                const halo = ctx.createRadialGradient(entry.x, entry.y, radius * 0.5, entry.x, entry.y, haloR);
                 halo.addColorStop(0, color);
                 halo.addColorStop(1, 'transparent');
-                ctx.globalAlpha = Math.min(0.42, alpha * 0.5); ctx.fillStyle = halo;
-                ctx.beginPath(); ctx.arc(entry.x, entry.y, radius * 3.4, 0, Math.PI * 2); ctx.fill();
+                ctx.globalAlpha = Math.min(0.45, alpha * (active ? 0.55 : 0.34)); ctx.fillStyle = halo;
+                ctx.beginPath(); ctx.arc(entry.x, entry.y, haloR, 0, Math.PI * 2); ctx.fill();
               } catch { /* Unparsable host colour: fall back to the solid node. */ }
             }
-            if (selectedRef.current === node.id || node.pinned) {
-              ctx.globalAlpha = 0.85; ctx.strokeStyle = ink; ctx.lineWidth = 1.2;
-              ctx.beginPath(); ctx.arc(entry.x, entry.y, radius + 4, 0, Math.PI * 2); ctx.stroke();
+            if ((selectedRef.current === node.id || active || (sparsePinned && node.pinned)) && typeof ctx.stroke === 'function') {
+              ctx.globalAlpha = active ? 0.95 : 0.8; ctx.strokeStyle = ink; ctx.lineWidth = active ? 1.8 : 1.2;
+              ctx.beginPath(); ctx.arc(entry.x, entry.y, radius + 3.5, 0, Math.PI * 2); ctx.stroke();
             }
             ctx.globalAlpha = alpha; ctx.fillStyle = color;
             ctx.beginPath(); ctx.arc(entry.x, entry.y, radius, 0, Math.PI * 2); ctx.fill();
-            if (active || labelIds.has(node.id)) {
-              const label = String(node.title || '').slice(0, 42);
-              if (label) {
-                ctx.globalAlpha = active ? 1 : Math.min(0.72, alpha + 0.18);
-                ctx.fillStyle = ink; ctx.font = active ? '600 12px sans-serif' : '11px sans-serif';
-                ctx.fillText(label, entry.x + radius + 7, entry.y + 4);
-              }
+          }
+          const boxes = [];
+          if (focusId) {
+            const fp = points.get(focusId);
+            if (fp) {
+              const fr = (entryRadii.get(focusId) || 6) + 3;
+              boxes.push({ owner: focusId, x0: fp.x - fr, y0: fp.y - fr, x1: fp.x + fr, y1: fp.y + fr });
             }
           }
-          ctx.globalAlpha = 1;
+          const candidates = projected.slice().sort((a, b) => {
+            const aAct = focusId === a.node.id ? 1 : 0, bAct = focusId === b.node.id ? 1 : 0;
+            if (aAct !== bAct) return bAct - aAct;
+            const aNei = focusNeighbors?.has(a.node.id) ? 1 : 0, bNei = focusNeighbors?.has(b.node.id) ? 1 : 0;
+            if (aNei !== bNei) return bNei - aNei;
+            if (kindFilter) {
+              const aK = a.node.kind === kindFilter ? 1 : 0, bK = b.node.kind === kindFilter ? 1 : 0;
+              if (aK !== bK) return bK - aK;
+            }
+            const aLab = labelIds.has(a.node.id) ? 1 : 0, bLab = labelIds.has(b.node.id) ? 1 : 0;
+            if (aLab !== bLab) return bLab - aLab;
+            return ((Number(b.node.importance) || 0) - (Number(a.node.importance) || 0));
+          });
+          const collides = (x0, y0, x1, y1, selfId) => {
+            for (let i = 0; i < boxes.length; i++) {
+              const b = boxes[i];
+              if (b.owner === selfId) continue;
+              if (x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0) return true;
+            }
+            return false;
+          };
+          const topSafeY = is2d ? 46 : 24;
+          for (const entry of candidates) {
+            const node = entry.node;
+            const active = focusId === node.id;
+            const isNeighbor = Boolean(focusNeighbors?.has(node.id));
+            if (!is2d && !active && !isNeighbor && !labelIds.has(node.id)) continue;
+            if (kindFilter && node.kind !== kindFilter && !active) continue;
+            if (entry.x < 12 || entry.x > width - 12 || entry.y < topSafeY || entry.y > height - 28) continue;
+            const rawTitle = String(node.title || '').trim();
+            if (!rawTitle) continue;
+            const maxChars = active ? 46 : (camera.zoom >= 3.2 ? 32 : (camera.zoom >= 2.0 ? 22 : (nodes.length > 60 ? 16 : 22)));
+            const label = rawTitle.length > maxChars ? rawTitle.slice(0, maxChars - 1) + '…' : rawTitle;
+            ctx.font = active ? '600 12px sans-serif' : '11.5px sans-serif';
+            const tw = estimateWidth(label, active);
+            const r = entryRadii.get(node.id) || 5;
+            const midX = Math.max(10, Math.min(width - 12 - tw, entry.x - tw / 2));
+            const anchors = [
+              [entry.x + r + 6, entry.y + 4],
+              [entry.x - r - 6 - tw, entry.y + 4],
+              [midX, entry.y + r + 14],
+              [midX, entry.y - r - 6],
+            ];
+            let picked = null;
+            for (let aIdx = 0; aIdx < anchors.length; aIdx++) {
+              const ax = anchors[aIdx][0], ay = anchors[aIdx][1];
+              if (ax < 8 || ax + tw + 8 > width - 6 || ay - 12 < topSafeY - 8 || ay + 6 > height - 22) {
+                if (!active) continue;
+              }
+              const cx0 = ax - 5, cy0 = ay - 12, cx1 = ax + tw + 7, cy1 = ay + 5;
+              if (active || !collides(cx0, cy0, cx1, cy1, node.id)) {
+                picked = [ax, ay, cx0, cy0, cx1, cy1];
+                break;
+              }
+            }
+            if (!picked) continue;
+            const lx = picked[0], ly = picked[1], bx0 = picked[2], by0 = picked[3], bx1 = picked[4], by1 = picked[5];
+            boxes.push({ owner: node.id, x0: entry.x - r - 2, y0: entry.y - r - 2, x1: entry.x + r + 2, y1: entry.y + r + 2 });
+            boxes.push({ owner: null, x0: bx0 - 6, y0: by0 - 4, x1: bx1 + 6, y1: by1 + 4 });
+            if (is2d && surfaceBg && typeof ctx.fillRect === 'function') {
+              ctx.globalAlpha = active ? 0.94 : 0.78;
+              ctx.fillStyle = surfaceBg;
+              ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+              if (active) {
+                ctx.globalAlpha = 0.9;
+                ctx.fillStyle = colors[kinds.indexOf(node.kind)] || ink;
+                ctx.fillRect(bx0, by0, 2.5, by1 - by0);
+              }
+            }
+            ctx.globalAlpha = active ? 1 : (isNeighbor ? 0.92 : (focusId ? 0.62 : 0.86));
+            ctx.fillStyle = ink;
+            ctx.fillText(label, lx, ly);
+          }
+          ctx.globalAlpha = 0.76;
           ctx.fillStyle = ink; ctx.font = '12px sans-serif';
-          ctx.fillText('拖拽旋转 · 滚轮缩放 · 点击查看记忆', 14, height - 14);
+          ctx.fillText(is2d ? '2D 平面图谱 · 拖拽平移 · 滚轮放大展开更多标题 · 点击节点查看记忆' : '拖拽旋转 · 滚轮缩放 · 点击查看记忆', 14, height - 14);
+          ctx.globalAlpha = 1;
+          if (is2d) return false;
           return !pausedRef.current && ((hover === undefined && !dragging) || drift > 0.001);
         };
         const schedule = () => {
@@ -164,7 +402,7 @@
         };
         const hit = event => {
           const rect = canvas.getBoundingClientRect();
-          let best, distance = 18;
+          let best, distance = modeRef.current === '2d' ? 20 : 18;
           for (const node of layoutRef.current.nodes) {
             const p = toScreen(node, width, height);
             const d = Math.hypot(p.x - (event.clientX - rect.left), p.y - (event.clientY - rect.top));
@@ -172,6 +410,42 @@
           }
           return best;
         };
+        const notifyZoom = () => { zoomCbRef.current?.(Math.round(camera.zoom * 100)); };
+        if (controlRef) {
+          controlRef.current = {
+            zoomBy(factor) {
+              const prev = camera.zoom;
+              const next = Math.max(0.25, Math.min(modeRef.current === '2d' ? 5.5 : 2.8, prev * factor));
+              if (modeRef.current === '2d') {
+                const ratio = next / prev;
+                camera.panX = (camera.panX || 0) * ratio;
+                camera.panY = (camera.panY || 0) * ratio;
+              }
+              camera.zoom = next;
+              notifyZoom();
+              schedule();
+            },
+            reset() {
+              camera.zoom = 1; camera.panX = 0; camera.panY = 0;
+              rotY = camera.yaw = 0.35; camera.pitch = -0.16;
+              notifyZoom();
+              schedule();
+            },
+            centerOn(nodeId) {
+              if (modeRef.current !== '2d' || !nodeId) { schedule(); return; }
+              const target = layoutRef.current.nodes.find(n => n.id === nodeId);
+              if (!target) return;
+              const w = canvas.clientWidth || width || 600, h = canvas.clientHeight || height || 480;
+              const fit = fit2dScale(w, h);
+              if (camera.zoom < 1.35 && layoutRef.current.nodes.length > 45) camera.zoom = 1.5;
+              const ws = fit * camera.zoom;
+              camera.panX = -(target.x2d || 0) * ws;
+              camera.panY = -(target.y2d || 0) * ws;
+              notifyZoom();
+              schedule();
+            },
+          };
+        }
         const onPointerDown = event => {
           if (pointerId !== null || event.button !== 0) return;
           pointerId = event.pointerId; dragging = true; moved = false;
@@ -185,9 +459,14 @@
             if (event.pointerId !== pointerId) return;
             moved ||= Math.hypot(event.clientX - startX, event.clientY - startY) > 3;
             if (!moved) return;
-            rotY += (event.clientX - lastX) * 0.008;
-            camera.yaw = rotY;
-            camera.pitch = Math.max(-1.2, Math.min(1.2, camera.pitch + (event.clientY - lastY) * 0.008));
+            if (modeRef.current === '2d') {
+              camera.panX = (camera.panX || 0) + (event.clientX - lastX);
+              camera.panY = (camera.panY || 0) + (event.clientY - lastY);
+            } else {
+              rotY += (event.clientX - lastX) * 0.008;
+              camera.yaw = rotY;
+              camera.pitch = Math.max(-1.2, Math.min(1.2, camera.pitch + (event.clientY - lastY) * 0.008));
+            }
             lastX = event.clientX; lastY = event.clientY;
           } else {
             hover = hit(event)?.id;
@@ -204,7 +483,24 @@
           if (!moved && node) selectRef.current?.(node);
         };
         const onPointerLeave = () => { hover = undefined; if (!dragging) canvas.style.cursor = 'grab'; schedule(); };
-        const onWheel = event => { event.preventDefault(); camera.zoom = Math.max(0.35, Math.min(2.8, camera.zoom * (event.deltaY > 0 ? 0.92 : 1.08))); schedule(); };
+        const onWheel = event => {
+          event.preventDefault();
+          const prev = camera.zoom;
+          const maxZ = modeRef.current === '2d' ? 5.5 : 2.8;
+          const minZ = modeRef.current === '2d' ? 0.25 : 0.35;
+          const next = Math.max(minZ, Math.min(maxZ, prev * (event.deltaY > 0 ? 0.9 : 1.11)));
+          if (modeRef.current === '2d') {
+            const rect = canvas.getBoundingClientRect();
+            const mx = event.clientX - rect.left - (width || canvas.clientWidth || 600) / 2;
+            const my = event.clientY - rect.top - (height || canvas.clientHeight || 480) / 2;
+            const ratio = next / prev;
+            camera.panX = mx - (mx - (camera.panX || 0)) * ratio;
+            camera.panY = my - (my - (camera.panY || 0)) * ratio;
+          }
+          camera.zoom = next;
+          notifyZoom();
+          schedule();
+        };
         const listeners = { pointerdown: onPointerDown, pointermove: onPointerMove, pointerup: finishPointer,
           pointercancel: finishPointer, lostpointercapture: finishPointer, pointerleave: onPointerLeave, wheel: onWheel };
         for (const [type, listener] of Object.entries(listeners)) canvas.addEventListener(type, listener, type === 'wheel' ? { passive: false } : undefined);
@@ -223,6 +519,7 @@
         return () => {
           disposed = true;
           scheduleRef.current = null;
+          if (controlRef) controlRef.current = null;
           if (raf !== null) cancelAnimationFrame(raf);
           observer?.disconnect();
           themeObserver?.disconnect();
@@ -232,8 +529,8 @@
           canvas.style.cursor = 'grab';
         };
       }, []);
-      React.useEffect(() => { scheduleRef.current?.(); }, [graph, selectedId, paused]);
-      return h('canvas', { ref: canvasRef, 'aria-label': '3D 记忆星系', role: 'img', style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, background: 'radial-gradient(ellipse at center, ' + dswTheme.layer + ', ' + dswTheme.layer3 + ')', cursor: 'grab', touchAction: 'none' } });
+      React.useEffect(() => { scheduleRef.current?.(); }, [graph, selectedId, paused, viewMode, focusKind]);
+      return h('canvas', { ref: canvasRef, 'aria-label': viewMode === '2d' ? '2D 记忆图谱' : '3D 记忆星系', role: 'img', style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, background: 'radial-gradient(ellipse at center, ' + dswTheme.layer + ', ' + dswTheme.layer3 + ')', cursor: 'grab', touchAction: 'none' } });
     }
 
     const MV_MEMORY_SCOPES = { global: ['全局', '#4e93e8'], agent: ['智能体私有', '#2ea36a'], workspace: ['工作区共享', '#d08a2a'] };
@@ -285,12 +582,15 @@
       const [editVisibility, setEditVisibility] = React.useState('no-group');
 
       React.useEffect(() => {
-        if (initialAgentId) {
+        if (initialLayer === 'agent' || initialLayer === 'workspace' || initialLayer === 'global') {
+          setLayer(initialLayer);
+          setScope(initialLayer);
+        } else if (initialAgentId) {
           setLayer('agent');
-          setAgentId(initialAgentId);
           setScope('agent');
         }
-      }, [initialAgentId]);
+        if (initialAgentId) setAgentId(initialAgentId);
+      }, [initialAgentId, initialLayer]);
 
       const [cue, setCue] = React.useState('');
       const agents = library?.agents ?? [];
@@ -329,6 +629,31 @@
         const ids = new Set(visibleResults.map(item => item.id));
         return { nodes: visibleResults, edges: graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)) };
       }, [graph, visibleResults]);
+      const [viewMode, setViewMode] = React.useState('2d');
+      const [listOpen, setListOpen] = React.useState(true);
+      const [focusKind, setFocusKind] = React.useState('');
+      const [zoomPct, setZoomPct] = React.useState(100);
+      const galaxyCtrlRef = React.useRef(null);
+      React.useEffect(() => {
+        setFocusKind('');
+        galaxyCtrlRef.current?.reset();
+      }, [view]);
+      const kindSummary = React.useMemo(() => {
+        const counts = new Map();
+        for (const node of visibleGraph.nodes || []) {
+          const k = node.kind || 'fact';
+          counts.set(k, (counts.get(k) || 0) + 1);
+        }
+        const order = ['profile', 'decision', 'fact', 'episode', 'handoff', 'scene'];
+        return [...counts.entries()]
+          .sort((a, b) => (order.indexOf(a[0]) === -1 ? 99 : order.indexOf(a[0])) - (order.indexOf(b[0]) === -1 ? 99 : order.indexOf(b[0])))
+          .map(([kind, count]) => ({ kind, count, label: mvMemoryKindLabel(kind)[0], color: mvMemoryKindLabel(kind)[1] }));
+      }, [visibleGraph.nodes]);
+      const directoryNodes = React.useMemo(() => {
+        const base = focusKind ? (visibleGraph.nodes || []).filter(n => (n.kind || 'fact') === focusKind) : (visibleGraph.nodes || []);
+        return base.slice().sort((a, b) =>
+          (Number(b.pinned) - Number(a.pinned)) || ((Number(b.importance) || 0) - (Number(a.importance) || 0)));
+      }, [visibleGraph.nodes, focusKind]);
       const lifetime = React.useRef(null);
       const refreshRef = React.useRef(null);
       const detailSelection = React.useRef(0);
@@ -380,20 +705,21 @@
       };
 
       const load = async signal => {
-        try {
-          const [data, wsData] = await Promise.all([
-            loadAgentLibrary(signal),
-            requestMemory('marshal/task-rooms/workspaces', undefined, signal).catch(() => ({ workspaces: [] })),
-          ]);
-          if (signal.aborted) return;
-          setLibrary(data);
-          setExtraWorkspaces(Array.isArray(wsData?.workspaces) ? wsData.workspaces : []);
-          setError('');
-          setAgentId(current => current || data.agents?.[0]?.id || '');
-          const firstReal = [...(data.workspaces || []), ...(wsData?.workspaces || [])].find(ws => ws && ws.id && !isPseudoAgentWorkspace(ws));
-          if (firstReal) setWorkspaceId(current => current || firstReal.id);
+        const [libRes, wsRes] = await Promise.allSettled([
+          loadAgentLibrary(signal),
+          requestMemory('marshal/task-rooms/workspaces', undefined, signal),
+        ]);
+        if (signal.aborted) return;
+        const data = libRes.status === 'fulfilled' ? libRes.value : null;
+        const wsData = wsRes.status === 'fulfilled' ? wsRes.value : { workspaces: [] };
+        if (data) setLibrary(data);
+        setExtraWorkspaces(Array.isArray(wsData?.workspaces) ? wsData.workspaces : []);
+        if (data?.agents?.length) setAgentId(current => current || data.agents[0].id || '');
+        const firstReal = [...(data?.workspaces || []), ...(wsData?.workspaces || [])].find(ws => ws && ws.id && !isPseudoAgentWorkspace(ws));
+        if (firstReal) setWorkspaceId(current => current || firstReal.id);
+        if (libRes.status === 'rejected' && wsRes.status === 'rejected') {
+          setError(friendlyError(libRes.reason, '记忆'));
         }
-        catch (e) { if (!signal.aborted) setError(friendlyError(e, '记忆')); }
       };
 
       const buildScopeQuery = domain => {
@@ -714,7 +1040,11 @@
           layer !== 'global' && privateBackend === 'mnemon' && h('span', { style: { color: '#10b981', fontSize: 11, padding: '2px 8px', borderRadius: 999, border: '1px solid color-mix(in srgb, #10b981 35%, transparent)', background: 'color-mix(in srgb, #10b981 12%, transparent)' } }, 'Mnemon · 意图图谱 + 推索引引擎'),
           h('input', { value: query, onChange: event => setQuery(event.target.value), onKeyDown: event => { if (event.key === 'Enter') submitSearch(); }, placeholder: fullCanvas ? '搜索全域记忆…' : '搜索当前层级记忆…', style: { ...uiInput, width: 190 } }),
           h('button', { type: 'button', style: uiButton(false), onClick: submitSearch }, '搜索'),
+          h('div', { className: 'mv-actions mv-toolbar-group', role: 'group', 'aria-label': '视图维度' },
+            h('button', { type: 'button', style: uiButton(viewMode === '2d'), onClick: () => { setViewMode('2d'); galaxyCtrlRef.current?.reset(); } }, '2D 平面'),
+            h('button', { type: 'button', style: uiButton(viewMode === '3d'), onClick: () => { setViewMode('3d'); galaxyCtrlRef.current?.reset(); } }, '3D 星系')),
           h('div', { className: 'mv-actions mv-toolbar-group' },
+            !fullCanvas && h('button', { type: 'button', style: uiButton(listOpen), onClick: () => setListOpen(v => !v) }, listOpen ? '收起列表' : '记忆列表'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => setPaused(value => !value) }, paused ? '恢复漂移' : '暂停漂移'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => {
               if (!fullCanvas) { closeSidebar(); setFormOpen(false); setSettingsOpen(false); }
@@ -774,7 +1104,50 @@
         visibleResults !== null && h('div', { style: { maxHeight: 180, overflow: 'auto', borderBottom: '1px solid #8883', padding: '8px 18px', display: 'grid', gap: 4 } },
           visibleResults.length === 0 ? h('div', { style: { fontSize: 12, color: dswTheme.dim } }, '没有匹配的记忆') : visibleResults.map(item => h('button', { key: item.id, type: 'button', onClick: () => { void selectMemory(item); }, style: { textAlign: 'left', border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '5px 0' } }, '[' + item.scope + '] ' + item.title))),
         h('div', { style: { flex: 1, minHeight: 0, display: 'flex', padding: 14, gap: 14 } },
-          h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, borderRadius: 14, overflow: 'hidden', border: '1px solid #8883' } }, h(MemoryGalaxy, { graph: visibleGraph, paused, selectedId: selected?.id, onSelect: selectMemory })),
+          !fullCanvas && listOpen && visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-list', 'aria-label': '记忆目录' },
+            h('div', { className: 'mv-memory-list-head' },
+              h('span', { style: { fontWeight: 600, color: dswTheme.text } }, '记忆目录'),
+              h('span', null, directoryNodes.length + (focusKind ? ' / ' + visibleGraph.nodes.length : '') + ' 条')),
+            h('div', { className: 'mv-memory-list-body' },
+              directoryNodes.map(item => {
+                const [kindText, kindColor] = mvMemoryKindLabel(item.kind);
+                const isSel = selected?.id === item.id && selected?.scope === item.scope;
+                return h('button', {
+                  key: (item.scope || '') + ':' + item.id,
+                  type: 'button',
+                  className: 'mv-memory-row',
+                  'data-active': isSel ? 'true' : undefined,
+                  onClick: () => { void selectMemory(item); galaxyCtrlRef.current?.centerOn(item.id); },
+                },
+                  h('div', { className: 'mv-memory-row-title' }, item.title || '未命名记忆'),
+                  h('div', { className: 'mv-memory-row-meta' },
+                    h('span', { style: { width: 7, height: 7, borderRadius: 99, background: kindColor, flex: 'none' } }),
+                    h('span', null, kindText),
+                    domains.length > 1 && h('span', null, '· ' + mvMemoryScopeLabel(item.scope)[0]),
+                    Number.isFinite(Number(item.importance)) && Number(item.importance) > 0 && h('span', { style: { marginLeft: 'auto' } }, Math.round(Number(item.importance) * 100) + '%')));
+              }))),
+          h('div', { className: 'mv-memory-canvas-shell' },
+            visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-hud' },
+              h('div', { className: 'mv-memory-hud-bar' },
+                kindSummary.length > 1 && h('button', {
+                  type: 'button',
+                  style: { ...uiButton(focusKind === ''), padding: '2px 8px', fontSize: 11, minHeight: 24 },
+                  onClick: () => setFocusKind(''),
+                }, '全部 ' + visibleGraph.nodes.length),
+                kindSummary.map(entry => h('button', {
+                  key: entry.kind,
+                  type: 'button',
+                  style: { ...uiButton(focusKind === entry.kind), padding: '2px 8px', fontSize: 11, minHeight: 24, display: 'inline-flex', alignItems: 'center', gap: 5 },
+                  onClick: () => setFocusKind(cur => cur === entry.kind ? '' : entry.kind),
+                },
+                  h('span', { style: { width: 7, height: 7, borderRadius: 99, background: entry.color, flex: 'none' } }),
+                  entry.label + ' ' + entry.count))),
+              h('div', { className: 'mv-memory-hud-bar' },
+                h('button', { type: 'button', 'aria-label': '缩小视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1 / 1.25) }, '-'),
+                h('span', { style: { fontSize: 11, padding: '0 4px', color: dswTheme.dim, fontVariantNumeric: 'tabular-nums', minWidth: 38, textAlign: 'center' } }, zoomPct + '%'),
+                h('button', { type: 'button', 'aria-label': '放大视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1.25) }, '+'),
+                h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 8px', fontSize: 11, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.reset() }, '居中'))),
+            h(MemoryGalaxy, { graph: visibleGraph, paused, viewMode, focusKind, controlRef: galaxyCtrlRef, onZoomChange: setZoomPct, selectedId: selected?.id, onSelect: selectMemory })),
           selected && h('aside', { className: 'mv-memory-detail', 'aria-label': '记忆详情' },
             h('div', { className: 'mv-memory-head' },
               h('div', { className: 'mv-tag-row' },

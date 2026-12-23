@@ -9,6 +9,7 @@ export const MEMORY_LAYERS = { global: '全局', workspace: '工作区', private
 export const GALAXY_NODE_LIMIT = 420
 export interface GalaxyNode {
   id: string
+  sourceId?: string
   deviceId: string
   agent: string
   layer: keyof typeof MEMORY_LAYERS
@@ -62,7 +63,7 @@ export function toGalaxyNodes(entries: readonly unknown[]): GalaxyNode[] {
     const suffix = sourceId.split('/').pop()?.toLowerCase().replace(/\.md$/, '')
     const kind = enumKey(e.kind, MEMORY_KIND_META) ? e.kind : enumKey(suffix, MEMORY_KIND_META) ? suffix : 'fact'
     const pinned = e.pinned === true
-    return [{ id, deviceId, agent, layer, text, kind, pinned,
+    return [{ id, ...(sourceId ? { sourceId } : {}), deviceId, agent, layer, text, kind, pinned,
       title: str(e.title) || text.split('\n').map(line => line.trim().replace(/^#+\s*/, '')).find(Boolean)?.slice(0, 80) || sourceId || '未命名记忆',
       clarity: enumKey(e.clarity, CLARITY_LABELS) ? e.clarity : pinned ? 'vivid' : 'clear',
       importance: Math.max(0, Math.min(1, finite(e.importance, 0.7))),

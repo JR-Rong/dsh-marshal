@@ -98,6 +98,12 @@ function harness({ legacy = false, fetchOverride, openSession } = {}) {
             return [cell.value, value => { cell.value = value; root?.invalidate(); }];
         },
         useRef(init) { return frame[cursor++] ??= { current: init }; },
+        useCallback(fn, deps) {
+            const old = frame[cursor];
+            if (deps && old?.deps?.length === deps.length && deps.every((v, i) => old.deps[i] === v)) { cursor++; return old.fn; }
+            frame[cursor++] = { deps, fn };
+            return fn;
+        },
         useEffect(setup, deps) {
             const old = frame[cursor];
             if (deps && old?.deps?.length === deps.length && deps.every((value, i) => old.deps[i] === value)) {
@@ -148,11 +154,11 @@ function harness({ legacy = false, fetchOverride, openSession } = {}) {
     const marker = '    return {\n      inject: [';
     assert.ok(bundle.includes(marker));
     runInNewContext(bundle.replace(marker, `    window.captureVnext({
-      createVoiceCallProvider, createLocalVoiceSessionProvider, createLiveVoiceCallProvider, mvEncodePcm16Wav,
+      createVoiceCallProvider, createLocalVoiceSessionProvider, createLiveVoiceCallProvider, mvEncodePcm16Wav, mvIsIncompleteUtterance, mvPrependLeadInBuffer,
       MarshalVoiceCallOverlay, DeviceStatusDrawer, ensureMarshalVnextStyles, mvVoiceDuration, MarshalSidebarGroupRoom,
-      createMarshalSidebarData, fetchJson,
+      MarshalAgentEmbeddedPane, createMarshalSidebarData, fetchJson,
     });\n${marker}`), {
-        document, window, URL, URLSearchParams, AbortController, TextDecoder, TextEncoder, CustomEvent, btoa, Blob, Response,
+        document, window, URL, URLSearchParams, AbortController, TextDecoder, TextEncoder, CustomEvent, atob, btoa, Blob, Response,
         performance: { now: () => now },
         setTimeout(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
         clearTimeout(id) { clearedTimers.push(id); timers.delete(id); },
@@ -1357,4 +1363,352 @@ test('DeviceStatusDrawer renders inline auto-rotating phone pairing QR via /mars
     renderDrawer(false);
     host.unmountReact();
     assert.equal(host.timers.size, 0);
+});
+
+test('live voice provider displays background task progress bar and proactively speaks callback when silent', async () => {
+    const host = harness();
+    let eventsController = null;
+    const playedBlobs = [];
+    const encoder = new TextEncoder();
+
+    const voice = host.createLiveVoiceCallProvider({
+        fetch: async (url) => {
+            const path = new URL(url, 'http://127.0.0.1:21081').pathname;
+            if (path === '/marshal/voice/capabilities') {
+                return Response.json({
+                    ok: true,
+                    warmupSupported: true,
+                    voiceEventsSupported: true,
+                    stt: { available: true, ready: true, phase: 'ready' },
+                    tts: { defaultProvider: 'edge', providers: [{ id: 'edge', ready: true, voices: [{ id: 'zh-CN-YunjianNeural', label: '云健' }] }] },
+                    llmAvailable: true,
+                });
+            }
+            if (path === '/marshal/voice/events') {
+                return new Response(new ReadableStream({
+                    start(ctrl) { eventsController = ctrl; },
+                }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+            }
+            return Response.json({ ok: true });
+        },
+        getUserMedia: async () => ({ getTracks: () => [{ enabled: true, stop() {} }], getAudioTracks: () => [{ enabled: true, stop() {} }] }),
+        AudioContext: class {
+            constructor() { this.sampleRate = 16000; this.destination = {}; }
+            createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+            createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; }
+            createGain() { return { gain: { value: 0 }, connect() {}, disconnect() {} }; }
+            resume() { return Promise.resolve(); }
+            close() { return Promise.resolve(); }
+        },
+        Audio: class {
+            constructor(src) { this.src = src; playedBlobs.push(src); }
+            play() {
+                queueMicrotask(() => this.onended?.());
+                return Promise.resolve();
+            }
+            pause() {}
+        },
+        URL: { createObjectURL: () => 'blob:proactive-cb', revokeObjectURL() {} },
+    });
+
+    await voice.start(agent);
+    for (let i = 0; i < 6; i++) await flush();
+    assert.ok(eventsController, 'connected to /marshal/voice/events SSE');
+
+    // 1. Server pushes running background task progress
+    eventsController.enqueue(encoder.encode(
+        'event: task-status\ndata: ' + JSON.stringify({
+            taskId: 't-1',
+            task: '检查 Antigravity CLI 安装版本',
+            status: 'running',
+            stepLabel: '正在执行：终端命令（第 1 步）',
+            toolCount: 1,
+        }) + '\n\n',
+    ));
+    for (let i = 0; i < 4; i++) await flush();
+    const runningView = text(host.expand({ type: host.MarshalVoiceCallOverlay, props: { voice } }));
+    assert.match(runningView, /后台办差中/);
+    assert.match(runningView, /正在执行：终端命令（第 1 步）/);
+    assert.match(runningView, /检查 Antigravity CLI 安装版本/);
+
+    // 2. Server proactively pushes spoken callback while user is completely silent
+    const fakeAudioB64 = Buffer.from('PROACTIVE_MP3').toString('base64');
+    eventsController.enqueue(encoder.encode(
+        'event: callback-sentence\ndata: ' + JSON.stringify({ taskId: 't-1', index: 0, text: '皇上，查清楚了，本机已装好最新版。' }) + '\n\n'
+        + 'event: callback-audio\ndata: ' + JSON.stringify({ taskId: 't-1', index: 0, mime: 'audio/mpeg', audioBase64: fakeAudioB64 }) + '\n\n'
+        + 'event: callback-done\ndata: ' + JSON.stringify({ taskId: 't-1', text: '皇上，查清楚了，本机已装好最新版。', status: 'completed' }) + '\n\n'
+        + 'event: task-status\ndata: ' + JSON.stringify({ taskId: 't-1', task: '检查 Antigravity CLI 安装版本', status: 'completed', stepLabel: '已完成复命', toolCount: 1 }) + '\n\n',
+    ));
+    for (let i = 0; i < 10; i++) await flush();
+
+    assert.equal(playedBlobs.length, 1, 'proactively played callback audio without user speaking');
+    const doneSnap = voice.getSnapshot();
+    assert.equal(doneSnap.bgTask?.status, 'completed');
+    assert.ok(doneSnap.transcript.some(line => line.text.includes('本机已装好最新版')), 'proactive callback appended to call transcript');
+    const doneView = text(host.expand({ type: host.MarshalVoiceCallOverlay, props: { voice } }));
+    assert.match(doneView, /后台办差已完成/);
+    assert.match(doneView, /已完成复命/);
+
+    await voice.end();
+    voice.dispose();
+
+    // 3. Semantic incomplete-utterance detection & mid-sentence pause continuation ('我让你查的是。' + 'Antigravity CLI')
+    assert.equal(host.mvIsIncompleteUtterance('我让你查的是。'), true);
+    assert.equal(host.mvIsIncompleteUtterance('现在班职那个你查找一下本地的。'), true);
+    assert.equal(host.mvIsIncompleteUtterance('帮我查一下。'), true);
+    assert.equal(host.mvIsIncompleteUtterance('查看今天的工单进度'), false);
+    assert.equal(host.mvIsIncompleteUtterance('你好，能听见吗？'), false);
+    assert.equal(host.mvIsIncompleteUtterance('好的'), false);
+
+    let sttIdx = 0;
+    const mergedTurns = [];
+    let captureCb = null;
+    const contVoice = host.createLiveVoiceCallProvider({
+        fetch: async (url, init) => {
+            const path = new URL(url, 'http://127.0.0.1:21081').pathname;
+            if (path === '/marshal/voice/capabilities') {
+                return Response.json({
+                    ok: true,
+                    stt: { available: true, ready: true, phase: 'ready' },
+                    tts: { defaultProvider: 'edge', providers: [{ id: 'edge', ready: true }] },
+                    llmAvailable: true,
+                });
+            }
+            if (path === '/marshal/voice/transcribe') {
+                sttIdx += 1;
+                return Response.json({ text: sttIdx === 1 ? '我让你查的是。' : 'Antigravity CLI', language: 'zh' });
+            }
+            if (path === '/marshal/voice/turn') {
+                mergedTurns.push(JSON.parse(init.body).text);
+                return new Response(new ReadableStream({
+                    start(ctrl) {
+                        ctrl.enqueue(encoder.encode('event: done\ndata: {"text":"臣明白了。"}\n\n'));
+                        ctrl.close();
+                    },
+                }), { headers: { 'content-type': 'text/event-stream' } });
+            }
+            return Response.json({ ok: true });
+        },
+        getUserMedia: async () => ({ getTracks: () => [{ enabled: true, stop() {} }], getAudioTracks: () => [{ enabled: true, stop() {} }] }),
+        AudioContext: class {
+            constructor() { this.sampleRate = 16000; this.destination = {}; }
+            createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+            createScriptProcessor() {
+                return { connect() {}, disconnect() {}, set onaudioprocess(fn) { captureCb = fn; }, get onaudioprocess() { return captureCb; } };
+            }
+            createGain() { return { gain: { value: 0 }, connect() {}, disconnect() {} }; }
+            resume() { return Promise.resolve(); }
+            close() { return Promise.resolve(); }
+        },
+    });
+    const emitPcm = (amp, n) => {
+        const f = new Float32Array(2048);
+        f.fill(amp);
+        for (let i = 0; i < n; i++) captureCb?.({ inputBuffer: { getChannelData: () => f } });
+    };
+    await contVoice.start(agent);
+    // First half: '我让你查的是。' -> pauses 768ms -> held for continuation without premature LLM turn!
+    emitPcm(0.06, 3);
+    emitPcm(0, 6);
+    for (let i = 0; i < 8; i++) await flush();
+    assert.equal(sttIdx, 1);
+    assert.equal(mergedTurns.length, 0, 'must NOT interrupt user mid-sentence on dangling fragment');
+    // User finishes speaking: 'Antigravity CLI' -> merged into one clean turn!
+    emitPcm(0.06, 3);
+    emitPcm(0, 6);
+    for (let i = 0; i < 10; i++) await flush();
+    assert.equal(sttIdx, 2);
+    assert.deepEqual(mergedTurns, ['我让你查的是 Antigravity CLI']);
+    contVoice.dispose();
+
+    // 4. Anti-head-clipping: 240ms lead-in buffer prepended to first utterance & sub-audible keepAlive oscillator lifecycle
+    const makeFakeAudioBuf = (len, sr = 24000, fillVal = 0.5) => {
+        const ch0 = new Float32Array(len);
+        ch0.fill(fillVal);
+        return { numberOfChannels: 1, length: len, sampleRate: sr, getChannelData: () => ch0 };
+    };
+    const fakeCtxFactory = { createBuffer: (_ch, total, sr) => makeFakeAudioBuf(total, sr, 0) };
+    const rawBuf = makeFakeAudioBuf(2400, 24000, 0.42);
+    const paddedBuf = host.mvPrependLeadInBuffer(fakeCtxFactory, rawBuf, 0.24);
+    assert.equal(paddedBuf.length, 2400 + Math.round(24000 * 0.24), 'prepends 240ms cushion frames');
+    assert.ok(Math.abs(paddedBuf.getChannelData(0)[0]) < 0.001, 'leading frames are sub-audible prime');
+    assert.ok(Math.abs(paddedBuf.getChannelData(0)[paddedBuf.length - 1] - 0.42) < 1e-6, 'speech samples preserved intact after lead-in');
+});
+
+test('MarshalAgentEmbeddedPane binds directly to real local DSH session and NativeBody preserves + attachment button', async () => {
+    const host = harness({
+        fetchOverride(url) {
+            if (url.pathname === '/marshal/agents/direct-open') {
+                return Response.json({
+                    ok: true,
+                    created: true,
+                    agent: { agentKey: 'squad/chancellor', name: '丞相', isPrimary: true },
+                    mainSession: { id: 'session-real-chancellor', sessionId: 'session-real-chancellor' },
+                    managedSessions: [],
+                    subSessions: [],
+                });
+            }
+        },
+    });
+
+    host.plugin.apply(host.ctx);
+    // 1. NativeBody CSS regression check: direct native mode injects no style tag hiding composer buttons;
+    //    bridge mode keeps :not([aria-haspopup="listbox"]) so DSH's + file/image picker stays visible.
+    const directBody = host.render('marshal.native.body', {
+        nativeSession: true,
+        sessionId: 'session-real-chancellor',
+        renderFactorySlot: (slot, props) => ({ type: 'div', props: { 'data-slot': slot, ...props } }),
+    });
+    assert.match(directBody.props.className, /marshal-native-conversation--direct/);
+    const directStyle = find(directBody, n => n.type === 'style');
+    assert.equal(directStyle, undefined, 'direct native session does not hide any composer menus or + attachment button');
+
+    const bridgeBody = host.render('marshal.native.body', {
+        nativeSession: false,
+        sessionId: 'marshal-view:remote-1',
+        renderFactorySlot: (slot, props) => ({ type: 'div', props: { 'data-slot': slot, ...props } }),
+    });
+    assert.match(bridgeBody.props.className, /marshal-native-conversation--bridge/);
+    const bridgeStyle = find(bridgeBody, n => n.type === 'style');
+    assert.ok(bridgeStyle, 'bridge mode scopes unsupported header controls');
+    assert.match(String(bridgeStyle.props.children), /:not\(\[aria-haspopup="listbox"\]\)/, 'never hides + attachment listbox button');
+
+    // 2. MarshalAgentEmbeddedPane retains real session-real-chancellor directly (not synthetic marshal-view:*) so fileUpload works
+    const retainedIds = [];
+    let openedCount = 0;
+    let releasedCount = 0;
+    let refreshedCount = 0;
+    const marshalContext = {
+        sessions: {
+            refresh() { refreshedCount += 1; return Promise.resolve(); },
+            binding() { return undefined; },
+            retainAgentScope(id) {
+                retainedIds.push(id);
+                return {
+                    sessionId: id,
+                    binding: {
+                        sessionId: id,
+                        session: {
+                            sessionId: id,
+                            open() { openedCount += 1; return Promise.resolve(); },
+                        },
+                    },
+                    release() { releasedCount += 1; },
+                };
+            },
+        },
+    };
+    let providerSession = null;
+    let slotProps = null;
+    const SessionProvider = ({ session, children }) => { providerSession = session; return children; };
+    const renderSlot = (name, props) => { slotProps = { name, props }; return { type: 'div', props: { 'data-rendered': name } }; };
+
+    const paneProps = {
+        agent: { squadId: 'squad', id: 'chancellor', agentKey: 'squad/chancellor', name: '丞相', isPrimary: true },
+        marshalContext,
+        SessionProvider,
+        renderSlot,
+    };
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+    for (let i = 0; i < 6; i++) await flush();
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+    for (let i = 0; i < 4; i++) await flush();
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+
+    assert.deepEqual(retainedIds, ['session-real-chancellor'], 'retains genuine DSH sessionId directly without synthetic marshal-view wrapper');
+    assert.equal(openedCount, 1, 'opens native DSH session event stream');
+    assert.equal(refreshedCount, 1, 'refreshes session catalog when newly created');
+    assert.equal(providerSession?.sessionId, 'session-real-chancellor');
+    assert.deepEqual(JSON.parse(JSON.stringify(slotProps)), { name: 'marshal.native.body', props: { canSend: true, reason: '', nativeSession: true } });
+
+    host.unmountReact();
+    assert.equal(releasedCount, 1, 'releases retained native session reference on unmount');
+});
+
+test('DSH 0.3.0-rc.2 MarshalAgentEmbeddedPane retains conversation facet for history projection and routed direct view exposes onOpenMemory', async () => {
+    const host = harness({
+        fetchOverride: async url => {
+            if (url.pathname === '/marshal/agents/direct-open') {
+                return Response.json({
+                    ok: true,
+                    agentKey: 'squad/chancellor',
+                    agent: { agentKey: 'squad/chancellor', teamId: 'squad', agentId: 'chancellor', name: '丞相', isPrimary: true },
+                    mainSession: { id: 'session-rc2-history', sessionId: 'session-rc2-history', running: false, status: 'idle', title: '丞相' },
+                    subSessions: [],
+                    managedSessions: [],
+                    created: false,
+                });
+            }
+            if (url.pathname === '/marshal/agents/sessions') {
+                return Response.json({
+                    ok: true,
+                    sessions: [
+                        { sessionId: 'session-rc2-history', teamId: 'squad', memberId: 'chancellor', agentName: '丞相', title: '昨日奏折', createdAt: 1000, updatedAt: 2000 },
+                    ],
+                });
+            }
+            if (url.pathname === '/dsh-agents/api/state' || url.pathname === '/marshal/agents/state') {
+                return new Response(JSON.stringify({ ok: false, code: 'unauthorized' }), { status: 401 });
+            }
+        },
+    });
+    host.plugin.apply(host.ctx);
+
+    const known = new Set();
+    const facetCounts = new Map();
+    let bootstrapReleases = 0;
+    let convReleases = 0;
+    const marshalContext = {
+        sessions: {
+            binding() { return undefined; },
+            retainAgentScope(id) {
+                known.add(id);
+                return {
+                    sessionId: id,
+                    binding: { sessionId: id, session: { sessionId: id, open: () => Promise.resolve() } },
+                    release() { bootstrapReleases += 1; },
+                };
+            },
+            retain(id, opts = {}) {
+                if (!known.has(id)) throw new Error('unknown session ' + id);
+                if (opts.facets?.conversation) facetCounts.set(id, (facetCounts.get(id) ?? 0) + 1);
+                return {
+                    sessionId: id,
+                    ready: Promise.resolve(),
+                    binding: { sessionId: id, session: { sessionId: id, open: () => Promise.resolve() } },
+                    release() {
+                        convReleases += 1;
+                        if (opts.facets?.conversation) facetCounts.set(id, (facetCounts.get(id) ?? 1) - 1);
+                    },
+                };
+            },
+        },
+    };
+
+    let providerSession = null;
+    const SessionProvider = ({ session, children }) => { providerSession = session; return children; };
+    const renderSlot = name => ({ type: 'div', props: { 'data-slot': name } });
+    const memoryClicks = [];
+    const paneProps = {
+        agent: { teamId: 'squad', agentId: 'chancellor', agentKey: 'squad/chancellor', name: '丞相', isPrimary: true },
+        marshalContext,
+        SessionProvider,
+        renderSlot,
+        onOpenMemory: id => memoryClicks.push(id),
+    };
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+    for (let i = 0; i < 6; i++) await flush();
+    host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+    for (let i = 0; i < 4; i++) await flush();
+    const tree = host.expand({ type: host.MarshalAgentEmbeddedPane, props: paneProps });
+
+    assert.equal(facetCounts.get('session-rc2-history'), 1, 'retains conversation facet so DSH 0.3.0-rc.2 BoundConversation renders history');
+    assert.equal(bootstrapReleases, 1, 'releases temporary retainAgentScope handle immediately after retain succeeds');
+    assert.equal(providerSession?.sessionId, 'session-rc2-history');
+    button(tree, '私有记忆').props.onClick();
+    assert.deepEqual(memoryClicks, ['chancellor'], 'passes member UUID to onOpenMemory even when agent comes from overview');
+
+    host.unmountReact();
+    assert.equal(convReleases, 1);
+    assert.equal(facetCounts.get('session-rc2-history'), 0);
 });

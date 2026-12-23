@@ -15,7 +15,8 @@ export const ControlsSchema = z.object({
 }).strict()
 export type SessionControls = z.infer<typeof ControlsSchema>
 export interface PromptAttachment { readonly path: string; readonly name: string; readonly mime: string }
-export interface PromptExtras { readonly options?: PromptOptions; readonly files?: readonly PromptAttachment[] }
+export interface PromptInlineImage { readonly mediaType: string; readonly data: string; readonly name?: string }
+export interface PromptExtras { readonly options?: PromptOptions; readonly files?: readonly PromptAttachment[]; readonly images?: readonly PromptInlineImage[] }
 
 /** Validate against the source runtime's catalog, never an invented model list. */
 export function validateOptions(controls: SessionControls, options?: PromptOptions): void {

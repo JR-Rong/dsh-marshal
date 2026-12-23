@@ -8,20 +8,8 @@
     // Each agent owns ~/.dsh-marshal/agents/<name>. Make it a Host Workspace and pin it on
     // the agent's squad before a run, so the agents plugin starts the session bound and
     // the composer never asks which Workspace to use. Best effort: failure keeps the picker.
-    async function mvEnsureAgentWorkspace(teamId, name, signal) {
-      if (!teamId || !name || signal?.aborted) return undefined;
-      try {
-        const result = await fetchJson('marshal/agents/agent-workspace', { name }, true, signal);
-        const workspaceId = result?.workspaceId;
-        if (!workspaceId) return undefined;
-        const state = await fetchJson('dsh-agents/api/state', undefined, false, signal);
-        const team = (state?.teams ?? []).find(row => row?.id === teamId);
-        if (!team || team.workspaceId === workspaceId) return team ? workspaceId : undefined;
-        const draft = { id: team.id, name: team.name, workspaceId };
-        for (const key of ['description', 'leadPreset', 'order']) if (team[key] !== undefined) draft[key] = team[key];
-        await fetchJson('dsh-agents/api/team', { team: draft }, false, signal);
-        return workspaceId;
-      } catch { return undefined; }
+    async function mvEnsureAgentWorkspace() {
+      return undefined;
     }
     // A host that installs the standalone @linxin666/dsh-agents plugin serves its
     // own /api/run, whose body refuses any field it does not read. Only the bundled
@@ -100,8 +88,6 @@
           }
           return false;
         };
-        // Pin the agent's own Workspace first, so a session created below starts bound.
-        if (!sessionId) await mvEnsureAgentWorkspace(agent.teamId, agent.name, signal);
         if (signal?.aborted) return;
         const resolved = sessionId ?? (onOpenAgentDirect ? await onOpenAgentDirect(agent, signal) :
           mvSessionId((await mvRead(mvAgentQuery('agent-direct-sessions', agent.agentKey), signal))?.mainSession));
