@@ -110,7 +110,12 @@ describe('hub /marshal/api/artifact round-trip', () => {
         send: (raw) => {
           const frame = decodeFrame(raw)
           if (frame.type === 'artifact.read') {
-            const chunk = readArtifactChunk({ path: frame.path, offset: frame.offset, maxBytes: frame.maxBytes, allowedRoots: [dir] })
+            const chunk = readArtifactChunk({
+              path: frame.path,
+              ...(frame.offset === undefined ? {} : { offset: frame.offset }),
+              ...(frame.maxBytes === undefined ? {} : { maxBytes: frame.maxBytes }),
+              allowedRoots: [dir],
+            })
             relay.settleArtifact(
               { v: 2, type: 'artifact.result', requestId: frame.requestId, ...chunk },
               { deviceId: 'mac', connectionId: 'c1', nodeEpoch: 'e1' },
