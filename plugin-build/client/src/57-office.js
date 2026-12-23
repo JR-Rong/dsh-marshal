@@ -167,7 +167,13 @@
         style: faces[p.key] ? { backgroundImage: 'url(' + faces[p.key] + ')' } : {} }, !faces[p.key] && p.name?.slice(0, 1));
       const state = p => h('span', { className: 'mv-office-state', 'data-mode': p.mode }, p.label);
       const seat = p => '工位 ' + String(p.seat).padStart(2, '0');
-      if (!team.length) return data.loading ? null : h('p', { className: 'mv-muted' }, '暂无可用智能体');
+      if (!team.length) return data.loading || data.error ? null : h(EmptyState, {
+        title: h('span', { style: { fontSize: 17 } }, '团队里还没有智能体'),
+        hint: '点击上方「新建智能体」添加第一位成员。',
+        action: refresh && h('span', { className: 'mv-line', style: { color: 'var(--dsw-alias-marshal-accent)' } },
+          h(MvIcon, { name: 'refresh' }), '刷新团队'),
+        onAction: refresh,
+      });
       return h('div', { className: 'mv-office' },
         h('div', { className: 'mv-office-grid' },
           h('div', { className: 'office-stage', ref: stage, 'aria-label': '三维办公室' },
