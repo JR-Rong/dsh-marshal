@@ -56,7 +56,7 @@ import { filterSessionsByCategory, initialWizardState, moveWizardStep, selectWiz
   EFFORT_META, buildEffortSheetOptions, formatThoughtSummary,
   WELCOME_STARTERS, type HistoryStatus, type SessionCategory, type WizardStep } from './lib/chat-ui.ts'
 
-import { TICKET_TEMPLATES, filterTickets, ticketFilter, ticketStageIndex, parseDiffPreview, reduceTicketNavigation,
+import { BOARD_STATUS_LABELS, TICKET_TEMPLATES, filterTickets, ticketFilter, ticketStageIndex, parseDiffPreview, reduceTicketNavigation,
   TicketWrites, ticketBackAction, ticketWriteBlocked, ticketWriteKey,
   type Ticket, type TicketRef, type TicketFilter, type TicketNavigation, type TicketWriteState } from './lib/tickets.ts'
 
@@ -2490,6 +2490,7 @@ function sessionsView(): Child[] {
     ? el('label', { class: 'host-picker' }, el('span', { text: subtitle }), tabIcon('down'), host)
     : subtitle
   if (showingOffice()) {
+    if (!office) window.scrollTo(0, 0)
     office ??= new Office({
       icon: tabIcon, menu: officeMenu, employee: inspectEmployee,
       list: () => { officeMode = false; render(); window.scrollTo(0, 0) },
@@ -3622,10 +3623,6 @@ const BOARD_RECEIPT_STATE = { queued: '等待回执', applied: '已应用', reje
 const BOARD_RECEIPT_REASON: Record<string, string> = {
   conflict: '看板修订冲突', unsupported: '电脑未启用该操作',
   unavailable: '电脑未返回有效修订', expired: '未在时限内收到回执',
-}
-const BOARD_STATUS_LABELS: Record<string, string> = {
-  todo: '待办', doing: '执行中', running: '执行中', review: '审查中', done: '已验收',
-  attention: '待确认', 'pending-confirmation': '待确认', '待确认': '待确认',
 }
 const TICKET_STAGES = ['设计拆分', '隔离编码', '交叉审查', '机主验收']
 const TICKET_FILTERS = { all: '全部', attention: '待确认', running: '执行中', done: '已验收' } as const

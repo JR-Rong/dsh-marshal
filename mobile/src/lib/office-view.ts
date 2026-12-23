@@ -1,7 +1,7 @@
 import { button, el, formatTime, toast, type Child } from './dom.ts'
 import { sessionTitle, type SessionRow } from './marshal.ts'
 import type { Employee } from './office-team.ts'
-import type { Ticket } from './tickets.ts'
+import { BOARD_STATUS_LABELS, type Ticket } from './tickets.ts'
 
 type Scene = ReturnType<typeof import('./office-scene.ts').mountOfficeScene>
 type Actions = {
@@ -43,9 +43,18 @@ export class Office {
   private focus = -1
   private failed = false
   team: Employee[] = []
-  constructor(private actions: Actions) {}
+  private readonly appearance = matchMedia('(prefers-color-scheme: dark)')
+  private readonly onAppearanceChange = () => this.showFloor()
+  constructor(private actions: Actions) {
+    this.appearance.addEventListener('change', this.onAppearanceChange)
+  }
 
   dispose() {
+    this.appearance.removeEventListener('change', this.onAppearanceChange)
+    this.clearScene()
+  }
+
+  private clearScene() {
     this.generation++
     this.signature = ''
     this.scene?.dispose()
@@ -60,7 +69,7 @@ export class Office {
     const dark = getComputedStyle(document.documentElement).colorScheme === 'dark'
     const signature = JSON.stringify([this.floor, floors, dark, members.map(p => [p.key, p.member.name, p.mode, p.label])])
     if (signature === this.signature) return
-    this.dispose()
+    this.clearScene()
     this.signature = signature
     stage.replaceChildren()
     stage.hidden = !members.length
@@ -69,7 +78,7 @@ export class Office {
     const failed = () => {
       if (generation !== this.generation) return
       this.failed = true
-      this.dispose()
+      this.clearScene()
       stage.classList.add('no-3d')
       stage.replaceChildren(el('p', { text: '三维场景暂不可用，可从团队名单打开会话。' }))
     }
@@ -86,7 +95,8 @@ export class Office {
     const patrol = button('巡查', () => this.scene?.patrol(), { class: 'office-patrol', 'aria-pressed': false })
     const badge = button('', () => this.actions.employee(members[this.focus].key), { class: 'office-focus', hidden: true })
     const controls = el('div', { class: 'office-controls' }, floors > 1 ? button((this.floor + 1) + ' / ' + floors + ' 层',
-      () => { this.floor = (this.floor + 1) % floors; this.focus = -1; this.showFloor() }, { 'aria-label': '切换楼层' }) : null, overview, patrol)
+      () => { this.floor = (this.floor + 1) % floors; this.focus = -1; this.showFloor() }, { 'aria-label': '切换楼层' }) : null,
+      el('div', { class: 'office-camera', role: 'group', 'aria-label': '视角' }, overview, patrol))
     const change = (focus: number) => {
       this.focus = focus
       patrol.setAttribute('aria-pressed', String(focus >= 0))
@@ -121,22 +131,26 @@ export class Office {
     const working = team.filter(p => p.mode === 'work').length
     const waiting = team.filter(p => p.mode === 'wait').length
     const title = el('header', { class: 'office-header' },
-      el('button', { class: 'office-list-toggle', 'aria-label': '智能体列表', onClick: a.list }, a.icon('list')),
-      el('div', { class: 'office-title' }, team.length ? avatar(team[0]) : a.icon('agents'),
-        el('div', {}, el('h1', { text: 'Agent 总部' }), el('div', { class: 'office-scope' }, scope))),
-      el('button', { class: 'office-menu', 'aria-label': '更多操作', onClick: a.menu }, a.icon('more')))
+      el('div', { class: 'office-title' }, el('h1', { text: 'Agent 总部' }), el('div', { class: 'office-scope' }, scope)),
+      el('div', { class: 'office-tools' },
+        el('button', { class: 'office-list-toggle', 'aria-label': '智能体列表', onClick: a.list }, a.icon('list')),
+        el('button', { class: 'office-menu', 'aria-label': '更多操作', onClick: a.menu }, a.icon('more'))))
     const roster = el('section', { class: 'office-section' },
-      el('header', {}, el('h2', { text: '我的团队' }), el('span', { text: team.length + ' 名成员' }),
-        el('b', { text: working + ' 工作中' + (waiting ? ' · ' + waiting + ' 待处理' : '') })),
-      ...team.map(person => el('button', { type: 'button', class: 'office-person', 'aria-haspopup': 'dialog',
-        onClick: () => a.employee(person.key) }, avatar(person),
-        el('span', { class: 'office-desc' }, el('strong', { text: person.member.name }),
-          el('small', { text: [seatLabel(person), person.member.model?.split('/').pop() || person.host].join(' · ') })),
-        status(person), a.icon('down'))))
+      el('header', {}, el('h2', { text: '我的团队' }), el('span', { text: team.length + ' 人' }),
+        el('b', { class: 'office-count' },
+          el('span', { 'data-mode': working ? 'work' : 'idle', text: working + ' 工作中' }),
+          waiting ? el('span', { 'data-mode': 'wait', text: waiting + ' 待处理' }) : null)),
+      el('div', { class: 'office-rows' }, ...team.map(person =>
+        el('button', { type: 'button', class: 'office-person', 'aria-haspopup': 'dialog',
+          onClick: () => a.employee(person.key) }, avatar(person),
+          el('span', { class: 'office-desc' }, el('strong', { text: person.member.name }),
+            el('small', { text: [seatLabel(person), person.member.model?.split('/').pop() || person.host].join(' · ') })),
+          status(person), a.icon('down')))))
     const records = el('section', { class: 'office-section' },
       el('header', {}, el('h2', { text: '派活记录' }), button('全部工单', a.board)),
-      ...tickets.slice(0, 5).map(item => el('button', { class: 'office-ticket', onClick: () => a.ticket(item) },
-        el('span', { text: item.title }), el('small', { text: item.status }))))
+      el('div', { class: 'office-rows' }, ...tickets.slice(0, 5).map(item =>
+        el('button', { class: 'office-ticket', onClick: () => a.ticket(item) },
+          el('span', { text: item.title }), el('small', { text: BOARD_STATUS_LABELS[item.status] ?? item.status })))))
     return [title, this.surface, team.length ? roster : el('p', { class: 'office-empty', role: 'status',
       text: message || '等待主机同步智能体…' }), tickets.length ? records : null]
   }
@@ -151,7 +165,7 @@ export function employeeSheet(person: Employee, close: () => void, memory: () =>
   const selected = el('select', { 'aria-label': '派活会话' },
     el('option', { value: '', text: '专属对话' }),
     ...person.sessions.map((s, i) => el('option', { value: String(i + 1), text: sessionTitle(s) })))
-  const input = el('textarea', { placeholder: '直接给它派活…', 'aria-label': '任务内容', rows: 3 })
+  const input = el('textarea', { placeholder: '输入任务内容…', 'aria-label': '任务内容', rows: 3 })
   const choose = () => person.sessions[Number(selected.value) - 1]
   const dispatch = button('派活', () => {
     if (!input.value.trim()) { input.focus(); return }

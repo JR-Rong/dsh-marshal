@@ -3,13 +3,13 @@
 :root[data-theme="system"],
 :root[data-theme="white"] {
   color-scheme: light;
-  --bg: #F2F2F7;
+  --bg: #F2F4F8;
   --surface: #FFFFFF;
-  --surface-2: #F4F4F6;
-  --user-bubble: #0869DD;
+  --surface-2: #F1F3F7;
+  --user-bubble: #0664D0;
   --accent: #0064D9;
-  --text: #131318;
-  --secondary: #62626B;
+  --text: #171B22;
+  --secondary: #565E6D;
 }
 
 :root {
@@ -75,18 +75,18 @@
   --secondary: #5B4B7A;
 }
 
-/* Keep explicit OLED and system-dark on the same palette without overriding other themes. */
+/* Explicit and automatic dark mode share the same semantic colors. */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #000000;
-  --surface: #1C1C1E;
-  --surface-2: #2C2C2E;
-  --user-bubble: #0869DD;
-  --accent: #63B0FF;
+  --bg: #101216;
+  --surface: #1C1F25;
+  --surface-2: #292D35;
+  --user-bubble: #0664D0;
+  --accent: #70B4FF;
   --text: #F5F5F7;
-  --secondary: #AEAEB2;
+  --secondary: #B7BFCC;
   --separator: rgba(84, 84, 88, .6);
-  --action: #0869DD;
+  --action: #0064D9;
   --on-accent: #FFF;
   --green: #30D158;
   --orange: #FF9F0A;
@@ -104,15 +104,15 @@
   :root:not([data-theme]),
   :root[data-theme="system"] {
     color-scheme: dark;
-    --bg: #000000;
-    --surface: #1C1C1E;
-    --surface-2: #2C2C2E;
-    --user-bubble: #0869DD;
-    --accent: #63B0FF;
+    --bg: #101216;
+    --surface: #1C1F25;
+    --surface-2: #292D35;
+    --user-bubble: #0664D0;
+    --accent: #70B4FF;
     --text: #F5F5F7;
-    --secondary: #AEAEB2;
+    --secondary: #B7BFCC;
     --separator: rgba(84, 84, 88, .6);
-    --action: #0869DD;
+    --action: #0064D9;
     --on-accent: #FFF;
     --green: #30D158;
     --orange: #FF9F0A;
@@ -1322,7 +1322,7 @@ dialog.artifact-viewer::backdrop { background: rgba(0, 0, 0, .55); }
   * { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
 
-.tabbar { background: color-mix(in srgb, var(--surface) 87%, transparent); }
+.tabbar { background: color-mix(in srgb, var(--surface) 95%, transparent); }
 .topbar { background: var(--glass); }
 .topbar, .tabbar {
   backdrop-filter: blur(24px) saturate(180%);

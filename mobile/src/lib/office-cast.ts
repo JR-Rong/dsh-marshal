@@ -3,10 +3,10 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 
 type Pose = 'work' | 'idle' | 'walk' | 'away' | 'wave' | 'wait'
 const uniforms = [
-  '#263856', '#3261cb', '#dc4c61', '#8450bb', '#197966', '#165b97',
-  '#db6028', '#148eaa', '#cc508f', '#854538', '#55853e', '#5c55ae',
+  '#344561', '#4c7cbd', '#d56f70', '#8d72ad', '#428778', '#386d91',
+  '#d77940', '#3795a6', '#c37092', '#895847', '#689054', '#666eb1',
 ]
-const lemon = '#ffda41', orange = '#ff8829', ink = '#282032', cream = '#fff9e8'
+const lemon = '#ffdd68', orange = '#ff9951', ink = '#242737', cream = '#fffcf4'
 const sides = [-1, 1]
 
 export function uniformColor(style: number): string {
@@ -44,7 +44,7 @@ class Assembly {
 function headwear(face: Assembly, look: number, coat: string) {
   switch (look) {
     case 0: // A little swept crest
-      face.oval('#ffb61e', -.06, .37, .04, .07, .135, .073, .77)
+      face.oval('#fabe47', -.06, .37, .04, .07, .135, .073, .77)
       face.oval(lemon, .058, .37, .08, .063, .115, .07, -.53)
       return
     case 1: // Over-ear headphones
@@ -52,7 +52,7 @@ function headwear(face: Assembly, look: number, coat: string) {
       for (const side of sides) {
         face.oval(ink, side * .397, -.025, 0, .082, .168, .157)
         face.oval(coat, side * .451, -.025, 0, .068, .144, .139)
-        face.oval('#7de2ed', side * .506, -.025, 0, .017, .066, .06)
+        face.oval('#c0e5ed', side * .506, -.025, 0, .017, .066, .06)
       }
       return
     case 2: // Knitted pompom hat
@@ -61,9 +61,9 @@ function headwear(face: Assembly, look: number, coat: string) {
       face.oval(cream, 0, .474, -.05, .098, .097, .098)
       return
     case 3: // Beret
-      face.oval('#4d326f', 0, .212, -.012, .389, .1, .386, 0, 16)
+      face.oval('#5f4e7d', 0, .212, -.012, .389, .1, .386, 0, 16)
       face.oval(coat, -.048, .286, -.04, .433, .156, .404, .23, 16)
-      face.oval('#4d326f', -.065, .434, -.03, .037, .055, .035, .25)
+      face.oval('#5f4e7d', -.065, .434, -.03, .037, .055, .035, .25)
       return
     case 4: // Round spectacles and a pencil behind one ear
       for (const side of sides) {
@@ -82,14 +82,14 @@ function headwear(face: Assembly, look: number, coat: string) {
       return
     case 6: // Hard hat
       face.oval(coat, 0, .211, -.025, .412, .255, .41, 0, 16)
-      face.oval('#ff9331', 0, .176, .025, .461, .046, .485, 0, 16)
-      face.oval('#ff9331', 0, .265, -.02, .08, .235, .39)
+      face.oval('#ffad5d', 0, .176, .025, .461, .046, .485, 0, 16)
+      face.oval('#ffad5d', 0, .265, -.02, .08, .235, .39)
       return
     case 7: // Aviator goggles
       face.oval(coat, 0, .19, -.01, .416, .065, .409, 0, 16)
       for (const side of sides) {
         face.oval('#244566', side * .15, .225, .302, .14, .13, .08)
-        face.oval('#60e5ee', side * .15, .232, .33, .111, .097, .067)
+        face.oval('#8ed6e4', side * .15, .232, .33, .111, .097, .067)
         face.oval(cream, side * .15 - .03, .264, .392, .022, .033, .01, -.45)
       }
       return
@@ -104,7 +104,7 @@ function headwear(face: Assembly, look: number, coat: string) {
       return
     case 10: // Sprout
       face.oval('#2e7543', 0, .407, 0, .022, .096, .022)
-      for (const side of sides) face.oval(side < 0 ? coat : '#8ec84b', side * .104, .467, 0, .144, .056, .091, side * .43)
+      for (const side of sides) face.oval(side < 0 ? coat : '#94c074', side * .104, .467, 0, .144, .056, .091, side * .43)
       return
     case 11: // Radar headset
       for (const side of sides) {
@@ -125,8 +125,8 @@ export function createWorker(style: number) {
   torso.oval(lemon, 0, -.078, -.284, .117, .086, .15)
   if (look === 0) {
     torso.oval(cream, 0, .093, .266, .127, .195, .069)
-    torso.oval('#c02a3d', 0, .049, .331, .046, .121, .022)
-    torso.oval('#e14a49', 0, .165, .312, .05, .046, .041)
+    torso.oval('#bd4855', 0, .049, .331, .046, .121, .022)
+    torso.oval('#e2706f', 0, .165, .312, .05, .046, .041)
   } else {
     torso.oval(cream, 0, .182, 0, .306, .093, .287, 0, 14)
     torso.oval(cream, .131, .035, .29, .048, .047, .017)
@@ -136,12 +136,12 @@ export function createWorker(style: number) {
 
   const face = new Assembly(), gaze = new Assembly()
   face.oval(lemon, 0, 0, 0, .417, .373, .407, 0, 20)
-  face.oval('#e66223', 0, -.106, .406, .115, .048, .104)
+  face.oval('#d66638', 0, -.106, .406, .115, .048, .104)
   face.oval(orange, 0, -.067, .414, .142, .056, .126, 0, 14)
   for (const s of sides) {
-    face.oval('#ff9b54', s * .264, -.069, .299, .061, .032, .023)
-    gaze.oval(ink, s * .157, 0, .369, .047, .061, .044)
-    gaze.oval('#ffffff', s * .157 - .013, .019, .409, .015, .017, .011)
+    face.oval('#ff9f77', s * .264, -.069, .299, .061, .032, .023)
+    gaze.oval(ink, s * .157, 0, .369, .052, .065, .044)
+    gaze.oval('#ffffff', s * .157 - .013, .019, .409, .017, .02, .011)
   }
   headwear(face, look, coat)
   const head = face.mesh(material), eyes = gaze.mesh(material)

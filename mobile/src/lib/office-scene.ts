@@ -4,6 +4,7 @@ import {
 } from 'three'
 import { createWorker, uniformColor } from './office-cast.ts'
 import { createDesk, createOfficeSpace } from './office-space.ts'
+import { placeNameplates, type Nameplate } from './office-labels.ts'
 import type { Employee } from './office-team.ts'
 
 type Actor = { person: Employee; pin: HTMLElement }
@@ -14,7 +15,7 @@ const lerp = (a: number, b: number, dt: number) => a + (b - a) * (1 - Math.exp(-
 /** One context per visible office. Portraits use the same models, light and renderer. */
 export function mountOfficeScene(
   stage: HTMLElement, actors: Actor[], dark: boolean, portrait: (index: number, url: string, color: string) => void,
-  cameraChanged: (focus: number) => void, fallback: () => void,
+  cameraChanged: (focus: number) => void, fallback: () => void, columns = 3,
 ) {
   const renderer = new WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power' })
   const canvas = renderer.domElement
@@ -24,9 +25,11 @@ export function mountOfficeScene(
   const sun = new DirectionalLight(0xfff0df, 1.62)
   sun.position.set(5, 10, 6)
   scene.add(new HemisphereLight(0xfffbf5, 0xe8d6c5, 2.05), sun)
-  const rows = Math.ceil(actors.length / 3)
+  const pitch = 3.3
+  const roomWidth = 13 + (columns - 3) * pitch
+  const rows = Math.ceil(actors.length / columns)
   const last = (rows - 1) * 3.4
-  const space = createOfficeSpace(rows, dark)
+  const space = createOfficeSpace(rows, dark, roomWidth)
   const wall = space.getObjectByName('backdrop')
   const desks = [createDesk(false, dark), createDesk(true, dark)]
   const shadow = new Mesh(new CircleGeometry(.49, 18).rotateX(-Math.PI / 2),
@@ -46,13 +49,16 @@ export function mountOfficeScene(
     }
     portrait(i, portraits.get(style)!, uniformColor(style))
     const desk = desks[Number(person.mode === 'work')].clone()
-    const count = Math.min(3, actors.length - Math.floor(i / 3) * 3)
-    const x = (i % 3 - (count - 1) / 2) * 3.3
-    const z = Math.floor(i / 3) * 3.4
+    const row = Math.floor(i / columns)
+    const count = Math.min(columns, actors.length - row * columns)
+    const x = (i % columns - (count - 1) / 2) * pitch
+    const z = row * 3.4
     desk.position.set(x, 0, z)
     const shade = shadow.clone()
     cast.add(desk, shade, worker.root)
-    return { ...worker, pin, person, x, z, shade, phase: (i * 2.4) % (Math.PI * 2) }
+    const label = pin.querySelector('span')!
+    const plate = { x: 0, y: 0, width: 0, height: 0, anchorX: 0, anchorY: 0 }
+    return { ...worker, pin, label, plate, person, x, z, shade, phase: (i * 2.4) % (Math.PI * 2) }
   })
   scene.add(space, cast)
   if (dark) {
@@ -64,7 +70,7 @@ export function mountOfficeScene(
   stage.prepend(canvas)
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
   let width = 1, height = 1, w = 0, aimX = 0, aimZ = last / 2, aimY = .7
-  let yaw = .095, targetYaw = yaw, elevation = .83
+  let yaw = .065, targetYaw = yaw, elevation = .83
   let focus = -1, deadline = 0, time = 0
   let raf = 0, lastFrame = 0, visible = true, disposed = false
   const point = new Vector3()
@@ -77,12 +83,30 @@ export function mountOfficeScene(
       renderer.setSize(width, height, false)
     }
   }
-  const resize = new ResizeObserver(syncSize)
+  // Measure on resize (including font changes), never force DOM layout per frame.
+  const controls = stage.querySelector<HTMLElement>('.office-controls')
+  const toolbar = { left: 0, bottom: 0 }
+  const plates: Nameplate[] = []
+  const resize = new ResizeObserver(entries => {
+    syncSize()
+    if (controls) {
+      toolbar.left = controls.offsetLeft
+      toolbar.bottom = controls.offsetTop + controls.offsetHeight
+    }
+    for (const entry of entries) {
+      const worker = workers.find(w => w.label === entry.target)
+      if (!worker) continue
+      worker.plate.width = worker.label.offsetWidth
+      worker.plate.height = worker.label.offsetHeight
+    }
+  })
   resize.observe(stage)
+  if (controls) resize.observe(controls)
+  for (const { label } of workers) resize.observe(label)
   function moveTo(index: number) {
     focus = index < 0 ? -1 : index % workers.length
     deadline = time + 5
-    targetYaw = Math.round(yaw / (2 * Math.PI)) * 2 * Math.PI + (focus < 0 ? .095 : -.32)
+    targetYaw = Math.round(yaw / (2 * Math.PI)) * 2 * Math.PI + (focus < 0 ? .065 : -.32)
     cameraChanged(focus)
   }
 
@@ -101,7 +125,7 @@ export function mountOfficeScene(
       const idle = person.mode === 'idle'
       const cycle = (t + phase * 3.6) % 20
       const walking = idle && !reduced.matches && cycle < 4
-      const walk = walking ? .65 * (1 - Math.cos(cycle * Math.PI / 2)) : 0
+      const walk = walking ? .33 * (1 - Math.cos(cycle * Math.PI / 2)) : 0
       const yaw = walking ? Math.PI * clamp(Math.min(cycle, 2.28 - cycle) * 3.5, 0, 1)
         : person.mode === 'work' ? -.18 : Math.sin(t * .8 + phase) * .31
       root.rotation.y = yaw
@@ -114,12 +138,14 @@ export function mountOfficeScene(
     const angle = targetYaw + (target && !reduced.matches ? (time - deadline + 5) * .12 : 0)
     yaw = lerp(yaw, angle, blend)
     elevation = lerp(elevation, target ? .38 : .83, blend)
-    aimX = lerp(aimX, target?.x ?? 0, blend)
-    aimZ = lerp(aimZ, target?.z ?? last / 2 + .15, blend)
+    aimX = lerp(aimX, target?.x ?? .25, blend)
+    aimZ = lerp(aimZ, target?.z ?? last / 2 - .17, blend)
     aimY = lerp(aimY, target ? .93 : .62, blend)
     const aspect = width / height
     const side = Math.abs(Math.sin(yaw)), front = Math.abs(Math.cos(yaw))
-    const span = Math.max(12.35 + last * side, (last * front + 12 * side + 8.6) * .74 * aspect + 2.35 * aspect)
+    // Include the top of the window wall and the front edge of the floor.
+    const horizontal = columns === 3 ? 12.35 + last * side : roomWidth * front + (last + 9.9) * side + 1.2
+    const span = Math.max(horizontal, (((last + 9.9) * front + roomWidth * side) * .74 + 3.15) * aspect)
     w = lerp(w, target ? 5.25 : span, blend)
     camera.left = -w / 2
     camera.right = w / 2
@@ -131,17 +157,32 @@ export function mountOfficeScene(
     camera.updateProjectionMatrix()
     if (wall) wall.visible = Math.cos(yaw) > .045
     renderer.render(scene, camera)
-    for (const [i, { root, pin }] of workers.entries()) {
+    plates.length = 0
+    for (const [i, { root, pin, plate, label }] of workers.entries()) {
       point.copy(root.position)
       point.y = 1.12
       point.project(camera)
-      const x = (point.x + 1) * width / 2, y = (1 - point.y) * height / 2
+      const x = Math.round((point.x + 1) * width / 2), y = Math.round((1 - point.y) * height / 2)
       const hide = x < 5 || x > width - 5 || y < 31 || y > height - 5 || (focus >= 0 && focus !== i)
       pin.hidden = hide
       if (hide) continue
-      pin.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0) translate(-50%,-50%)`
+      pin.style.transform = `translate3d(${x}px,${y}px,0) translate(-50%,-50%)`
       pin.style.zIndex = String(100 - Math.round(point.z * 90))
       pin.classList.toggle('visiting', i === focus)
+      if (focus >= 0) { label.style.translate = ''; continue }
+      plate.x = plate.anchorX = x
+      // Large canvases need more room for hats above the projected centre.
+      plate.anchorY = y - 12 - plate.height / 2
+      plate.y = plate.anchorY - clamp(width / w * .48 - 10, 0, 32)
+      plates.push(plate)
+    }
+    if (focus >= 0) return
+    placeNameplates(plates, width, toolbar)
+    for (const { pin, label, plate } of workers) {
+      if (pin.hidden) continue
+      const dx = Math.round(plate.x - plate.anchorX)
+      const dy = Math.round(plate.y - plate.anchorY)
+      label.style.translate = dx || dy ? dx + 'px ' + dy + 'px' : ''
     }
   }
 

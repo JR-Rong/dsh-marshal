@@ -12,7 +12,7 @@ export function inNativeShell(): boolean {
 }
 
 /**
- * 状态栏跟随应用外观：浅色模式深色文字 + 浅灰底，深色模式浅色文字 + 纯黑底。
+ * 状态栏颜色和应用主题保持一致。
  * Android 15+ 强制 edge-to-edge，背景色由系统忽略；文字样式仍然生效。
  */
 let overlayConfigured = false
@@ -26,7 +26,8 @@ async function applyStatusBar(): Promise<void> {
     await StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined)
   }
   if (Capacitor.getPlatform() === 'android') {
-    await StatusBar.setBackgroundColor({ color: dark ? '#000000' : '#F2F2F7' }).catch(() => undefined)
+    const color = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()
+    await StatusBar.setBackgroundColor({ color }).catch(() => undefined)
   }
   await StatusBar.setStyle({ style: dark ? Style.Dark : Style.Light }).catch(() => undefined)
 }

@@ -29,7 +29,7 @@ const current = checking ? await readFile(index).catch(error => {
 // DSH supplies React but no third-party module loader. Keep Three and its
 // example helpers inside the plugin, and initialise them only on first use.
 async function officeEngine() {
-  const modules = ['office-scene', 'office-space', 'office-cast'].map(name => new URL(`src/lib/${name}.ts`, mobile))
+  const modules = ['office-scene', 'office-space', 'office-cast', 'office-labels'].map(name => new URL(`src/lib/${name}.ts`, mobile))
   const vite = new URL('node_modules/vite/package.json', mobile)
   const license = new URL('node_modules/three/LICENSE', mobile)
   let code

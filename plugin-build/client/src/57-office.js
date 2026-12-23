@@ -43,6 +43,12 @@
       if (!receipt?.ok || receipt.status !== 'accepted') throw Error('未收到派活回执。');
     }
 
+    function mvOfficeColumns(width, height, people) {
+      if (people >= 9 && width >= 880 && width >= height * 1.4) return 5;
+      if (people >= 7 && width >= 600 && width >= height) return 4;
+      return 3;
+    }
+
     function MvOffice({ data, sessions, onDirect, onMemory, refresh }) {
       const list = sessions?.list;
       const [snapshot, setSnapshot] = React.useState(() => list?.getSnapshot?.());
@@ -62,6 +68,7 @@
       const [notice, setNotice] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const stage = React.useRef(null);
+      const details = React.useRef(null);
       const scene = React.useRef(null);
       const pending = React.useRef(null);
       const floors = Math.ceil(team.length / 12);
@@ -70,25 +77,64 @@
       const signature = JSON.stringify(members.map(row => [row.key, row.mode, row.seat]));
       const active = team.find(row => row.key === selected);
       const visiting = members[focus];
+      const working = team.filter(p => p.mode === 'work').length;
       const counts = active && data.directory?.counts?.[active.key];
       const draft = drafts[selected] || '';
       React.useEffect(() => () => pending.current?.abort(), []);
+      React.useLayoutEffect(() => {
+        // When stacked, reveal the inspector without focusing the editor or moving the wide layout.
+        const panel = details.current;
+        if (panel && stage.current && panel.getBoundingClientRect().top >= stage.current.getBoundingClientRect().bottom) {
+          panel.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        }
+      }, [selected]);
       React.useEffect(() => {
         if (!stage.current || !members.length) return;
         const root = stage.current;
         const pins = [...root.querySelectorAll('.office-pin')];
         const actors = members.map((person, i) => ({ person, pin: pins[i] }));
-        const looks = {};
-        const dark = getComputedStyle(root).colorScheme === 'dark';
-        try {
-          setFocus(-1);
-          setFailed(false);
-          scene.current = mvOfficeEngine().mountOfficeScene(root, actors, dark, (i, url) => {
-            looks[members[i].key] = url;
-          }, setFocus, () => setFailed(true));
-          setFaces(previous => ({ ...previous, ...looks }));
-        } catch { setFailed(true); }
-        return () => { scene.current?.dispose(); scene.current = null; };
+        // The host can switch appearance independently of the OS while this tab stays mounted.
+        let dark, columns;
+        let visitingIndex = -1;
+        const changeFocus = index => { visitingIndex = index; setFocus(index); };
+        const syncAppearance = () => {
+          const next = getComputedStyle(root).colorScheme === 'dark';
+          const across = mvOfficeColumns(root.clientWidth, root.clientHeight, members.length);
+          if (dark === next && columns === across) return;
+          columns = across;
+          dark = next;
+          scene.current?.dispose();
+          scene.current = null;
+          const looks = {};
+          try {
+            setFailed(false);
+            scene.current = mvOfficeEngine().mountOfficeScene(root, actors, dark, (i, url) => {
+              looks[members[i].key] = url;
+            }, changeFocus, () => setFailed(true), columns);
+            const previous = visitingIndex;
+            for (let i = 0; i <= previous; i++) scene.current.patrol();
+            setFaces(previous => ({ ...previous, ...looks }));
+          } catch { setFailed(true); }
+        };
+        setFocus(-1);
+        syncAppearance();
+        const media = window.matchMedia('(prefers-color-scheme: dark)');
+        media.addEventListener('change', syncAppearance);
+        const size = new ResizeObserver(syncAppearance);
+        size.observe(root);
+        const observer = new MutationObserver(syncAppearance);
+        for (let el = root.parentElement; el; el = el.parentElement) {
+          observer.observe(el, { attributes: true, attributeFilter: [
+            'class', 'style', 'data-theme', 'data-ds-dark-theme', 'data-ds-light-theme', 'data-ds-theme-source',
+          ] });
+        }
+        return () => {
+          media.removeEventListener('change', syncAppearance);
+          observer.disconnect();
+          size.disconnect();
+          scene.current?.dispose();
+          scene.current = null;
+        };
       }, [signature]);
       const choose = key => {
         if (pending.current) return;
@@ -122,26 +168,29 @@
           h('div', { className: 'office-stage', ref: stage, 'aria-label': '三维办公室' },
             failed && h('p', { role: 'status' }, '三维场景暂不可用，请从团队名单打开会话。'),
             ...members.map(p => h('button', { key: p.key, type: 'button', className: 'office-pin', hidden: true,
-              'aria-label': seat(p) + ' ' + p.name + ' ' + p.label, 'data-mode': p.mode, onClick: () => choose(p.key) },
+              'aria-label': seat(p) + ' ' + p.name + ' ' + p.label, 'aria-pressed': selected === p.key,
+              title: p.name, 'data-mode': p.mode, onClick: () => choose(p.key) },
               h('span', null, p.name))),
-            !failed && h('div', { className: 'office-controls' },
-              floors > 1 && h('button', { type: 'button', onClick: () => setFloor((current + 1) % floors) }, (current + 1) + ' / ' + floors + ' 层'),
+            !failed && h('div', { className: 'office-controls', role: 'group', 'aria-label': '办公室视角' },
+              floors > 1 && h('button', { type: 'button', 'aria-label': '切换楼层', onClick: () => setFloor((current + 1) % floors) }, (current + 1) + ' / ' + floors + ' 层'),
               h('button', { type: 'button', className: 'office-overview', 'aria-pressed': focus < 0, onClick: () => scene.current?.overview() }, '全景'),
               h('button', { type: 'button', className: 'office-patrol', 'aria-pressed': focus >= 0, onClick: () => scene.current?.patrol() }, '巡查')),
             visiting && h('button', { type: 'button', className: 'mv-office-focus', onClick: () => choose(visiting.key) },
-              face(visiting), visiting.name, state(visiting))),
+              face(visiting), h('strong', null, visiting.name), state(visiting))),
           h('aside', { className: 'mv-office-directory' },
-            h('header', null, h('strong', null, '我的团队'), team.length + ' 名成员',
-              h('b', null, team.filter(p => p.mode === 'work').length + ' 工作中')),
-            active && h('section', { className: 'mv-office-details', 'aria-label': active.name },
-              h('div', { className: 'mv-line' }, face(active), h('strong', null, active.name), state(active),
-                h('button', { type: 'button', 'aria-label': '关闭员工面板', onClick: () => choose(''), disabled: busy }, '×')),
-              h('small', null, [seat(active), active.agent.teamName, active.agent.model?.split('/').pop()].filter(Boolean).join(' · ')),
+            h('header', null, h('strong', null, '我的团队'), h('span', null, team.length + ' 名成员'),
+              h('b', { 'data-mode': working ? 'work' : undefined }, working + ' 工作中')),
+            active && h('section', { className: 'mv-office-details', ref: details, 'aria-label': active.name },
+              h('div', { className: 'mv-line' }, face(active),
+                h('div', { className: 'mv-office-name' },
+                  h('div', { className: 'mv-actions' }, h('strong', null, active.name), state(active)),
+                  h('small', null, [seat(active), active.agent.teamName, active.agent.model?.split('/').pop()].filter(Boolean).join(' · '))),
+                h('button', { type: 'button', 'aria-label': '关闭员工面板', onClick: () => choose(''), disabled: busy }, h(MvIcon, { name: 'close' }))),
               active.agent.brief && h('p', null, active.agent.brief),
-              counts && h('p', null, '已完成 ' + counts.done + ' / ' + counts.total + ' 项任务'),
-              h('textarea', { rows: 3, value: draft, 'aria-label': '任务内容', disabled: busy, placeholder: '直接给它派活…',
+              counts && h('small', null, '已完成 ' + counts.done + ' / ' + counts.total + ' 项任务'),
+              h('textarea', { rows: 3, value: draft, 'aria-label': '任务内容', disabled: busy, placeholder: '输入任务内容…',
                 onChange: e => setDrafts({ ...drafts, [active.key]: e.target.value }) }),
-              h('div', { className: 'mv-actions' },
+              h('div', { className: 'mv-actions mv-office-actions' },
                 h('button', { className: 'office-chat', type: 'button', disabled: busy || !onDirect,
                   onClick: async () => {
                     const message = await onDirect(active.agent);

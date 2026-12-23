@@ -17,6 +17,11 @@ export interface Ticket extends TicketRef {
   roomId?: string
 }
 
+export const BOARD_STATUS_LABELS: Record<string, string> = {
+  todo: '待办', doing: '执行中', running: '执行中', review: '审查中', done: '已验收',
+  attention: '待确认', 'pending-confirmation': '待确认', '待确认': '待确认',
+}
+
 const statusKey = (status: string) => status.trim().toLowerCase()
 export function ticketFilter(status: string): Exclude<TicketFilter, 'all'> | undefined {
   switch (statusKey(status)) {

@@ -66,3 +66,12 @@ test('resident running markers never override the live session snapshot', () => 
     assert.equal(team[1].mode, 'work');
     assert.equal(team[2].mode, 'away');
 });
+
+test('the office only expands to more columns when the team and viewport can use them', () => {
+    const { mvOfficeColumns } = office();
+    assert.equal(mvOfficeColumns(390, 460, 10), 3);
+    assert.equal(mvOfficeColumns(760, 620, 10), 4);
+    assert.equal(mvOfficeColumns(1600, 930, 10), 5);
+    assert.equal(mvOfficeColumns(1600, 930, 4), 3);
+    assert.equal(mvOfficeColumns(680, 830, 12), 3);
+});

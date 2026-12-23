@@ -168,7 +168,7 @@
         }
       });
       return h('section', { className: 'mv-scope mv-room', 'aria-label': '智能体与集群' },
-        h('header', { className: 'mv-actions' }, h('h2', { className: 'mv-copy mv-voice-title' }, '智能体与集群'),
+        h('header', { className: 'mv-actions mv-agents-top' }, h('h2', { className: 'mv-copy mv-voice-title' }, '智能体与集群'),
           h(MvButton, { icon: 'plus', label: creating ? '收起新建' : '新建智能体', onClick: () => { setSub('pool'); setCreating(v => !v); } }),
           h(MvButton, { icon: 'chat', label: '发起群聊', onClick: () => { window.dispatchEvent(new CustomEvent('marshal:tab', { detail: 'groups' })); } }),
           onOpenChats && h(MvButton, { label: '单聊与历史', onClick: onOpenChats }),
@@ -358,7 +358,7 @@
                 refresh();
               }),
             }))),
-        h('div', { className: 'mv-actions', role: 'group', 'aria-label': '智能体与集群分类' },
+        h('div', { className: 'mv-actions mv-agents-tabs', role: 'group', 'aria-label': '智能体与集群分类' },
           h(MvButton, { label: 'Agent 总部', 'aria-pressed': sub === 'office', onClick: () => setSub('office') }),
           h(MvButton, { label: '智能体团队', 'aria-pressed': sub === 'pool', onClick: () => setSub('pool') }),
           h(MvButton, { label: '工作区默认阵容', 'aria-pressed': sub === 'rosters', onClick: () => setSub('rosters') })),
