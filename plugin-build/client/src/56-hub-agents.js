@@ -23,7 +23,7 @@
       im: signal => fetchJson('marshal/im/state', undefined, true, signal).catch(() => null),
     };
 
-    function MarshalHubAgentsView({ onOpenChats, onOpenMemory, openSession, mvOpenDirect, onStartVoice, initialSubTab = 'pool' }) {
+    function MarshalHubAgentsView({ marshalContext, onOpenChats, onOpenMemory, openSession, mvOpenDirect, onStartVoice, initialSubTab = 'pool' }) {
       const [data, refresh, patchSnapshot] = mvUseHubSnapshot(MV_HUB_AGENT_TOPICS, MV_HUB_AGENT_READS);
       const action = mvUseHubAction(refresh);
       const [sub, setSub] = React.useState(initialSubTab);
@@ -359,11 +359,13 @@
               }),
             }))),
         h('div', { className: 'mv-actions', role: 'group', 'aria-label': '智能体与集群分类' },
-          h(MvButton, { label: '智能体团队', 'aria-pressed': sub !== 'rosters', onClick: () => setSub('pool') }),
+          h(MvButton, { label: 'Agent 总部', 'aria-pressed': sub === 'office', onClick: () => setSub('office') }),
+          h(MvButton, { label: '智能体团队', 'aria-pressed': sub === 'pool', onClick: () => setSub('pool') }),
           h(MvButton, { label: '工作区默认阵容', 'aria-pressed': sub === 'rosters', onClick: () => setSub('rosters') })),
         data.loading && h('p', { role: 'status' }, '正在读取智能体与集群…'),
         data.error && h('div', { role: 'alert' }, data.error, h(MvButton, { label: '刷新', onClick: refresh })),
-        sub === 'rosters' ? h('section', { className: 'mv-stack', 'aria-label': '工作区默认阵容' },
+        sub === 'office' ? h(MvOffice, { data, sessions: marshalContext?.sessions ?? mvService(marshalContext, 'sessions'), onDirect: mvOpenDirect, onMemory: onOpenMemory, refresh })
+        : sub === 'rosters' ? h('section', { className: 'mv-stack', 'aria-label': '工作区默认阵容' },
           mvHubSelect('阵容工作区', workspace, workspaces.map(row => [row.id, row.name || row.title || row.id]), value => {
             setWorkspace(value); setDraft(null); action.setNotice('');
           }, action.busy, '选择工作区'),

@@ -1,0 +1,233 @@
+/* The same roster powers the office scene, the directory and the assignment sheet. */
+.office-home, .office-sheet {
+  --paper: #f4f2e8;
+  --card: #fffef8;
+  --leaf: #12734b;
+  --sprout: #e1f2df;
+  --ink: #252b25;
+  --muted: #6a7068;
+  --rule: #353b2e1a;
+  color: var(--ink);
+}
+:root[data-theme="dark"] :is(.office-home, .office-sheet) {
+  --paper: #191e23;
+  --card: #252b30;
+  --leaf: #86e0b2;
+  --sprout: #284a3c;
+  --ink: #f4f5f0;
+  --muted: #b6bbb9;
+  --rule: #d7e8d820;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] :is(.office-home, .office-sheet) {
+    --paper: #191e23;
+    --card: #252b30;
+    --leaf: #86e0b2;
+    --sprout: #284a3c;
+    --ink: #f4f5f0;
+    --muted: #b6bbb9;
+    --rule: #d7e8d820;
+  }
+}
+.app.office-home {
+  --bg: var(--paper);
+  --accent: var(--leaf);
+  --accent-soft: var(--sprout);
+  background: var(--paper);
+  min-height: 100dvh;
+  padding-inline: calc(12px + var(--safe-left)) calc(12px + var(--safe-right));
+}
+.office-header, .office-title, .office-section header, .office-meta, .office-target,
+.office-sheet-inner header, .office-actions, .office-focus { display: flex; align-items: center; gap: 9px; }
+.office-header {
+  position: sticky;
+  top: var(--safe-top);
+  justify-content: space-between;
+  padding: 6px 1px 12px;
+  background: var(--paper);
+  z-index: 15;
+}
+.office-header button, .office-close {
+  padding: 0;
+  min-height: 44px;
+  width: 44px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  box-shadow: var(--control-shadow);
+  background: var(--card);
+  color: inherit;
+}
+.office-title, .office-title > div, .office-scope { min-width: 0; }
+.office-title h1 { font-size: 17px; font-weight: 740; letter-spacing: -.025em; line-height: 1.3; }
+.office-scope, .office-scope .host-picker span { font-size: 12px; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.office-scope:has(.host-picker) { overflow: visible; }
+.office-stage {
+  width: 100%;
+  height: clamp(332px, min(121vw, 55dvh), 585px);
+  border-radius: 19px;
+  box-shadow: 0 0 0 1px var(--rule);
+  background: var(--card);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.office-stage:not([hidden]) { display: grid; place-items: center; }
+.office-stage.no-3d { height: auto; padding: 18px 16px; }
+.office-empty, .office-stage.no-3d, .office-loading { color: var(--muted); font-size: 14px; text-align: center; }
+.office-empty { padding-top: 24px; }
+.office-stage canvas { width: 100%; height: 100%; display: block; position: absolute; inset: 0; cursor: grab; }
+.office-stage canvas:active { cursor: grabbing; }
+.office-controls {
+  position: absolute;
+  right: 8px;
+  top: 6px;
+  display: flex;
+  gap: 5px;
+  z-index: 200;
+}
+.office-controls button {
+  min-height: 44px;
+  min-width: 48px;
+  padding: 0 13px;
+  border-radius: 28px;
+  border-block: 6px solid transparent;
+  background: var(--card) padding-box;
+  filter: drop-shadow(0 2px 4px #3825191a);
+  font-weight: 640;
+  color: var(--muted);
+  font-size: 13px;
+}
+.office-controls [aria-pressed="true"] { color: white; background-color: #178453; }
+.office-pin {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 62px;
+  height: 46px;
+  padding: 0;
+  background: transparent;
+  transition: none;
+  will-change: transform;
+}
+.office-pin > span, .office-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--leaf);
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 540;
+}
+.office-pin > span {
+  position: absolute;
+  top: -7px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 24px;
+  color: var(--ink);
+  background: var(--card);
+  background: color-mix(in srgb, var(--card) 93%, transparent);
+  box-shadow: 0 1px 3px #201f1521, 0 0 0 .5px #62472212;
+  padding: 2px 6px;
+  max-width: min(23vw, 93px);
+  gap: 3px;
+  font-size: 10px;
+  line-height: 1.3;
+}
+.office-pin b, .office-focus b { overflow: hidden; text-overflow: ellipsis; font-weight: 610; }
+.office-pin > span::before, .office-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #60b787;
+}
+.office-home [data-mode="work"]::before, .office-pin[data-mode="work"] span::before, .office-state[data-mode="work"]::before { background: #0c9860; }
+.office-state[data-mode="work"] { background: var(--sprout); padding: 3px 7px; border-radius: 20px; }
+.office-state[data-mode="away"] { color: var(--muted); }
+.office-state[data-mode="away"]::before, .office-pin[data-mode="away"] span::before { background: #999e9c; }
+.office-state[data-mode="wait"]::before, .office-pin[data-mode="wait"] span::before { background: #ef952c; }
+.office-pin.visiting { height: 100px; width: 88px; }
+.office-pin.visiting span { top: -16px; font-size: 13px; padding: 4px 11px; max-width: min(62vw,240px); }
+.office-focus:not([hidden]) {
+  position: absolute;
+  bottom: 12px;
+  z-index: 200;
+  background: var(--card);
+  max-width: 90%;
+  color: var(--ink);
+  padding: 5px 14px 5px 6px;
+  font-size: 14px;
+  white-space: nowrap;
+  border-radius: 30px;
+  box-shadow: 0 4px 14px #14211426;
+}
+.office-focus[hidden] { display: none; }
+.office-section {
+  margin-top: 16px;
+  padding: 0 13px 4px;
+  border: 1px solid var(--rule);
+  border-radius: 17px;
+  background: var(--card);
+  box-shadow: 0 3px 12px #40341206;
+}
+.office-section header { min-height: 45px; font-size: 12px; color: var(--muted); gap: 7px; }
+.office-section h2 { font-size: 16px; font-weight: 690; letter-spacing: -.02em; color: var(--ink); }
+.office-section header b, .office-section header button { margin-left: auto; color: var(--leaf); font-weight: 580; }
+.office-person, .office-ticket {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 0;
+  background: transparent;
+  color: var(--ink);
+  border-top: 1px solid var(--rule);
+  border-radius: 0;
+  font-size: 15px;
+  text-align: left;
+}
+.office-person svg { transform: rotate(-90deg); width: 14px; height: 14px; color: var(--muted); }
+.office-desc, .office-ticket span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.office-desc strong { font-weight: 640; display: block; }
+.office-desc small, .office-ticket small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.office-avatar {
+  background-size: cover;
+  background-color: #f2eada;
+  background-color: color-mix(in srgb, var(--uniform, #cca462) 12%, #fffdf6);
+  width: 43px;
+  aspect-ratio: 1;
+  flex: none;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px #7558260d;
+  color: #756039;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+}
+.office-title .office-avatar { width: 39px; }
+.office-focus .office-avatar { width: 35px; }
+.office-return { background: var(--surface); color: var(--accent); padding: 0 12px; min-height: 44px; font-size: 14px; border-radius: 24px; }
+.office-sheet::backdrop { backdrop-filter: none; -webkit-backdrop-filter: none; background: #19251e66; }
+.office-sheet { color: var(--ink); background: var(--card); }
+.office-sheet-inner, .office-options { padding: 0 18px 20px; overflow-wrap: anywhere; }
+.office-sheet-inner::before, .office-options::before { content: ""; display: block; margin: 9px auto 16px; height: 4px; width: 36px; background: var(--rule); border-radius: 4px; }
+.office-sheet-inner h2 { font-size: 21px; letter-spacing: -.025em; line-height: 1.3; }
+.office-meta, .office-sheet-inner p { font-size: 13px; color: var(--muted); margin-top: 5px; }
+.office-sheet-inner .office-avatar { width: 54px; }
+.office-sheet-inner .office-close { background: var(--paper); font-size: 22px; box-shadow: none; margin-left: auto; }
+.office-sheet-inner p:first-of-type { margin-top: 14px; }
+.office-sheet-inner p.office-brief { color: inherit; font-size: 15px; }
+.office-target { justify-content: space-between; margin-top: 12px; border-top: 1px solid var(--rule); font-size: 15px; }
+.office-target button, .office-section header button { padding: 0; font-size: 13px; color: var(--leaf); background: none; }
+.office-sheet-inner :is(select, textarea, .office-direct) { width: 100%; padding: 12px; font-size: 15px; border-radius: 14px; color: inherit; background: var(--paper); border: 1px solid var(--rule); }
+.office-sheet-inner textarea { display: block; margin-block: 10px; font-size: 16px; resize: vertical; }
+.office-actions > button { flex: 1; background: var(--sprout); color: var(--leaf); font-weight: 640; }
+.office-actions .office-dispatch { background: #12834e; color: white; flex: 1.6; }
+.office-options button { display: flex; align-items: center; gap: 12px; width: 100%; background: transparent; color: inherit; padding-inline: 8px; }
+.office-options .office-close { justify-content: center; box-shadow: none; border-top: 1px solid var(--rule); color: var(--leaf); border-radius: 0; }

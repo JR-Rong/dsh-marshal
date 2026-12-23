@@ -12,7 +12,7 @@
       const [tab, setTab] = React.useState(initialNav.tab);
       const [chatSection, setChatSection] = React.useState(initialNav.chatSection || '');
       const [groupSub, setGroupSub] = React.useState(initialNav.groupSub || 'local');
-      const [agentSub, setAgentSub] = React.useState(initialNav.agentSub || 'pool');
+      const [agentSub, setAgentSub] = React.useState(initialNav.agentSub || 'office');
       const [memoryTarget, setMemoryTarget] = React.useState(() => {
         if (pendingMemoryTarget) {
           const next = pendingMemoryTarget;
@@ -31,7 +31,7 @@
         setChatSection(resolved.chatSection || '');
         setRoomTask(null);
         if (resolved.groupSub) setGroupSub(resolved.groupSub);
-        if (resolved.tab === 'agents') setAgentSub(resolved.agentSub || 'pool');
+        if (resolved.tab === 'agents') setAgentSub(resolved.agentSub || 'office');
         setTab(resolved.tab);
       };
       const openTaskRoom = task => { setRoomTask(task); setChatSection('taskRooms'); setTab('tasks'); };
@@ -349,7 +349,7 @@
                 h(Statistics, { value: state.statistics, agent: state.target?.agent })),
               !address && h('p', { role: 'status', style: { margin: 'auto', padding: 24 } }, notice)))),
         tab === 'agents' && !chatSection && h(MarshalErrorBoundary, { resetKey: 'agents' },
-          h(MarshalHubAgentsView, { key: agentSub, onOpenChats: () => chooseTab('direct'), onOpenMemory: openAgentMemory,
+          h(MarshalHubAgentsView, { key: agentSub, marshalContext, onOpenChats: () => chooseTab('direct'), onOpenMemory: openAgentMemory,
             openSession, mvOpenDirect, onStartVoice: mvStartVoice, initialSubTab: agentSub })),
         tab === 'monitor' && h(MarshalErrorBoundary, { resetKey: 'monitor' },
           h(MarshalHubMonitorView, { openTaskRoom, onOpenMemory: openAgentMemory, onOpenDirect: mvOpenDirect })),

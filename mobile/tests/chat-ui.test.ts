@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { MarshalApi } from '../src/lib/marshal.ts'
-import { categorizeSession, filterSessionsByCategory, initialWizardState, moveWizardStep, selectWizardHost,
+import { pinTranscriptOnResize, dshTurnPrompts, categorizeSession, filterSessionsByCategory, initialWizardState, moveWizardStep, selectWizardHost,
   validateWizardState, WELCOME_STARTERS, sessionCenterRoute, groupBackCategory, roomRetryId, createGroupRequests,
   beginCreateAttempt, finishCreateAttempt, canCloseCreateSheet, isWelcomeEmpty, isUnconfirmedEmpty,
   fillWelcomeStarter, shouldTriggerOlderHistory, preserveScrollAnchor, mergeTranscriptSnapshot,
@@ -248,3 +248,27 @@ for (const status of [401, 403]) for (const source of ['poll', 'send']) {
     assert.ok((await post()).ok)
   })
 }
+
+test('DSH remote turn restores only its own user chunks, not the previous prompt or streamed answer', () => {
+  const target = { agent: 'dsh', deviceId: 'mac', sessionId: 's' }
+  const event = (kind: string, payload: Record<string, unknown>) => ({ ...target, kind, payload })
+  const start = event('turn.started', { turnId: '2' })
+  const first = event('user.message', { itemId: 'u2', text: 'hello', chunkIndex: 0 })
+  const second = event('user.message', { itemId: 'u2', text: ' world', chunkIndex: 1 })
+  const other = event('user.message', { itemId: 'u1', text: 'another turn' })
+  const history = [event('turn.started', { turnId: '1' }), other, start,
+    first, second, event('message.completed', { text: 'reply' }), event('turn.completed', { turnId: '2' }),
+    event('turn.started', { turnId: '3' }), other]
+  assert.deepEqual(dshTurnPrompts(history, '2'), [first, second])
+  assert.deepEqual(dshTurnPrompts(history, 'missing'), [])
+  assert.deepEqual(dshTurnPrompts([start, first], '2'), [first])
+  assert.deepEqual(dshTurnPrompts([start, history[7]!, other], '2'), [])
+})
+
+test('keyboard resizing follows the last message without moving readers away from earlier history', () => {
+  assert.equal(pinTranscriptOnResize(580, 320, 1000, 420), true)
+  assert.equal(pinTranscriptOnResize(580, 320, 490, 0), true)
+  assert.equal(pinTranscriptOnResize(580, 320, 1000, 200), false)
+  assert.equal(pinTranscriptOnResize(320, 580, 1000, 420), false)
+  assert.equal(pinTranscriptOnResize(580, 580, 1000, 420), false)
+})

@@ -280,3 +280,23 @@ export function createGroupRequests(state: { groupBusy: boolean; room: unknown }
     },
   }
 }
+
+// Reconcile only the user part of this turn. DSH uses different IDs for
+// streamed and stored assistant text, so merging the entire page duplicates it.
+export function dshTurnPrompts<T extends { kind: string; payload?: Record<string, unknown> }>(
+  items: readonly T[], turnId: string,
+): T[] {
+  const start = items.findIndex(item => item.kind === 'turn.started' && item.payload?.turnId === turnId)
+  if (start < 0) return []
+  const prompts: T[] = []
+  for (const item of items.slice(start + 1)) {
+    if (item.kind === 'turn.completed' || item.kind === 'turn.started') break
+    if (item.kind === 'user.message') prompts.push(item)
+  }
+  return prompts
+}
+
+/** Only follow the newest reply if the reader was already at the bottom before the keyboard opened. */
+export function pinTranscriptOnResize(previousHeight: number, height: number, contentHeight: number, top: number): boolean {
+  return height < previousHeight && previousHeight > 0 && contentHeight - previousHeight - top <= 24
+}

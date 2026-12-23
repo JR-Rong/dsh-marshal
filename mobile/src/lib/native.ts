@@ -12,14 +12,15 @@ export function inNativeShell(): boolean {
 }
 
 /**
- * 状态栏跟随系统外观：浅色模式深色文字 + 浅灰底，深色模式浅色文字 + 纯黑底。
+ * 状态栏跟随应用外观：浅色模式深色文字 + 浅灰底，深色模式浅色文字 + 纯黑底。
  * Android 15+ 强制 edge-to-edge，背景色由系统忽略；文字样式仍然生效。
  */
 let overlayConfigured = false
 
 async function applyStatusBar(): Promise<void> {
   const { StatusBar, Style } = await import('@capacitor/status-bar')
-  const dark = window.matchMedia('(prefers-color-scheme: dark)').matches
+  const theme = document.documentElement.dataset.theme || 'system'
+  const dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
   if (!overlayConfigured) {
     overlayConfigured = true
     await StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined)
@@ -32,6 +33,10 @@ async function applyStatusBar(): Promise<void> {
 
 let statusBarWatch: MediaQueryList | null = null
 
+export function syncStatusBar(): void {
+  if (statusBarWatch) void applyStatusBar().catch(() => undefined)
+}
+
 /** 状态栏、启动图等壳层初始化。失败不阻塞业务。 */
 export async function setupChrome(): Promise<void> {
   if (!inNativeShell()) return
@@ -39,7 +44,8 @@ export async function setupChrome(): Promise<void> {
     await applyStatusBar()
     if (!statusBarWatch) {
       statusBarWatch = window.matchMedia('(prefers-color-scheme: dark)')
-      statusBarWatch.addEventListener('change', () => { void applyStatusBar().catch(() => undefined) })
+      statusBarWatch.addEventListener('change', syncStatusBar)
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) syncStatusBar() })
     }
   } catch {
     /* 插件缺失不致命 */
