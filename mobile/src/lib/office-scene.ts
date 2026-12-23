@@ -5,6 +5,7 @@ import {
 import { createWorker, uniformColor } from './office-cast.ts'
 import { createDesk, createOfficeSpace } from './office-space.ts'
 import { placeNameplates, type Nameplate } from './office-labels.ts'
+import { createWalk, rowPitch, seatPitch } from './office-walk.ts'
 import type { Employee } from './office-team.ts'
 
 type Actor = { person: Employee; pin: HTMLElement }
@@ -25,10 +26,9 @@ export function mountOfficeScene(
   const sun = new DirectionalLight(0xfff0df, 1.62)
   sun.position.set(5, 10, 6)
   scene.add(new HemisphereLight(0xfffbf5, 0xe8d6c5, 2.05), sun)
-  const pitch = 3.3
-  const roomWidth = 13 + (columns - 3) * pitch
+  const roomWidth = 13 + (columns - 3) * seatPitch
   const rows = Math.ceil(actors.length / columns)
-  const last = (rows - 1) * 3.4
+  const last = (rows - 1) * rowPitch
   const space = createOfficeSpace(rows, dark, roomWidth)
   const wall = space.getObjectByName('backdrop')
   const desks = [createDesk(false, dark), createDesk(true, dark)]
@@ -48,17 +48,14 @@ export function mountOfficeScene(
       portraits.set(style, canvas.toDataURL())
     }
     portrait(i, portraits.get(style)!, uniformColor(style))
+    const walk = createWalk(i, actors.length, columns, person.mode)
     const desk = desks[Number(person.mode === 'work')].clone()
-    const row = Math.floor(i / columns)
-    const count = Math.min(columns, actors.length - row * columns)
-    const x = (i % columns - (count - 1) / 2) * pitch
-    const z = row * 3.4
-    desk.position.set(x, 0, z)
+    desk.position.set(walk.x, 0, walk.z)
     const shade = shadow.clone()
     cast.add(desk, shade, worker.root)
     const label = pin.querySelector('span')!
-    const plate = { x: 0, y: 0, width: 0, height: 0, anchorX: 0, anchorY: 0 }
-    return { ...worker, pin, label, plate, person, x, z, shade, phase: (i * 2.4) % (Math.PI * 2) }
+    const plate = { x: 0, y: 0, width: 0, height: 0, pinX: 0, pinY: 0, anchorY: 0 }
+    return { ...worker, pin, label, plate, mode: person.mode, walk, desk, shade, phase: (i * 2.4) % (Math.PI * 2) }
   })
   scene.add(space, cast)
   if (dark) {
@@ -73,6 +70,8 @@ export function mountOfficeScene(
   let yaw = .065, targetYaw = yaw, elevation = .83
   let focus = -1, deadline = 0, time = 0
   let raf = 0, lastFrame = 0, visible = true, disposed = false
+  let down: { start: number; angle: number; id: number; pin: Element | null } | undefined
+  let dragged = false
   const point = new Vector3()
   function syncSize() {
     if (width === stage.clientWidth && height === stage.clientHeight) return
@@ -117,21 +116,19 @@ export function mountOfficeScene(
     const dt = Math.min((now - lastFrame) / 1000, .1)
     lastFrame = now
     time += dt
-    if (focus >= 0 && !reduced.matches && time >= deadline) moveTo(focus + 1)
+    if (focus >= 0 && !down && !reduced.matches && time >= deadline) moveTo(focus + 1)
     const t = reduced.matches ? 0 : time
     for (const [i, worker] of workers.entries()) {
-      const { root, pose, person, shade, x, z, phase } = worker
-      // An idle worker walks along the free side of their chair. Keep the desk stationary.
-      const idle = person.mode === 'idle'
-      const cycle = (t + phase * 3.6) % 20
-      const walking = idle && !reduced.matches && cycle < 4
-      const walk = walking ? .33 * (1 - Math.cos(cycle * Math.PI / 2)) : 0
-      const yaw = walking ? Math.PI * clamp(Math.min(cycle, 2.28 - cycle) * 3.5, 0, 1)
-        : person.mode === 'work' ? -.18 : Math.sin(t * .8 + phase) * .31
-      root.rotation.y = yaw
-      root.position.set(x + (person.mode === 'work' ? 0 : .88), 0, z - walk)
+      // A tap should still land on the same walker when the finger lifts.
+      if (down?.pin === worker.pin && !dragged) continue
+      const { root, pose, mode, shade, walk, phase } = worker
+      const motion = walk.advance(mode, dt, reduced.matches)
+      root.rotation.y = motion.yaw + (motion.seated || motion.walking ? 0 : Math.sin(t * .8 + phase) * .24)
+      root.position.set(motion.x, 0, motion.z)
       shade.position.set(root.position.x, .019, root.position.z)
-      pose(t, walking ? 'walk' : idle && (focus === i || cycle > 18) ? 'wave' : person.mode, phase)
+      const gesture = motion.seated ? 'work' : motion.walking ? 'walk' :
+        mode === 'idle' && (focus === i || (t + phase * 3.6) % 20 > 18) ? 'wave' : mode
+      pose(t, gesture, phase, motion.stride)
     }
     const target = workers[focus]?.root.position
     const blend = reduced.matches || !w ? 10 : dt
@@ -170,17 +167,18 @@ export function mountOfficeScene(
       pin.style.zIndex = String(100 - Math.round(point.z * 90))
       pin.classList.toggle('visiting', i === focus)
       if (focus >= 0) { label.style.translate = ''; continue }
-      plate.x = plate.anchorX = x
+      plate.x = plate.pinX = x
+      plate.pinY = y
       // Large canvases need more room for hats above the projected centre.
       plate.anchorY = y - 12 - plate.height / 2
       plate.y = plate.anchorY - clamp(width / w * .48 - 10, 0, 32)
       plates.push(plate)
     }
     if (focus >= 0) return
-    placeNameplates(plates, width, toolbar)
+    placeNameplates(plates, width, toolbar, height)
     for (const { pin, label, plate } of workers) {
       if (pin.hidden) continue
-      const dx = Math.round(plate.x - plate.anchorX)
+      const dx = Math.round(plate.x - plate.pinX)
       const dy = Math.round(plate.y - plate.anchorY)
       label.style.translate = dx || dy ? dx + 'px ' + dy + 'px' : ''
     }
@@ -208,11 +206,10 @@ export function mountOfficeScene(
   const opts = { signal: controller.signal }
   document.addEventListener('visibilitychange', resume, opts)
   canvas.addEventListener('webglcontextlost', fallback, opts)
-  let down: { start: number; angle: number; id: number } | undefined
-  let dragged = false
   stage.addEventListener('pointerdown', e => {
-    if (!e.isPrimary || (e.target as Element).closest('.office-controls')) return
-    down = { start: e.clientX, angle: targetYaw, id: e.pointerId }
+    const target = e.target as Element
+    if (!e.isPrimary || target.closest('.office-controls')) return
+    down = { start: e.clientX, angle: targetYaw, id: e.pointerId, pin: target.closest('.office-pin') }
     dragged = false
   }, opts)
   stage.addEventListener('pointermove', e => {
@@ -223,14 +220,28 @@ export function mountOfficeScene(
     dragged = true
     targetYaw = down.angle - dx * 5 / width
   }, opts)
-  const release = () => { down = undefined }
-  stage.addEventListener('pointerup', release, opts)
-  stage.addEventListener('pointercancel', release, opts)
+  const release = (e: PointerEvent) => { if (e.pointerId === down?.id) down = undefined }
+  window.addEventListener('pointerup', release, { ...opts, capture: true })
+  window.addEventListener('pointercancel', release, { ...opts, capture: true })
+  window.addEventListener('blur', () => { down = undefined }, opts)
   stage.addEventListener('click', e => {
     if (dragged && e.detail && !(e.target as Element).closest('.office-controls')) e.stopPropagation()
   }, { ...opts, capture: true })
   resume()
   return {
+    // Activity changes must not reset the camera, other walkers or WebGL.
+    updateActivity(members: Pick<Employee, 'mode'>[]) {
+      workers.forEach((worker, index) => {
+        const mode = members[index].mode
+        if ((worker.mode === 'work') !== (mode === 'work')) {
+          cast.remove(worker.desk)
+          worker.desk = desks[Number(mode === 'work')].clone()
+          worker.desk.position.set(worker.walk.x, 0, worker.walk.z)
+          cast.add(worker.desk)
+        }
+        worker.mode = mode
+      })
+    },
     overview: () => selectCamera(-1),
     patrol: () => selectCamera(focus + 1),
     dispose() {

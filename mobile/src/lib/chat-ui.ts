@@ -1,3 +1,5 @@
+import type { RosterEntry, SessionControls, Target } from './marshal.ts'
+
 export type SessionCategory = 'single' | 'group' | 'ticketRoom'
 interface SessionHints { kind: 'single' | 'group'; ticketRoom?: boolean }
 
@@ -221,6 +223,19 @@ export function historyPageProgress(cursor: string, nextCursor: string | undefin
     reachedStart: !nextCursor && completeness === 'complete',
     notice: stalled ? '历史分页未推进，已暂停加载' : !nextCursor && completeness !== 'complete' ? '暂时无法确认更早的历史' : '',
   }
+}
+
+/** 花名册上的是智能体预设，不能代替会话当前模型或参与发送参数。 */
+export function sessionModelInfo(target: Target, roster: readonly RosterEntry[], controls: SessionControls | null,
+  modelChoice: string, effortChoice: string) {
+  const id = modelChoice || controls?.current.model || ''
+  const model = controls?.models.find(entry => entry.id === id)
+  const preset = !id && target.agent === 'dsh' && target.sessionId
+    ? roster.find(row => row.deviceId === target.deviceId && row.directSessionId === target.sessionId)?.model
+    : undefined
+  const efforts = model?.efforts ?? []
+  const effort = effortChoice || (id === controls?.current.model ? controls.current.reasoning : '')
+  return { id, label: model?.label || id, preset, efforts, effort: effort && efforts.includes(effort) ? effort : '' }
 }
 
 export const EFFORT_META: Readonly<Record<string, { label: string; description: string }>> = {

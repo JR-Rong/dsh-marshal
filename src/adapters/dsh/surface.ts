@@ -33,6 +33,8 @@ export interface DshSurface {
 export interface DshSurfaceOptions {
   readonly maxPages?: number
   readonly maxSessions?: number
+  /** 新宿主将模型目录从 sessionController 拆到独立、可热加载的 modelController。 */
+  readonly getModelController?: () => unknown
 }
 
 /** DSH 升级导致签名变化时，只改这一个文件。 */
@@ -85,16 +87,26 @@ export function createDshSurface(controller: SessionControllerLike, options: Dsh
   }
 
   const controls = async (sessionId: string, signal: AbortSignal): Promise<SessionControls> => {
-    if (!controller.modelCatalog || !controller.selectModel) throw new PreCallRejection('unsupported')
-    const [catalog, sessions] = await Promise.all([controller.modelCatalog(), list(signal)])
-    const selection = sessions.items.find(row => row.sessionId === sessionId)?.projections?.values?.modelSelection?.next
-    return {
-      models: (catalog.groups ?? []).flatMap((group: any) => (group.models ?? []).map((model: any) => ({
-        id: group.id + '/' + model.id, label: group.name + ' · ' + (model.name || model.id),
-        efforts: (model.reasoning?.efforts ?? []).map((effort: any) => effort.id),
-      }))).slice(0, 100),
-      ...(selection ? { current: { model: selection.provider + '/' + selection.model, ...(selection.reasoningEffort ? { reasoning: selection.reasoningEffort } : {}) } } : {}),
-    }
+    signal.throwIfAborted()
+    if (!controller.selectModel) throw new PreCallRejection('unsupported')
+    const directory = controller.modelCatalog ? undefined : options.getModelController?.() as { catalog?: SessionControllerLike['modelCatalog'] } | undefined
+    const read = controller.modelCatalog?.() ?? directory?.catalog?.()
+    if (!read) throw new PreCallRejection('unsupported')
+    const [catalog, sessions] = await Promise.all([read, list(signal)])
+    signal.throwIfAborted()
+    const row = sessions.items.find(item => item.sessionId === sessionId)
+    if (!row && sessions.completeness === 'complete') throw new PreCallRejection('session-unknown')
+    const selection = row?.projections?.values?.modelSelection?.next ?? (row && catalog.default)
+    const current = selection && { model: selection.provider + '/' + selection.model,
+      ...(selection.reasoningEffort ? { reasoning: selection.reasoningEffort } : {}) }
+    const models: SessionControls['models'] = (catalog.groups ?? []).flatMap((group: any) => (group.models ?? []).map((model: any) => ({
+      id: group.id + '/' + model.id, label: group.name + ' · ' + (model.name || model.id),
+      efforts: (model.reasoning?.efforts ?? []).map((effort: any) => effort.id),
+    })))
+    // 线协议只容纳 100 项，当前模型可能排在长目录末尾。
+    const selected = models.findIndex(model => model.id === current?.model)
+    if (selected >= 100) models[99] = models[selected]!
+    return { models: models.slice(0, 100), ...(current ? { current } : {}) }
   }
   const prompt = async ({ sessionId, text, requestId, ...extras }: {
     sessionId: string; text: string; requestId: string

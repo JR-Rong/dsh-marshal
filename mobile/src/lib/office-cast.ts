@@ -159,10 +159,10 @@ export function createWorker(style: number) {
   trunk.add(...wings)
   root.add(...feet)
 
-  function pose(timeSeconds: number, mode: Pose, phase: number) {
+  function pose(timeSeconds: number, mode: Pose, phase: number, steps = 0) {
     const walking = mode === 'walk', seated = mode === 'work', asleep = mode === 'away'
     const t = timeSeconds + phase
-    const stride = walking ? Math.sin(9 * t) : 0, lift = walking ? Math.cos(9 * t) : 0
+    const stride = walking ? Math.sin(steps) : 0, lift = walking ? Math.cos(steps) : 0
     const breath = Math.sin(t * (asleep ? 1.4 : 2.7))
     const nod = seated ? .044 * Math.sin(8 * t) : .037 * breath
     trunk.position.set(.038 * stride, (seated ? .727 : .54) + .014 * breath + .044 * stride ** 2, seated ? .052 : 0)

@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildPromptArgs, formatTokens, parseControls, parseUploadReceipt,
+  MarshalApi, buildPromptArgs, formatTokens, parseControls, parseUploadReceipt,
   planUploadChunks, randomUuid,
 } from '../src/lib/marshal.ts'
+import { sessionModelInfo } from '../src/lib/chat-ui.ts'
 
 test('parseControls 读取命令结果里的 controls', () => {
   const parsed = parseControls({
@@ -35,10 +36,59 @@ test('parseControls 拒绝坏输入', () => {
   assert.equal(parseControls(null), null)
   assert.equal(parseControls('x'), null)
   assert.equal(parseControls([]), null)
+  assert.equal(parseControls({}), null)
+  assert.equal(parseControls({ controls: { models: [null, { id: '' }] } }), null)
   assert.deepEqual(parseControls({ models: [null, { id: '' }, { id: 'ok', label: 'OK' }] }), {
     models: [{ id: 'ok', label: 'OK', efforts: [] }],
     current: {},
   })
+})
+
+const session = { deviceId: 'computer', agent: 'dsh', sessionId: 's' }
+test('已配对手机区分旧版 Hub 权限拒绝、未开放能力、无效结果和空目录', async t => {
+  const api = new MarshalApi({ hubUrl: 'https://hub.example', token: 'mph1.test-only' })
+  let status = 403
+  let body: unknown = { ok: false, code: 'forbidden' }
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const { op, target } = JSON.parse(String(init.body))
+    assert.deepEqual(target, session)
+    assert.ok(op === 'controls' || op === 'upload')
+    assert.equal(new Headers(init.headers).get('authorization'), 'Bearer mph1.test-only')
+    return Response.json(body, { status })
+  })
+  const denied = await api.controls(session)
+  assert.ok(!denied.ok && denied.status === 403 && denied.message.includes('读取模型目录'))
+  const upload = await api.command('upload', session, {})
+  assert.ok(!upload.ok && upload.message.includes('上传附件'))
+  status = 400
+  body = { ok: false, code: 'unsupported' }
+  const unsupported = await api.controls(session)
+  assert.ok(!unsupported.ok && unsupported.message.includes('未开放模型目录'))
+  status = 200
+  body = { ok: true, status: 'accepted', result: {} }
+  const unavailable = await api.controls(session)
+  assert.ok(!unavailable.ok && unavailable.error === 'malformed')
+  body = { ok: true, status: 'accepted', result: { controls: { models: [] } } }
+  assert.deepEqual(await api.controls(session), { ok: true, data: { models: [], current: {} } })
+})
+
+test('智能体预设只属于本机直连会话且不冒充当前模型', () => {
+  const roster = [{ id: 'a', name: '助手', deviceId: 'computer', directSessionId: 's', model: 'provider/flash' }]
+  const info = sessionModelInfo(session, roster, null, '', '')
+  assert.deepEqual(info, { id: '', label: '', preset: 'provider/flash', effort: '', efforts: [] })
+  for (const change of [{ deviceId: 'other' }, { sessionId: 'workspace' }, { agent: 'codex' }]) {
+    assert.equal(sessionModelInfo({ ...session, ...change }, roster, null, '', '').preset, undefined)
+  }
+  const controls = {
+    current: { model: 'provider/pro', reasoning: 'high' },
+    models: [{ id: 'provider/pro', label: 'Pro', efforts: ['high'] }, { id: 'provider/flash', label: 'Flash', efforts: ['off'] }],
+  }
+  const current = sessionModelInfo(session, roster, controls, '', '')
+  assert.equal(current.preset, undefined)
+  assert.equal(current.label, 'Pro')
+  assert.equal(current.effort, 'high')
+  assert.equal(sessionModelInfo(session, roster, controls, 'provider/flash', '').effort, '')
+  assert.equal(sessionModelInfo(session, roster, controls, 'provider/flash', 'off').effort, 'off')
 })
 
 test('buildPromptArgs 只在有值时带 options / attachments', () => {

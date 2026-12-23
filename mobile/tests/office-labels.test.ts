@@ -32,3 +32,15 @@ test('an uncrowded nameplate stays anchored', () => {
   check([a])
   assert.deepEqual(a, before)
 })
+
+test('an agent crossing behind a walker keeps both face centres tappable', () => {
+  const actors = [[50, 154], [47, 186], [57, 239]].map(([pinX, pinY]) => ({
+    x: pinX, y: pinY - 23, pinX, pinY, width: 80, height: 22,
+  }))
+  check(actors)
+  for (const p of actors) {
+    for (const q of actors) {
+      assert.ok(Math.abs(p.x - q.pinX) > p.width / 2 || Math.abs(p.y - q.pinY) > p.height / 2)
+    }
+  }
+})

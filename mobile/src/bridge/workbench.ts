@@ -6,11 +6,12 @@
  * sessions, task board, groups (Hub), memory (not yet served remotely).
  */
 import { BridgeClient, bridgeHost, classifyPairing, pairBridge, parsePairPayload, stripBridgeToken } from '../lib/bridge.ts'
+import { pasteText } from '../lib/native.ts'
 import { openQrScanner } from '../lib/scanner.ts'
 import type { BridgeDevice, BridgePresetRow, BridgeRunRow, BridgeSessionRow, BridgeSquadRow, BridgeTaskRow } from '../lib/bridge.ts'
 import { readBridgeRecord, writeBridgeRecord } from '../lib/storage.ts'
 
-const STYLE_ID = 'bridge-workbench-style'
+let activeWorkbench: Workbench | null = null
 
 type Tab = 'agents' | 'sessions' | 'board' | 'groups' | 'memory'
 
@@ -18,6 +19,7 @@ interface WorkbenchOptions {
   onClose: () => void
   requestUnpair: () => Promise<boolean>
   onOpenHubGroups: () => void
+  onOpenHubMemory?: () => void
   onHubPairLink?: (raw: string) => void
   onUnifiedPairLink?: (raw: string) => void
 }
@@ -48,73 +50,6 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, 
   return node
 }
 
-function injectStyle(): void {
-  if (document.getElementById(STYLE_ID)) return
-  const style = document.createElement('style')
-  style.id = STYLE_ID
-  style.textContent = [
-    '.bw{position:fixed;inset:0;z-index:2147483000;display:flex;flex-direction:column;background:#101316;color:#e9edf1;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}',
-    '.bw-head{display:flex;align-items:center;gap:10px;padding:14px 16px 10px;border-bottom:1px solid #262b31;background:#12161a}',
-    '.bw-head .bw-title{flex:1;min-width:0}',
-    '.bw-head .bw-title strong{display:block;font-size:17px}',
-    '.bw-head .bw-title span{display:block;color:#8a95a1;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.bw-head button{border:1px solid #30363d;border-radius:9px;background:#1a1f24;color:#dfe5ea;padding:6px 10px;font:inherit;font-size:12px}',
-    '.bw-main{flex:1;overflow:auto;padding:12px 14px 84px}',
-    '.bw-nav{position:absolute;left:0;right:0;bottom:0;display:flex;border-top:1px solid #262b31;background:#12161a;padding:6px 4px calc(6px + env(safe-area-inset-bottom))}',
-    '.bw-nav button{flex:1;min-height:var(--tap-min);border:0;background:transparent;color:#8a95a1;font:inherit;font-size:11px;padding:6px 2px}',
-    '.bw-nav button.active{color:var(--accent)}',
-    '.bw-card{background:#171c21;border:1px solid #262e36;border-radius:13px;padding:13px;margin-bottom:10px}',
-    '.bw-card h3{margin:0 0 3px;font-size:14px}',
-    '.bw-card p{margin:0;color:#8a95a1;font-size:12px}',
-    '.bw-card .bw-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;color:#8a95a1;font-size:11px}',
-    '.bw-chip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--accent-border);background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:2px 8px;font-size:11px}',
-    '.bw-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #30363d;border-radius:10px;background:#20262c;color:#e9edf1;padding:9px 12px;font:inherit;font-size:13px}',
-    '.bw-btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}',
-    '.bw-btn.block{width:100%;margin-top:8px}',
-    '.bw-empty{color:#7f8a95;font-size:12px;text-align:center;padding:18px 8px}',
-    '.bw-list{display:flex;flex-direction:column;gap:8px}',
-    '.bw-row{display:flex;gap:10px;align-items:flex-start;padding:11px 12px;background:#171c21;border:1px solid #262e36;border-radius:12px}',
-    '.bw-row .bw-row-main{flex:1;min-width:0}',
-    '.bw-row strong{display:block;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.bw-row small{display:block;color:#8a95a1;font-size:11px;margin-top:3px}',
-    '.bw-row .bw-row-side{color:#7f8a95;font-size:11px;white-space:nowrap}',
-    '.bw-messages{display:flex;flex-direction:column;gap:10px}',
-    '.bw-msg{padding:10px 12px;border-radius:12px;background:#171c21;border:1px solid #262e36;font-size:13px;white-space:pre-wrap;word-break:break-word}',
-    '.bw-msg.user{background:var(--accent-soft);border-color:var(--accent-border)}',
-    '.bw-msg.reason{color:#9aa5b1;font-size:12px;background:#15191d}',
-    '.bw-msg .bw-role{display:block;color:#7f8a95;font-size:10px;margin-bottom:4px}',
-    '.bw-compose{position:sticky;bottom:0;display:flex;gap:8px;padding:10px 0 4px;background:linear-gradient(180deg,rgba(16,19,22,0),#101316 30%)}',
-    '.bw-compose textarea{flex:1;min-height:44px;max-height:120px;resize:vertical;border:1px solid #30363d;border-radius:10px;background:#171c21;color:#e9edf1;padding:9px 10px;font:inherit}',
-    '.bw-pair{max-width:520px;margin:8vh auto 0}',
-    '.bw-pair textarea{width:100%;min-height:110px;border:1px solid #30363d;border-radius:10px;background:#171c21;color:#e9edf1;padding:10px;font:12px/1.5 ui-monospace,monospace}',
-    '.bw-pair .bw-hint{color:#8a95a1;font-size:12px;margin:8px 0}',
-    '.bw-error{color:#e1ae68;font-size:12px;margin:8px 0;white-space:pre-wrap}',
-    '.bw-status{color:var(--accent);font-size:11px}',
-    '.bw-search{width:100%;box-sizing:border-box;border:1px solid #30363d;border-radius:10px;background:#171c21;color:#e9edf1;padding:9px 10px;font:inherit;margin-bottom:10px}',
-    '.bw-board{display:flex;gap:10px;overflow-x:auto;padding-bottom:8px}',
-    '.bw-col{min-width:210px;flex:0 0 210px;background:#12161a;border:1px solid #262b31;border-radius:12px;padding:8px}',
-    '.bw-col h4{margin:2px 4px 8px;font-size:12px;color:#9aa5b1;display:flex;justify-content:space-between}',
-    '.bw-task{background:#171c21;border:1px solid #262e36;border-radius:10px;padding:9px;margin-bottom:7px}',
-    '.bw-task strong{display:block;font-size:12px;line-height:1.4}',
-    '.bw-task p{margin:4px 0 0;color:#7f8a95;font-size:11px;max-height:54px;overflow:hidden}',
-    '.bw-tabs{display:flex;gap:6px;overflow-x:auto;margin:2px 0 10px}',
-    '.bw-tabs button{border:1px solid #30363d;background:#171c21;color:#9aa5b1;border-radius:999px;padding:5px 10px;font:inherit;font-size:11px;white-space:nowrap}',
-    '.bw-tabs button.active{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent)}',
-    '.bw-back{display:inline-flex;align-items:center;gap:4px;color:var(--accent);font-size:12px;margin-bottom:8px;background:none;border:0;padding:0}',
-    '.bw-agent-head{display:flex;gap:10px;align-items:flex-start;margin-bottom:10px}',
-    '.bw-agent-head h3{margin:0;font-size:16px}',
-    '.bw-pair-hero{text-align:center}',
-    '.bw-pair-hero h3{font-size:18px;margin-bottom:4px}',
-    '.bw-pair-hero p{color:var(--muted,#8a95a1);font-size:12px;margin:0 0 14px}',
-    '.bw-pair-hero .bw-btn.primary{min-height:50px;font-size:15px}',
-    '.bw-manual{margin-top:14px;text-align:left;border-top:1px solid #262e36;padding-top:10px}',
-    '.bw-manual summary{cursor:pointer;color:#8a95a1;font-size:12px;padding:4px 0}',
-    '.bw-manual textarea{width:100%;min-height:80px;margin-top:8px;border:1px solid #30363d;border-radius:10px;background:#171c21;color:#e9edf1;padding:9px;font:12px/1.5 ui-monospace,monospace}',
-    '.bw-agent-head p{margin:3px 0 0;color:#8a95a1;font-size:12px}',
-  ].join('\n')
-  document.head.appendChild(style)
-}
-
 let bridgeCache: StoredBridge | null = null
 
 function parseStored(raw: string | null): StoredBridge | null {
@@ -138,11 +73,11 @@ function readStored(): StoredBridge | null {
 }
 
 async function store(device: StoredBridge): Promise<void> {
-  bridgeCache = device
   await writeBridgeRecord(JSON.stringify(device))
+  bridgeCache = device
 }
 
-async function unstore(): Promise<void> {
+export async function clearBridgeDevice(): Promise<void> {
   bridgeCache = null
   await writeBridgeRecord(null)
 }
@@ -216,12 +151,18 @@ export function hasStoredBridge(): boolean {
   return readStored() !== null
 }
 
+export function closeBridgeWorkbench(): boolean {
+  if (!activeWorkbench) return false
+  activeWorkbench.close()
+  return true
+}
+
 export function openBridgeWorkbench(options: WorkbenchOptions): void {
-  document.getElementById('bridge-workbench')?.remove()
-  injectStyle()
+  closeBridgeWorkbench()
   const overlay = h('div', { id: 'bridge-workbench', class: 'bw' })
   document.body.appendChild(overlay)
   const workbench = new Workbench(overlay, options)
+  activeWorkbench = workbench
   void workbench.start()
 }
 
@@ -242,7 +183,10 @@ class Workbench {
   #agentId: string | null = null
   #sessionId: string | null = null
   #messages: UiMessage[] = []
-  #draft = ''
+  #drafts = new Map<string, string>()
+  #snapshotRevision = 0
+  #sessionError = ''
+  #reading = false
   #sending = false
   #reloadTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -253,13 +197,16 @@ class Workbench {
 
   async start(): Promise<void> {
     this.#device = await loadBridgeDevice()
+    if (!this.#root.isConnected) return
     this.render()
     if (this.#device) await this.connect()
   }
 
   async connect(): Promise<void> {
     const device = this.#device
-    if (!device) { this.render(); return }
+    if (!device || !this.#root.isConnected) return
+    this.#client?.close()
+    this.#client = null
     this.#loading = true
     this.#error = ''
     this.#status = '正在连接…'
@@ -274,6 +221,7 @@ class Workbench {
         client.presets(),
         client.board(),
       ])
+      if (this.#client !== client) return
       this.#squads = state.squads
       this.#runs = state.runs
       this.#sessions = sessions
@@ -281,12 +229,15 @@ class Workbench {
       this.#tasks = board.tasks
       this.#status = '已连接 · ' + sessions.length + ' 会话 · ' + board.tasks.length + ' 任务'
     } catch (error) {
+      if (this.#client !== client) return
+      client.close()
+      this.#status = '连接失败'
       this.#error = error instanceof Error ? error.message : '连接远程桥失败'
       this.#client = null
-    } finally {
-      this.#loading = false
-      this.render()
     }
+    this.#loading = false
+    this.render()
+    if (this.#client && this.#sessionId) await this.reloadSnapshot()
   }
 
   onEvent(event: { method: string }): void {
@@ -296,14 +247,16 @@ class Workbench {
     }
   }
 
+  async requestUnpair(): Promise<void> {
+    if (await this.#options.requestUnpair() && this.#root.isConnected) this.unpair()
+  }
+
   header(): HTMLElement {
     const title = this.#device ? 'DSH 工作台' : '配对 DSH'
     const subtitle = this.#status || (this.#device ? '远程桥 · ' + bridgeHost(this.#device.url) : '智能体 / 会话 / 任务看板')
     const actions: HTMLElement[] = []
-    if (this.#client) actions.push(h('button', { text: '刷新', onclick: () => { void this.connect() } }))
-    if (this.#device) actions.push(h('button', { text: '解除', onclick: async () => {
-      if (await this.#options.requestUnpair() && this.#root.isConnected) await this.unpair()
-    } }))
+    if (this.#client) actions.push(h('button', { text: '刷新', disabled: this.#loading || this.#sending, onclick: () => { void this.connect() } }))
+    if (this.#device) actions.push(h('button', { text: '解除', class: 'danger', onclick: () => { void this.requestUnpair() } }))
     actions.push(h('button', { text: '关闭', onclick: () => this.close() }))
     return h('div', { class: 'bw-head' },
       h('div', { class: 'bw-title' }, h('strong', { text: title }), h('span', { text: subtitle })),
@@ -312,7 +265,7 @@ class Workbench {
   }
 
   nav(): HTMLElement {
-    if (!this.#device) return h('div')
+    if (!this.#device || this.#loading || this.#error) return h('div')
     const items: { id: Tab; label: string }[] = [
       { id: 'agents', label: '智能体' },
       { id: 'sessions', label: '会话' },
@@ -321,13 +274,26 @@ class Workbench {
       { id: 'memory', label: '记忆' },
     ]
     return h('div', { class: 'bw-nav' }, ...items.map((item) => h('button', {
-      class: item.id === this.#tab ? 'active' : '',
+      class: item.id === this.#tab ? 'active' : '', 'aria-pressed': String(item.id === this.#tab),
       onclick: () => { this.#tab = item.id; this.#agentId = null; this.#sessionId = null; this.render() },
     }, h('span', { text: item.label }))))
   }
 
   render(): void {
-    this.#root.replaceChildren(this.header(), h('div', { class: 'bw-main' }, ...this.main()), this.nav())
+    if (!this.#root.isConnected) return
+    const draft = this.#root.querySelector('textarea:focus')
+    const focus = draft instanceof HTMLTextAreaElement && draft.closest('.bw-compose')
+      ? [draft.selectionStart, draft.selectionEnd] : null
+    const main = h('div', { class: 'bw-main' }, ...this.main())
+    this.#root.replaceChildren(this.header(), main, this.nav())
+    if (this.#sessionId) {
+      const input = main.querySelector<HTMLTextAreaElement>('.bw-compose textarea')
+      if (input && focus) {
+        input.focus({ preventScroll: true })
+        input.setSelectionRange(focus[0], focus[1])
+      }
+      main.scrollTop = main.scrollHeight
+    }
   }
 
   main(): (Node | string)[] {
@@ -337,7 +303,7 @@ class Workbench {
       return [
         h('div', { class: 'bw-card' }, h('h3', { text: '远程桥连接失败' }), h('p', { text: this.#error }),
           h('button', { class: 'bw-btn primary block', text: '重试', onclick: () => { void this.connect() } }),
-          h('button', { class: 'bw-btn block', text: '重新配对', onclick: () => this.unpair() }),
+          h('button', { class: 'bw-btn block', text: '重新配对', onclick: () => { void this.requestUnpair() } }),
         ),
       ]
     }
@@ -351,33 +317,36 @@ class Workbench {
   }
 
   pairing(): (Node | string)[] {
-    const input = h('textarea', { placeholder: '粘 {token,url} 或 ws(s):// 配对链接' }) as HTMLTextAreaElement
-    const manualError = h('div', { class: 'bw-error' })
-    const status = h('div', { class: 'bw-status' })
-    const manually = h('details', { class: 'bw-manual' }) as HTMLDetailsElement
-    manually.append(
-      h('summary', { text: '高级：手动粘贴配对链接' }),
-      input,
-      h('button', { class: 'bw-btn block', text: '从剪贴板粘贴', onclick: () => {
-        void (async () => {
-          try {
-            const text = await navigator.clipboard.readText()
-            if (text) input.value = text
-          } catch { manualError.textContent = '剪贴板不可用，请手动粘贴' }
-        })()
-      } }),
-      h('button', { class: 'bw-btn primary block', text: '连接', onclick: () => { void this.applyScanned(input.value) } }),
-      status, manualError,
-    )
+    const input = h('textarea', { placeholder: '粘贴电脑上的配对链接', 'aria-label': '工作台配对链接',
+      'aria-describedby': 'bw-link-status', autocomplete: 'off', spellcheck: 'false' })
+    const feedback = h('p', { id: 'bw-link-status', role: 'status', 'aria-live': 'polite' })
+    const report = (message: string, error = true) => {
+      feedback.className = error ? 'bw-error' : 'bw-status'
+      feedback.textContent = message
+      input.setAttribute('aria-invalid', String(error))
+      if (message) feedback.scrollIntoView({ block: 'nearest' })
+    }
+    input.addEventListener('input', () => report('', false))
+    const paste = h('button', { class: 'bw-btn block', text: '从剪贴板粘贴', onclick: async () => {
+      try {
+        const text = await pasteText()
+        if (!text.trim()) { report('剪贴板里没有配对链接，请手动粘贴。'); return }
+        input.value = text
+        report('已粘贴，点按「连接」继续。', false)
+      } catch { report('剪贴板不可用，请手动粘贴。') }
+    } })
+    const connect = h('button', { class: 'bw-btn primary block', text: '连接', onclick: () => {
+      void this.applyScanned(input.value, report)
+    } })
     return [
       h('div', { class: 'bw-pair' },
         h('div', { class: 'bw-card bw-pair-hero' },
           h('h3', { text: '配对 DSH 工作台' }),
-          h('p', { text: '扫电脑「跨设备」页的二维码' }),
+          h('p', { text: '请在电脑的「跨设备」页面打开配对码。' }),
           h('button', { class: 'bw-btn primary block', text: '扫码配对', onclick: () => this.scanPair() }),
-          h('p', { class: 'bw-hint', text: 'Hub「手机连接」与 DSH「配对 iPhone」的码都能扫。' }),
-          ...(this.#error ? [h('div', { class: 'bw-error', text: this.#error })] : []),
-          manually,
+          h('p', { class: 'bw-hint', text: '支持调度中心和 DSH 工作台的配对码。' }),
+          this.#error ? h('div', { class: 'bw-error', role: 'alert', text: this.#error }) : null,
+          h('details', { class: 'bw-manual' }, h('summary', { text: '手动粘贴配对链接' }), input, paste, feedback, connect),
         ),
       ),
     ]
@@ -387,39 +356,40 @@ class Workbench {
     openQrScanner({ onResult: (text) => { void this.applyScanned(text) } })
   }
 
-  async applyScanned(text: string): Promise<void> {
+  async applyScanned(text: string, report?: (message: string, error?: boolean) => void): Promise<void> {
+    if (this.#loading || !this.#root.isConnected) return
     const raw = text.trim()
-    if (!raw) return
     const kind = classifyPairing(raw)
-    if (kind === 'unified') {
+    if (kind === 'unified' || kind === 'hub') {
       this.close()
-      this.#options.onUnifiedPairLink?.(raw)
+      if (kind === 'unified') this.#options.onUnifiedPairLink?.(raw)
+      else this.#options.onHubPairLink?.(raw)
       return
     }
-    if (kind === 'hub') {
-      this.close()
-      this.#options.onHubPairLink?.(raw)
-      return
+    const fail = (message: string) => {
+      this.#status = ''
+      if (report) report(message)
+      else { this.#error = message; this.render() }
     }
     if (kind !== 'bridge') {
-      this.#error = '这个二维码不是配对链接；请重扫或手动粘贴'
-      this.render()
+      fail(raw ? '配对链接无效，请重新复制或扫码。' : '请先粘贴配对链接。')
       return
     }
     this.#loading = true
-    this.#error = ''
-    this.#status = '正在配对…'
-    this.render()
+    const buttons = this.#root.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>('.bw-main button, .bw-main textarea')
+    buttons.forEach(button => { button.disabled = true })
+    if (report) report('正在配对…', false)
+    else this.#root.querySelector('.bw-hint')?.replaceChildren('正在配对…')
     try {
-      const payload = parsePairPayload(raw)
-      const device = await pairBridge(payload)
-      store(device)
+      const device = await pairBridge(parsePairPayload(raw))
+      if (!this.#root.isConnected) return
+      await store(device)
       this.#device = device
       await this.connect()
-    } catch (cause) {
+    } catch {
+      buttons.forEach(button => { button.disabled = false })
       this.#loading = false
-      this.#error = cause instanceof Error ? cause.message : '配对失败'
-      this.render()
+      fail('配对失败，请确认电脑和手机在同一网络，并使用最新配对码。')
     }
   }
 
@@ -472,7 +442,7 @@ class Workbench {
         const session = byId.get(run.sessionId)
         nodes.push(h('button', { class: 'bw-row', style: 'text-align:left;width:100%', onclick: () => { void this.openSession(run.sessionId) } },
           h('div', { class: 'bw-row-main' }, h('strong', { text: session?.title ?? run.sessionId }), h('small', { text: run.kind === 'squad' ? '整队运行' : '成员运行' })),
-          h('div', { class: 'bw-row-side', text: run.status }),
+          h('div', { class: 'bw-row-side', text: ({ running: '运行中', settled: '已完成', failed: '失败' })[run.status] ?? run.status }),
         ))
       }
     }
@@ -500,7 +470,8 @@ class Workbench {
     this.#tab = 'sessions'
     this.#sessionId = id
     this.#messages = []
-    this.#error = ''
+    this.#sessionError = ''
+    this.#reading = true
     this.render()
     await this.reloadSnapshot()
   }
@@ -509,12 +480,18 @@ class Workbench {
     const id = this.#sessionId
     const client = this.#client
     if (!id || !client) return
+    const revision = ++this.#snapshotRevision
+    const current = () => this.#client === client && this.#sessionId === id && this.#snapshotRevision === revision
     try {
       const snapshot = await client.snapshot(id)
+      if (!current()) return
       this.#messages = messagesOfSnapshot(snapshot)
+      this.#sessionError = ''
     } catch (error) {
-      this.#error = error instanceof Error ? error.message : '读取会话失败'
+      if (!current()) return
+      this.#sessionError = error instanceof Error ? error.message : '读取会话失败'
     }
+    this.#reading = false
     this.render()
   }
 
@@ -524,15 +501,21 @@ class Workbench {
       h('span', { class: 'bw-role', text: message.role === 'user' ? '我' : message.role === 'reason' ? '思考' : 'DSH' }),
       message.text,
     ))
-    const input = h('textarea', { placeholder: '给这个会话发消息…', value: this.#draft }) as HTMLTextAreaElement
-    input.addEventListener('input', () => { this.#draft = input.value })
-    const send = h('button', { class: 'bw-btn primary', text: this.#sending ? '发送中…' : '发送' }) as HTMLButtonElement
-    send.addEventListener('click', () => { void this.send(input) })
+    const id = this.#sessionId!
+    const input = h('textarea', { placeholder: '给这个会话发消息…', 'aria-label': '会话消息', rows: 1 })
+    input.value = this.#drafts.get(id) ?? ''
+    const send = h('button', { class: 'bw-btn primary', text: this.#sending ? '发送中…' : '发送',
+      disabled: this.#sending || !input.value.trim(), onclick: () => { void this.send(input) } })
+    input.addEventListener('input', () => {
+      this.#drafts.set(id, input.value)
+      send.disabled = this.#sending || !input.value.trim()
+    })
     return [
       h('button', { class: 'bw-back', text: '‹ 会话', onclick: () => { this.#sessionId = null; this.#messages = []; this.render() } }),
       h('div', { class: 'bw-card' }, h('h3', { text: session?.title ?? '会话' }), h('p', { text: (session?.cwd ?? '') + (session?.agentRunning ? ' · 正在运行' : '') })),
-      ...(this.#error ? [h('div', { class: 'bw-error', text: this.#error })] : []),
-      h('div', { class: 'bw-messages' }, ...(messages.length ? messages : [h('div', { class: 'bw-empty', text: '正在读取会话内容…' })])),
+      h('div', { class: 'bw-messages' }, ...(messages.length ? messages : [h('div', { class: 'bw-empty',
+        text: this.#reading ? '正在读取会话内容…' : '暂无消息' })])),
+      ...(this.#sessionError ? [h('div', { class: 'bw-error', role: 'alert', text: this.#sessionError })] : []),
       h('div', { class: 'bw-compose' }, input, send),
     ]
   }
@@ -543,18 +526,22 @@ class Workbench {
     const text = input.value.trim()
     if (!client || !id || !text || this.#sending) return
     this.#sending = true
-    this.#error = ''
-    this.#draft = ''
+    this.#sessionError = ''
+    this.#drafts.delete(id)
     this.render()
     try {
       await client.prompt(id, text)
       await new Promise((resolve) => setTimeout(resolve, 1200))
-      await this.reloadSnapshot()
+      if (client === this.#client && id === this.#sessionId) await this.reloadSnapshot()
     } catch (error) {
-      this.#error = error instanceof Error ? error.message : '发送失败'
+      if (client !== this.#client) return
+      if (!this.#drafts.has(id)) this.#drafts.set(id, text)
+      if (this.#sessionId === id) this.#sessionError = error instanceof Error ? error.message : '发送失败，请核对会话记录。'
     } finally {
-      this.#sending = false
-      this.render()
+      if (client === this.#client) {
+        this.#sending = false
+        this.render()
+      }
     }
   }
 
@@ -583,8 +570,8 @@ class Workbench {
   groupsView(): (Node | string)[] {
     return [
       h('div', { class: 'bw-card' },
-        h('h3', { text: '群聊仍走 Hub' }),
-        h('p', { text: 'DSH remote-bridge v1 没有群聊消息面；群聊继续用调度官的账号 ticket。这里先给入口，不画假消息。' }),
+        h('h3', { text: '群聊通过调度中心同步' }),
+        h('p', { text: '返回调度官，查看群聊或发起新的讨论。' }),
         h('button', { class: 'bw-btn primary block', text: '回调度官群聊', onclick: () => { this.close(); this.#options.onOpenHubGroups() } }),
       ),
     ]
@@ -593,17 +580,26 @@ class Workbench {
   memoryView(): (Node | string)[] {
     return [
       h('div', { class: 'bw-card' },
-        h('h3', { text: '记忆：远程桥还没有这一面' }),
-        h('p', { text: '远程桥还没有记忆接口，这里先空着。DSH 补上 docs/dsh-phone-api.md 里的 memory.readPhone 之后才会显示。' }),
+        h('h3', { text: '在调度官中查看记忆' }),
+        h('p', { text: '返回调度官，查看电脑已授权的记忆。' }),
+        this.#options.onOpenHubMemory ? h('button', { class: 'bw-btn primary block', text: '回调度官记忆',
+          onclick: () => { this.close(); this.#options.onOpenHubMemory?.() } }) : null,
       ),
     ]
   }
 
   unpair(): void {
-    void unstore()
+    void clearBridgeDevice()
     this.#device = null
     this.#client?.close()
     this.#client = null
+    this.#drafts.clear()
+    this.#messages = []
+    this.#sessionId = null
+    this.#agentId = null
+    this.#loading = false
+    this.#sending = false
+    this.#presets = []
     this.#sessions = []
     this.#squads = []
     this.#runs = []
@@ -615,6 +611,7 @@ class Workbench {
   }
 
   close(): void {
+    if (activeWorkbench === this) activeWorkbench = null
     if (this.#reloadTimer) clearTimeout(this.#reloadTimer)
     this.#client?.close()
     this.#client = null

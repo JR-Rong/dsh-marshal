@@ -71,7 +71,9 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 export function toast(message: string, kind: 'info' | 'error' = 'info'): void {
   document.querySelectorAll('.toast').forEach((node) => node.remove())
   const node = el('div', { class: 'toast' + (kind === 'error' ? ' error' : ''), text: message, role: 'status' })
-  document.body.append(node)
+  // 全屏文件预览等模态框位于浏览器顶层，挂到 body 的复制提示会被挡住。
+  const host = [...document.querySelectorAll('dialog[open]')].at(-1) ?? document.body
+  host.append(node)
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => node.remove(), 2600)
 }

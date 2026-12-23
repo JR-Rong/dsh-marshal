@@ -74,7 +74,8 @@
       const floors = Math.ceil(team.length / 12);
       const current = Math.max(0, Math.min(floors - 1, floor));
       const members = team.slice(current * 12, current * 12 + 12);
-      const signature = JSON.stringify(members.map(row => [row.key, row.mode, row.seat]));
+      const signature = JSON.stringify(members.map(row => [row.key, row.seat]));
+      const activeMembers = React.useRef(members);
       const active = team.find(row => row.key === selected);
       const visiting = members[focus];
       const working = team.filter(p => p.mode === 'work').length;
@@ -89,10 +90,13 @@
         }
       }, [selected]);
       React.useEffect(() => {
+        activeMembers.current = members;
+        scene.current?.updateActivity(members);
+      }, [signature, members.map(row => row.mode).join(',')]);
+      React.useEffect(() => {
         if (!stage.current || !members.length) return;
         const root = stage.current;
         const pins = [...root.querySelectorAll('.office-pin')];
-        const actors = members.map((person, i) => ({ person, pin: pins[i] }));
         // The host can switch appearance independently of the OS while this tab stays mounted.
         let dark, columns;
         let visitingIndex = -1;
@@ -108,6 +112,7 @@
           const looks = {};
           try {
             setFailed(false);
+            const actors = activeMembers.current.map((person, i) => ({ person, pin: pins[i] }));
             scene.current = mvOfficeEngine().mountOfficeScene(root, actors, dark, (i, url) => {
               looks[members[i].key] = url;
             }, changeFocus, () => setFailed(true), columns);

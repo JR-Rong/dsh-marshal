@@ -1,6 +1,6 @@
 import { button, el, formatTime, toast, type Child } from './dom.ts'
-import { sessionTitle, type SessionRow } from './marshal.ts'
-import type { Employee } from './office-team.ts'
+import { sessionTitle, type RosterEntry, type SessionRow } from './marshal.ts'
+import { employeeKey, type Employee } from './office-team.ts'
 import { BOARD_STATUS_LABELS, type Ticket } from './tickets.ts'
 
 type Scene = ReturnType<typeof import('./office-scene.ts').mountOfficeScene>
@@ -8,12 +8,24 @@ type Actions = {
   icon: (name: string) => SVGElement
   list: () => void
   menu: () => void
+  nodes: () => void
+  refresh: () => void
   employee: (key: string) => void
   ticket: (item: Ticket) => void
   board: () => void
 }
 const floorSize = 12
 const portraits = new Map<number, { url: string; tint: string }>()
+// Search and host filters can reorder the directory. Keep the last office look
+// for each employee without retaining their session or starting a new scene.
+const looks = new Map<string, number>()
+export function directoryAvatar(member: RosterEntry) {
+  const index = looks.get(employeeKey(member))
+  if (index === undefined || !portraits.has(index)) return null
+  const node = el('span', { class: 'office-avatar', 'aria-hidden': 'true' })
+  paint(node, index)
+  return node
+}
 function paint(face: HTMLElement, index: number) {
   const portrait = portraits.get(index)
   if (!portrait) return
@@ -37,6 +49,7 @@ const seatLabel = (p: Employee) => '工位 ' + String(p.seat).padStart(2, '0')
 export class Office {
   private surface = el('section', { class: 'office-stage', 'aria-label': '三维办公室' })
   private scene?: Scene
+  private refreshActivity?: (members: Employee[]) => void
   private signature = ''
   private generation = 0
   private floor = 0
@@ -59,6 +72,7 @@ export class Office {
     this.signature = ''
     this.scene?.dispose()
     this.scene = undefined
+    this.refreshActivity = undefined
   }
 
   private showFloor() {
@@ -67,12 +81,16 @@ export class Office {
     this.floor = Math.min(this.floor, Math.max(0, floors - 1))
     const members = this.team.slice(this.floor * floorSize, (this.floor + 1) * floorSize)
     const dark = getComputedStyle(document.documentElement).colorScheme === 'dark'
-    const signature = JSON.stringify([this.floor, floors, dark, members.map(p => [p.key, p.member.name, p.mode, p.label])])
-    if (signature === this.signature) return
+    const signature = JSON.stringify([this.floor, floors, dark, members.map(p => [p.key, p.member.name])])
+    if (signature === this.signature) {
+      this.refreshActivity?.(members)
+      return
+    }
     this.clearScene()
     this.signature = signature
     stage.replaceChildren()
     stage.hidden = !members.length
+    stage.dataset.rows = String(Math.ceil(members.length / 3))
     if (!members.length) return
     const generation = this.generation
     const failed = () => {
@@ -107,6 +125,17 @@ export class Office {
         badge.replaceChildren(avatar(person), el('b', { text: person.member.name }), status(person))
       }
     }
+    this.refreshActivity = next => {
+      if (members.every((p, i) => p.mode === next[i].mode && p.label === next[i].label)) return
+      actors.forEach((actor, i) => {
+        const person = next[i]
+        members[i] = actor.person = person
+        actor.pin.dataset.mode = person.mode
+        actor.pin.setAttribute('aria-label', seatLabel(person) + ' ' + person.member.name + ' ' + person.label)
+      })
+      this.scene?.updateActivity(members)
+      change(this.focus)
+    }
     const loading = el('span', { class: 'office-loading', text: '正在布置工位…' })
     stage.append(controls, badge, loading)
     void import('./office-scene.ts').then(({ mountOfficeScene }) => {
@@ -124,8 +153,10 @@ export class Office {
     }).catch(failed)
   }
 
-  view(team: Employee[], scope: Child, tickets: Ticket[], message: string): Child[] {
+  view(team: Employee[], scope: Child, tickets: Ticket[], message: string, hasHost: boolean): Child[] {
     this.team = team
+    looks.clear()
+    for (const person of team) looks.set(person.key, (person.seat - 1) % floorSize)
     this.showFloor()
     const a = this.actions
     const working = team.filter(p => p.mode === 'work').length
@@ -151,8 +182,15 @@ export class Office {
       el('div', { class: 'office-rows' }, ...tickets.slice(0, 5).map(item =>
         el('button', { class: 'office-ticket', onClick: () => a.ticket(item) },
           el('span', { text: item.title }), el('small', { text: BOARD_STATUS_LABELS[item.status] ?? item.status })))))
-    return [title, this.surface, team.length ? roster : el('p', { class: 'office-empty', role: 'status',
-      text: message || '等待主机同步智能体…' }), tickets.length ? records : null]
+    const empty = !team.length && el('section', { class: 'office-empty' },
+      a.icon(hasHost ? 'agents' : 'monitor'),
+      el('h2', { text: hasHost ? '暂无智能体' : '尚未连接主机' }),
+      el('p', { role: 'status', text: message || (hasHost
+        ? '主机完成同步后，团队会出现在这里。' : '请在电脑上启动调度官，再刷新团队。') }),
+      el('div', {},
+        button('前往节点', a.nodes, { class: hasHost ? 'ghost' : 'primary' }),
+        button('刷新团队', a.refresh, { class: hasHost ? 'primary' : 'ghost' })))
+    return [title, this.surface, team.length ? roster : empty, tickets.length ? records : null]
   }
 }
 
