@@ -4097,6 +4097,40 @@ void main() {
 .mv-tag-row{display:flex;flex-wrap:wrap;gap:var(--mv-xs);align-items:center;min-width:0}
 .mv-toolbar-group{gap:var(--mv-xs);padding:3px;border-radius:calc(var(--mv-radius) - 2px);background:color-mix(in srgb,currentColor 4%,transparent);border:1px solid var(--dsw-alias-marshal-border)}
 .mv-toolbar-group .mv-btn{border-color:transparent;min-height:calc(var(--mv-control) - 4px)}
+.mv-memory-page{
+  display:flex;flex:1;min-width:0;min-height:0;flex-direction:column;overflow:auto;
+  container:mv-memory / inline-size;--memory-rule:1px solid var(--dsw-alias-marshal-border);
+  --memory-blue:var(--dsw-alias-marshal-accent);--memory-muted:var(--dsw-alias-marshal-muted)
+}
+.mv-memory-page>*{flex-shrink:0}
+.mv-memory-tools,.mv-memory-actions,.mv-memory-search,.mv-segment{display:flex;align-items:center;gap:4px;max-width:100%;box-sizing:border-box}
+.mv-memory-tools{flex-wrap:wrap;gap:8px 12px;padding:14px 16px 0}
+.mv-memory-views{padding-block:10px 12px;border-bottom:var(--memory-rule)}
+.mv-memory-tools button,.mv-memory-hud button{
+  display:inline-flex;flex:none;align-items:center;justify-content:center;gap:5px;
+  font:inherit;font-size:13px;font-weight:500;white-space:nowrap;color:inherit;
+  cursor:pointer;min-height:30px;padding:4px 10px;border:0;border-radius:8px;background:transparent
+}
+.mv-memory-actions{flex-wrap:wrap;color:var(--memory-muted)}
+.mv-memory-actions:empty{display:none}
+.mv-memory-tools button:hover{background:var(--dsw-alias-marshal-hover)}
+.mv-memory-tools .mv-memory-new,.mv-memory-actions button:is([aria-pressed=true],[aria-expanded=true]){color:var(--memory-blue);background:var(--dsw-alias-marshal-tint)}
+.mv-memory-tools .mv-memory-new:hover{background:color-mix(in srgb,var(--memory-blue) 20%,transparent)}
+.mv-memory-tools button:focus-visible,.mv-memory-hud button:focus-visible,.mv-memory-row:focus-visible{outline:2px solid var(--memory-blue);outline-offset:-2px}
+.mv-segment,.mv-memory-search,.mv-scope-pick{padding:3px;border-radius:11px;background:var(--dsw-alias-marshal-layer);color:var(--memory-muted)}
+.mv-segment{gap:2px;overflow:auto;scrollbar-width:thin}
+.mv-segment button:is([aria-selected=true],[aria-pressed=true]){background:var(--dsw-alias-marshal-surface);box-shadow:0 1px 4px #0002;color:var(--dsw-alias-marshal-text);font-weight:600}
+.mv-scope-pick{height:36px;min-width:95px;max-width:180px;border:0;padding-inline:8px;color:inherit;font:inherit}
+.mv-memory-engine{font-size:12px;color:var(--dsw-alias-marshal-success)}
+.mv-memory-search{flex:1 1 200px;max-width:300px;margin-inline-start:auto;padding-inline-start:10px}
+.mv-memory-search:focus-within{box-shadow:0 0 0 2px var(--memory-blue)}
+.mv-memory-search input{min-width:0;flex:1;border:0;outline:none;background:none;color:var(--dsw-alias-marshal-text);font:inherit}
+.mv-memory-search input::placeholder{color:var(--memory-muted)}
+.mv-memory-search button{color:var(--memory-blue)}
+.mv-memory-views .mv-memory-meta{margin-inline-start:auto}
+.mv-memory-sync{border-inline-start:var(--memory-rule);padding-inline-start:8px}
+.mv-memory-workbench{display:flex;flex:1 0 320px;min-width:0;min-height:0;box-sizing:border-box;padding:14px 16px 16px;gap:12px}
+.mv-memory-page .mv-tone-chip{color:color-mix(in srgb,var(--mv-tone) 30%,var(--dsw-alias-marshal-text));border-color:transparent}
 .mv-memory-detail{flex:none;display:flex;flex-direction:column;gap:var(--mv-sm);width:min(320px,100%);box-sizing:border-box;overflow:auto;padding:var(--mv-md);border:1px solid var(--dsw-alias-marshal-border);border-radius:var(--mv-radius);background:var(--dsw-alias-marshal-surface);box-shadow:var(--dsw-alias-marshal-shadow)}
 .mv-memory-head{display:grid;gap:calc(var(--mv-xs) + 2px);padding-block-end:var(--mv-sm);border-block-end:1px solid var(--dsw-alias-marshal-border)}
 .mv-memory-title{margin:0;font-size:calc(var(--mv-font-title) + 2px);line-height:1.35;overflow-wrap:anywhere}
@@ -4106,16 +4140,53 @@ void main() {
 .mv-memory-conflict{display:grid;gap:var(--mv-sm);padding:var(--mv-sm);border-radius:var(--mv-radius);background:color-mix(in srgb,#d08a2a 12%,var(--dsw-alias-marshal-surface));border:1px solid color-mix(in srgb,#d08a2a 38%,transparent)}
 .mv-memory-conflict p{margin:0;font-size:var(--mv-font-small)}
 .mv-memory-list{flex:none;display:flex;flex-direction:column;width:min(268px,34%);min-height:0;box-sizing:border-box;overflow:hidden;border:1px solid var(--dsw-alias-marshal-border);border-radius:var(--mv-radius);background:var(--dsw-alias-marshal-surface)}
-.mv-memory-list-head{display:flex;align-items:center;justify-content:space-between;gap:var(--mv-xs);padding:var(--mv-sm) var(--mv-md);border-block-end:1px solid var(--dsw-alias-marshal-border);font-size:var(--mv-font-small);color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
+.mv-memory-list-head{display:flex;align-items:center;justify-content:space-between;gap:var(--mv-xs);padding:var(--mv-md);border-block-end:1px solid var(--dsw-alias-marshal-border);font-size:var(--mv-font-small);color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
 .mv-memory-list-body{flex:1;min-height:0;overflow:auto;padding:var(--mv-xs);display:flex;flex-direction:column;gap:2px}
-.mv-memory-row{display:grid;gap:3px;width:100%;box-sizing:border-box;text-align:left;font:inherit;color:inherit;cursor:pointer;padding:7px var(--mv-sm);border-radius:calc(var(--mv-radius) - 4px);border:1px solid transparent;background:transparent;transition:background .12s,border-color .12s}
+.mv-memory-row{display:grid;gap:3px;width:100%;box-sizing:border-box;text-align:left;font:inherit;color:inherit;cursor:pointer;padding:10px var(--mv-sm);border-radius:calc(var(--mv-radius) - 4px);border:1px solid transparent;background:transparent;transition:background .12s,border-color .12s}
 .mv-memory-row:hover{background:var(--dsw-alias-marshal-hover)}
-.mv-memory-row[data-active="true"]{background:var(--dsw-alias-marshal-tint);border-color:color-mix(in srgb,var(--dsw-alias-marshal-accent) 45%,transparent)}
-.mv-memory-row-title{font-size:var(--mv-font-small);font-weight:var(--mv-weight);line-height:1.38;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
-.mv-memory-row-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
-.mv-memory-canvas-shell{flex:1;min-width:0;min-height:0;position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-marshal-border)}
-.mv-memory-hud{position:absolute;inset-block-start:10px;inset-inline:10px;display:flex;align-items:center;justify-content:space-between;gap:var(--mv-sm);flex-wrap:wrap;pointer-events:none;z-index:2}
-.mv-memory-hud-bar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;pointer-events:auto;padding:4px 6px;border-radius:10px;background:color-mix(in srgb,var(--dsw-alias-marshal-surface) 88%,transparent);backdrop-filter:blur(8px);border:1px solid var(--dsw-alias-marshal-border);box-shadow:0 2px 8px #0001}
+.mv-memory-row[data-active="true"]{background:var(--dsw-alias-marshal-tint);border-color:transparent;color:var(--memory-blue)}
+.mv-memory-row-title{font-size:var(--mv-font);font-weight:500;line-height:1.48;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.mv-memory-row-meta{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
+.mv-memory-canvas-shell{flex:1;min-width:0;min-height:0;container:mv-map / inline-size;position:relative;border-radius:14px;overflow:hidden;border:var(--memory-rule)}
+.mv-memory-hud{
+  position:absolute;bottom:12px;inset-inline:12px;z-index:2;pointer-events:none;
+  display:flex;justify-content:space-between;align-items:end;gap:8px;--hud-bg:var(--dsw-alias-marshal-surface)
+}
+.mv-memory-canvas-shell[data-mode="3d"] .mv-memory-hud{--hud-bg:#101b31;color:#eef4ff;--memory-blue:#89c5ff}
+.mv-memory-hud-bar{
+  display:flex;align-items:center;gap:2px;min-width:0;pointer-events:auto;padding:3px 4px;border-radius:12px;
+  overflow-x:auto;scrollbar-width:thin;backdrop-filter:blur(16px);font-variant-numeric:tabular-nums;
+  background:color-mix(in srgb,var(--hud-bg) 84%,transparent);border:1px solid color-mix(in srgb,currentColor 13%,transparent);box-shadow:0 2px 10px #0001
+}
+.mv-memory-hud-bar:last-child{flex:none}
+.mv-kind-picker{display:none}
+@container mv-map (max-width:715px){
+  .mv-kind-legend{display:none}
+  .mv-kind-picker{display:block;pointer-events:auto;min-width:0;height:36px;padding:0 8px;border:var(--memory-rule);border-radius:11px;font:inherit;color:inherit;background:var(--hud-bg)}
+}
+.mv-memory-hud button{padding:3px 8px;font-size:12px;min-height:28px}
+.mv-memory-hud button[aria-label]{font-size:16px;min-width:28px;padding:0}
+.mv-memory-hud button:hover{background:color-mix(in srgb,currentColor 9%,transparent)}
+.mv-memory-hud button[aria-pressed=true]{color:var(--memory-blue);background:color-mix(in srgb,currentColor 15%,transparent)}
+.mv-zoom{font-size:12px;text-align:center;min-width:42px}
+@container mv-memory (max-width:1080px){
+  .mv-memory-workbench:has(.mv-memory-detail) .mv-memory-list{display:none}
+  .mv-memory-list{width:224px}
+  .mv-memory-views .mv-memory-meta{order:1}
+  .mv-memory-sync{margin-inline-start:auto;border:none}
+}
+@container mv-memory (max-width:760px){
+  .mv-memory-views,.mv-memory-tools{padding-inline:10px;gap:6px}
+  .mv-memory-tools button{font-size:12px;padding-inline:7px}
+  .mv-memory-search{max-width:none}
+  .mv-memory-workbench{flex-direction:column;gap:8px;padding:10px}
+  .mv-memory-workbench:has(.mv-memory-list){flex-basis:460px}
+  .mv-memory-list{width:100%;max-height:134px}
+  .mv-memory-list-head{padding:5px 10px}
+  .mv-memory-workbench:has(.mv-memory-detail){flex-basis:630px}
+  .mv-memory-detail{width:100%;max-height:300px}
+  .mv-memory-sync{padding:0}
+}
 .mv-stack,.mv-sections,.mv-agent-card{display:grid;gap:var(--mv-sm);min-width:0}
 .mv-sections{padding:var(--mv-sm) var(--mv-md)}
 .mv-session-actions{flex:1;min-width:0}.mv-native-session{display:flex;align-items:center;gap:var(--mv-xs);min-width:0}
@@ -4185,6 +4256,76 @@ void main() {
 .mv-composer-dock{gap:var(--mv-xs);padding-inline:var(--mv-xs);font-size:var(--mv-font-small)}
 .mv-composer-dock .mv-btn{border:0;min-height:var(--mv-xl)}
 .mv-composer-dock .mv-truncate{max-width:50%}
+/* The host gives this slot the entire conversation width, independently of the input card. */
+.mv-direct-dock{
+  box-sizing:border-box;flex:none;justify-content:center;align-self:center;margin:4px auto 7px;
+  width:calc(100% - 2 * var(--dsh-composer-side-clearance,16px));max-width:var(--dsh-composer-card-max-width,912px);
+  gap:6px;font-size:var(--mv-font);container:mv-dock / inline-size
+}
+.mv-direct-dock .mv-btn{justify-content:center;min-height:30px;max-width:100%;border-radius:9px;font-weight:500;gap:6px;overflow-wrap:anywhere}
+.mv-direct-dock .mv-model{min-width:18px;text-align:center;font-variant-numeric:tabular-nums}
+.mv-direct-dock .mv-guidance-action,.mv-direct-dock .mv-dock-owner svg{color:var(--dsw-alias-marshal-accent)}
+.mv-dock-owner{display:flex;align-items:center;gap:5px;max-width:32%;padding-right:12px;border-right:1px solid var(--dsw-alias-marshal-border)}
+.mv-dock-owner svg{flex:none}
+.mv-direct-dock .mv-dock-owner .mv-truncate{max-width:none}
+.mv-dock-call{position:relative;display:flex}
+.mv-dock-tip{display:none;position:absolute;right:0;bottom:100%;white-space:nowrap;padding:6px 10px;border-radius:8px;font-size:12px;background:var(--dsw-alias-marshal-surface);box-shadow:var(--dsw-alias-marshal-shadow)}
+.mv-dock-call:is(:hover,:focus-within) .mv-dock-tip{display:block}
+.mv-direct-dock [role=status]{flex-basis:100%;text-align:center}
+@container mv-dock (max-width:400px){
+  .mv-direct-dock .mv-btn{padding-inline:5px;gap:3px;font-size:12px}
+  .mv-dock-owner{padding-right:6px;max-width:22%}
+}
+.mv-direct,.mv-direct-pane,.mv-direct-body,.mv-direct-session{display:flex;flex:1;min-height:0;min-width:0}
+.mv-direct{container:mv-direct / inline-size;overflow:hidden;--dsw-alias-brand-primary:var(--dsw-alias-marshal-accent)}
+.mv-direct-pane,.mv-direct-session{flex-direction:column}
+.mv-direct-session{isolation:isolate}
+.mv-direct-body{position:relative;overflow:hidden}
+.mv-direct-rail,.mv-direct-drawer{box-sizing:border-box;flex:none;display:flex;flex-direction:column;overflow:auto;background:color-mix(in srgb,var(--dsw-alias-marshal-layer) 43%,transparent)}
+.mv-direct-rail{width:clamp(180px,19%,236px);gap:2px;padding:12px 10px;border-inline-end:1px solid var(--dsw-alias-marshal-border)}
+.mv-rail-title{padding:4px 10px 8px;font-size:12px;color:var(--dsw-alias-marshal-muted);font-weight:600}
+.mv-direct-rail button,.mv-recent-chat,.mv-history-actions button{display:flex;align-items:center;gap:9px;text-align:start;border:0;background:none;border-radius:10px;font:inherit;color:inherit;cursor:pointer;padding:8px 10px}
+.mv-direct-rail button{width:100%;min-height:42px;flex:none}
+.mv-direct-rail button:first-of-type{margin-bottom:5px}
+.mv-direct-rail .mv-svg{margin-inline:4px;color:var(--dsw-alias-marshal-muted)}
+.mv-direct-rail small{font-size:12px;color:var(--dsw-alias-marshal-muted);font-variant-numeric:tabular-nums}
+.mv-direct-rail button:hover,.mv-recent-chat:hover,.mv-chat-record:hover,.mv-history-actions button:hover{background:var(--dsw-alias-marshal-hover)}
+.mv-direct-rail button[aria-pressed=true],.mv-recent-chat[aria-current=true],.mv-direct-tools button[aria-pressed=true]{background:var(--dsw-alias-marshal-tint);color:var(--dsw-alias-marshal-accent);font-weight:600}
+.mv-direct-head{display:flex;flex:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;padding:11px max(16px,calc((100% - 1152px)/2));border-bottom:1px solid var(--dsw-alias-marshal-border)}
+.mv-direct-identity{display:flex;align-items:center;gap:10px;min-width:0;max-width:100%}
+.mv-direct-identity strong{font-size:15px}
+.mv-direct-role{flex:none;font-size:11px;font-weight:500;border-radius:6px;padding:1px 6px;background:var(--dsw-alias-marshal-layer);color:var(--dsw-alias-marshal-muted)}
+.mv-direct-tools{display:flex;gap:4px;align-items:center;max-width:100%;overflow:auto;scrollbar-width:thin}
+.mv-direct-tools .mv-btn{flex:none;white-space:nowrap;border:0;border-radius:8px;color:var(--dsw-alias-marshal-muted);font-weight:500}
+.mv-direct-tools .mv-btn:focus-visible{outline-offset:-2px}
+.mv-direct-drawer{width:296px;border-inline-start:1px solid var(--dsw-alias-marshal-border);padding:14px;gap:16px}
+.mv-direct-drawer .mv-drawer-close{display:none}
+.mv-managed-item{display:grid;gap:7px;min-width:0;border-bottom:1px solid var(--dsw-alias-marshal-border);padding:5px 2px 12px}
+.mv-managed-item input{min-width:0}
+.mv-recent-chat{display:grid;grid-template-columns:minmax(0,1fr);gap:2px}
+.mv-chat-history{flex:1;overflow:auto;padding:8px max(12px,calc((100% - 1020px)/2))}
+.mv-chat-record{display:flex;align-items:center;gap:12px;padding:14px 10px;cursor:pointer;border-radius:10px}
+.mv-chat-record[data-editing]{cursor:default}
+.mv-history-actions{display:flex;gap:2px}
+.mv-history-actions button{padding:5px 9px;font-size:12px;color:var(--dsw-alias-marshal-muted)}
+.mv-history-actions button:last-child{color:var(--dsw-alias-marshal-accent)}
+@container mv-direct (max-width:1000px){
+  .mv-direct-head{padding:10px 12px}
+  .mv-direct-drawer{position:absolute;inset-block:0;inset-inline-end:0;max-width:100%;z-index:4;background:var(--dsw-alias-marshal-surface);box-shadow:var(--dsw-alias-marshal-shadow)}
+  .mv-direct-drawer .mv-drawer-close{display:flex;align-self:end;flex:none}
+}
+@container mv-direct (max-width:730px){
+  .mv-direct-rail{width:58px;padding:8px 5px}
+  .mv-direct-rail button{justify-content:center;padding-inline:4px}
+  .mv-direct-rail :is(.mv-rail-title,.mv-copy,small){position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .mv-chat-record{flex-wrap:wrap}
+  .mv-history-actions{width:100%;justify-content:end}
+}
+@container mv-direct (max-width:540px){
+  .mv-direct-tools{flex-wrap:wrap;gap:2px}
+  .mv-direct-tools .mv-btn{font-size:12px;padding-inline:6px}
+}
+
 .mv-guidance-dialog{box-sizing:border-box;max-width:min(var(--mv-float-width),calc(100vw - 2 * var(--mv-lg)));max-height:calc(100vh - 2 * var(--mv-xl));overscroll-behavior:contain}
 .mv-guidance-dialog::backdrop{background:color-mix(in srgb,currentColor 35%,transparent)}
 
@@ -4370,6 +4511,8 @@ void main() {
       };
     }
     const mvGlyphs = {
+      list: 'M4 6h.1M4 12h.1M4 18h.1M9 6h11M9 12h11M9 18h11',
+      search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6',
       phone: 'M7 4H4v3a13 13 0 0 0 13 13h3v-4l-5-2-2 2a10 10 0 0 1-5-5l2-2-2-5Z',
       hangup: 'M3 14a14 14 0 0 1 18 0v4h-5v-3a10 10 0 0 0-8 0v3H3Z',
       chat: 'M4 4h16v12H9l-5 4V4Z M8 9h8M8 12h5',
@@ -4808,11 +4951,11 @@ void main() {
           return hVal >>> 0;
         };
         if (rawNodes.length === 0) {
-          return { nodes: [], edges: [], neighbors: new Map(), labelIds: new Set(), pinnedCount: 0, spanX: 360, spanY: 260, span3d: 260 };
+          return { nodes: [], edges: [], neighbors: new Map(), labelIds: new Set(), pinnedCount: 0, spanX: 360, spanY: 260 };
         }
         if (rawNodes.length === 1) {
           const only = { ...rawNodes[0], x2d: 0, y2d: 0, x: 0, y: 0, z: 0 };
-          return { nodes: [only], edges: [], neighbors: new Map(), labelIds: new Set([only.id]), pinnedCount: only.pinned ? 1 : 0, spanX: 360, spanY: 260, span3d: 260 };
+          return { nodes: [only], edges: [], neighbors: new Map(), labelIds: new Set([only.id]), pinnedCount: only.pinned ? 1 : 0, spanX: 360, spanY: 260 };
         }
         const groupOrder = ['global', 'workspace', 'agent'];
         const buckets = new Map();
@@ -4911,19 +5054,20 @@ void main() {
         const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
         const spanX = Math.max(360, (maxX - minX) + 180);
         const spanY = Math.max(260, (maxY - minY) + 120);
-        const zSpread = Math.min(260, Math.max(110, Math.sqrt(placed.length) * 22));
-        const nodes = placed.map(n => {
-          const x2d = n.x2d - cx;
-          const y2d = n.y2d - cy;
-          const z = ((hash('depth:' + n._seed) % 1000) / 1000 - 0.5) * zSpread;
-          const { _seed, ...rest } = n;
-          return { ...rest, x2d, y2d, x: x2d * 0.58, y: y2d * 0.68, z };
+        // Give the 2D clusters depth, keeping every orbit inside a sphere smaller
+        // than the focal length even when the graph has hundreds of entries.
+        const outer = Math.max(1, ...placed.map(n => Math.hypot((n.x2d - cx) / 1.36, (n.y2d - cy) / 0.92)));
+        const nodes = placed.map(({ _seed, ...node }) => {
+          const x2d = node.x2d - cx, y2d = node.y2d - cy;
+          const x = 300 * (x2d / 1.36) / outer, y = 300 * (y2d / 0.92) / outer;
+          const depth = (hash('depth:' + _seed) / 0xffffffff - 0.5) * 1.6;
+          const z = depth * Math.sqrt(Math.max(0, 300 ** 2 - x ** 2 - y ** 2));
+          return { ...node, x2d, y2d, x, y, z };
         });
-        const span3d = Math.max(280, Math.hypot(spanX * 0.58, spanY * 0.68) * 0.62);
         const labelIds = new Set([...nodes]
           .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (Number(b.importance) || 0) - (Number(a.importance) || 0))
-          .slice(0, nodes.length > 40 ? 18 : 24).map(node => node.id));
-        return { nodes, edges, neighbors, labelIds, pinnedCount, spanX, spanY, span3d };
+          .slice(0, Math.max(24, Math.ceil(nodes.length / 8))).map(node => node.id));
+        return { nodes, edges, neighbors, labelIds, pinnedCount, spanX, spanY };
       }, [graph]);
       const layoutRef = React.useRef(layout);
       layoutRef.current = layout;
@@ -4931,10 +5075,42 @@ void main() {
       React.useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return undefined;
-        const tokens = ['state-warning-primary', 'marshal-accent', 'marshal-success',
-          'label-secondary', 'marshal-danger', 'state-info-primary'];
-        const fallbackHues = [38, 215, 155, 265, 5, 185];
-        const stars = Array.from({ length: 120 }, (_, index) => ({ x: (index * 73 % 997) / 997, y: (index * 151 % 991) / 991, r: (index % 7) / 7 + 0.2 }));
+        // MemoryPage supplies the user's pause/resume setting. Standalone canvases
+        // follow the system preference until an explicit setting is provided.
+        const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+        const reducedMotion = typeof motionQuery?.matches === 'boolean' ? motionQuery : null;
+        const colors = kinds.map(kind => mvMemoryKindLabel(kind)[1]);
+        let seed = 9137;
+        const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+        const stars = Array.from({ length: 640 }, () => ({
+          x: random(), y: random(), r: 0.35 + random() ** 3, phase: random() * 2 * Math.PI,
+        }));
+        // Reuse one small sprite per kind instead of rebuilding hundreds of gradients every frame.
+        const sprites = new Map();
+        const starSprite = color => {
+          if (sprites.has(color)) return sprites.get(color);
+          const sprite = canvas.ownerDocument?.createElement('canvas');
+          if (!sprite) return;
+          sprite.width = sprite.height = 160;
+          const paint = sprite.getContext('2d');
+          if (!paint) return;
+          const halo = paint.createRadialGradient(80, 80, 0, 80, 80, 80);
+          halo.addColorStop(0, color);
+          halo.addColorStop(0.24, color);
+          halo.addColorStop(0.25, color + '65');
+          halo.addColorStop(0.5, color + '1b');
+          halo.addColorStop(1, color + '00');
+          paint.fillStyle = halo;
+          paint.fillRect(0, 0, 160, 160);
+          const light = paint.createRadialGradient(74, 73, 0, 80, 80, 20);
+          light.addColorStop(0, '#ffffffe0');
+          light.addColorStop(0.62, color);
+          light.addColorStop(1, color + 'bb');
+          paint.fillStyle = light;
+          paint.beginPath(); paint.arc(80, 80, 20, 0, Math.PI * 2); paint.fill();
+          sprites.set(color, sprite);
+          return sprite;
+        };
         const camera = cameraRef.current;
         let width = 0, height = 0, pointerId = null;
         let rotY = camera.yaw;
@@ -4960,18 +5136,21 @@ void main() {
               depth: 0,
             };
           }
-          const cur = layoutRef.current;
           const cy = Math.cos(rotY), sy = Math.sin(rotY);
           const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
-          let x = node.x * cy - node.z * sy;
-          let z = node.x * sy + node.z * cy;
-          let y = node.y * cp - z * sp;
-          z = node.y * sp + z * cp;
-          const focal = 900;
-          const denomX = Math.max(560, (cur.span3d || 260) * 1.35);
-          const denomY = Math.max(340, (cur.span3d || 260) * 0.95);
-          const scale = focal / (focal + z) * camera.zoom * Math.min(1.2, w / denomX, h / denomY);
-          return { x: w / 2 + x * scale, y: h / 2 + y * scale, scale, depth: z };
+          const x = node.x * cy - node.z * sy;
+          const z = node.x * sy + node.z * cy;
+          const y = node.y * cp - z * sp;
+          const depth = node.y * sp + z * cp;
+          const perspective = 900 / (900 + depth);
+          const areaH = Math.max(60, h - 96);
+          const factor = perspective * camera.zoom / 750;
+          return {
+            x: w / 2 + x * Math.min(w, areaH * 2.1) * factor,
+            y: h / 2 - 10 + y * Math.min(areaH, w * 1.55) * factor,
+            scale: perspective * Math.sqrt(camera.zoom),
+            depth,
+          };
         };
         const estimateWidth = (str, bold) => {
           if (typeof ctx.measureText === 'function') {
@@ -4984,6 +5163,7 @@ void main() {
         const draw = () => {
           if (disposed) return false;
           const is2d = modeRef.current === '2d';
+          const still = pausedRef.current ?? reducedMotion?.matches;
           const dpr = Math.min(2, window.devicePixelRatio || 1);
           width = canvas.clientWidth || 600; height = canvas.clientHeight || 480;
           if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
@@ -4993,15 +5173,15 @@ void main() {
           ctx.clearRect(0, 0, width, height);
           const theme = window.getComputedStyle(canvas);
           const ink = theme.color;
-          const surfaceBg = theme.getPropertyValue('--dsw-alias-marshal-surface').trim();
-          const colors = tokens.map((token, index) => theme.getPropertyValue('--dsw-alias-' + token).trim() || 'hsl(' + fallbackHues[index] + ' 56% 50%)');
-          if (typeof ctx.createRadialGradient === 'function' && typeof ctx.fillRect === 'function') {
+          // Canvas needs the resolved colour, not a raw CSS light-dark() token.
+          const surfaceBg = theme.backgroundColor;
+          if (is2d && typeof ctx.createRadialGradient === 'function' && typeof ctx.fillRect === 'function') {
             try {
               const vignette = ctx.createRadialGradient(width / 2, height * 0.46, Math.min(width, height) * 0.12,
                 width / 2, height / 2, Math.max(width, height) * 0.72);
               vignette.addColorStop(0, ink);
               vignette.addColorStop(1, 'transparent');
-              ctx.globalAlpha = is2d ? 0.035 : 0.06; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
+              ctx.globalAlpha = 0.035; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
             } catch { /* A host colour the canvas cannot parse simply skips the wash. */ }
           }
           if (is2d && typeof ctx.fillRect === 'function') {
@@ -5013,8 +5193,11 @@ void main() {
               for (let gy = oy; gy < height; gy += step) ctx.fillRect(gx, gy, 1.3, 1.3);
             }
           } else {
-            ctx.globalAlpha = 0.16; ctx.fillStyle = ink;
-            for (const star of stars) {
+            ctx.fillStyle = '#c5ddff';
+            const count = Math.min(stars.length, Math.max(100, Math.round(width * height / 2100)));
+            for (let i = 0; i < count; i++) {
+              const star = stars[i];
+              ctx.globalAlpha = 0.34 + 0.18 * Math.sin(rotY * 56 + star.phase);
               ctx.beginPath(); ctx.arc(star.x * width, star.y * height, star.r, 0, Math.PI * 2); ctx.fill();
             }
           }
@@ -5027,7 +5210,7 @@ void main() {
             const target = hover !== undefined || dragging ? 0 : 1;
             drift += (target - drift) * 0.09;
             if (Math.abs(drift - target) < 0.001) drift = target;
-            if (!pausedRef.current) {
+            if (!still) {
               if (drift === 1) rotY += 0.00028;
               else rotY += 0.00028 * drift;
             }
@@ -5037,7 +5220,7 @@ void main() {
           const focusNeighbors = focusId && neighbors ? neighbors.get(focusId) : undefined;
           const kindFilter = focusKindRef.current;
           const projected = nodes.map(node => ({ node, ...toScreen(node, width, height) }));
-          if (!is2d) projected.sort((a, b) => b.depth - a.depth);
+          if (!is2d) projected.sort((a, b) => Number(a.node.id === focusId) - Number(b.node.id === focusId) || b.depth - a.depth);
           const points = new Map(projected.map(entry => [entry.node.id, entry]));
           if (typeof ctx.moveTo === 'function' && typeof ctx.stroke === 'function') {
             const dense = edges.length > 90;
@@ -5049,30 +5232,50 @@ void main() {
                 ctx.lineWidth = isFocusEdge ? 1.6 : 0.8;
                 ctx.globalAlpha = isFocusEdge ? 0.58 : (focusId ? 0.035 : (dense ? 0.065 : 0.14));
               } else {
-                const depth = Math.max(0.12, Math.min(1, 1 - (a.depth + 350) / 900));
-                ctx.lineWidth = isFocusEdge ? 1.4 : 0.7;
-                ctx.globalAlpha = isFocusEdge ? 0.55 : (0.04 + depth * 0.1);
+                const depth = 1 - (a.depth + b.depth) / 900;
+                ctx.lineWidth = isFocusEdge ? 1.25 : 0.85;
+                ctx.globalAlpha = isFocusEdge ? 0.75 : (focusId ? 0.055 : dense ? 0.105 : 0.25) * depth;
               }
-              ctx.strokeStyle = isFocusEdge ? (colors[1] || ink) : ink;
+              ctx.strokeStyle = isFocusEdge ? colors[1] : is2d ? ink : edge.relation === 'session' ? '#7bb8ff' : '#b8a5ff';
               ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
             }
           }
           const sparsePinned = (pinnedCount || 0) <= 12;
+          const density = Math.max(0.45, Math.min(1.08, Math.sqrt(width * height / Math.max(1, nodes.length)) / 88));
           const entryRadii = new Map();
           for (const entry of projected) {
             const node = entry.node;
             const base = is2d
               ? (4.2 + Math.sqrt(Math.max(0.05, Number(node.importance) || 0.5)) * 4.6 + Math.min(2.4, Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 0.9))
-              : (3.2 + Math.sqrt(Math.max(0.01, Number(node.importance) || 0)) * 8 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 1.6);
-            const radius = Math.max(is2d ? 3.8 : 2, base * entry.scale);
+              : (2.3 + Math.sqrt(Math.max(0.01, Number(node.importance) || 0)) * 4.5 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 0.7);
+            const radius = is2d ? Math.max(3.8, base * entry.scale)
+              : Math.max(2.3, Math.min(16, base * density * entry.scale));
             entryRadii.set(node.id, radius);
             const clarityAlpha = node.clarity === 'fuzzy' ? 0.55 : node.clarity === 'trace' ? 0.34 : node.clarity === 'clear' ? 0.88 : 1;
-            let alpha = is2d ? clarityAlpha : Math.max(0.14, Math.min(1, 1 - (entry.depth + 350) / 900)) * clarityAlpha;
+            let alpha = is2d ? clarityAlpha : Math.min(1, 0.86 - entry.depth / 640) * clarityAlpha;
             const active = focusId === node.id;
             const isNeighbor = Boolean(focusNeighbors?.has(node.id));
             if (kindFilter && node.kind !== kindFilter && !active) alpha *= 0.2;
             else if (focusId && !active && !isNeighbor) alpha *= is2d ? 0.48 : 0.6;
-            const color = colors[kinds.indexOf(node.kind)] || ink;
+            const color = colors[kinds.indexOf(node.kind)] || '#8b93a1';
+            if (!is2d) {
+              if (active) alpha = 1;
+              const sprite = starSprite(color);
+              if (sprite) {
+                ctx.globalAlpha = alpha;
+                ctx.drawImage(sprite, entry.x - radius * 4, entry.y - radius * 4, radius * 8, radius * 8);
+              } else {
+                ctx.globalAlpha = alpha; ctx.fillStyle = color;
+                ctx.beginPath(); ctx.arc(entry.x, entry.y, radius, 0, Math.PI * 2); ctx.fill();
+              }
+              if ((active || selectedRef.current === node.id || (sparsePinned && node.pinned)) && ctx.stroke) {
+                ctx.globalAlpha = active ? 1 : alpha;
+                ctx.strokeStyle = node.pinned && !active && selectedRef.current !== node.id ? '#ffdc96' : '#f5faff';
+                ctx.lineWidth = active ? 1.6 : 1.2;
+                ctx.beginPath(); ctx.arc(entry.x, entry.y, radius + (active ? 5 : 3), 0, Math.PI * 2); ctx.stroke();
+              }
+              continue;
+            }
             if ((active || isNeighbor || (sparsePinned && node.pinned)) && typeof ctx.createRadialGradient === 'function' && radius > 3) {
               try {
                 const haloR = active ? radius * 3.2 : radius * 2.3;
@@ -5090,8 +5293,11 @@ void main() {
             ctx.globalAlpha = alpha; ctx.fillStyle = color;
             ctx.beginPath(); ctx.arc(entry.x, entry.y, radius, 0, Math.PI * 2); ctx.fill();
           }
-          const boxes = [];
-          if (focusId) {
+          const boxes = is2d ? [] : projected.map(({ node, x, y }) => {
+            const r = entryRadii.get(node.id) + 2;
+            return { owner: node.id, x0: x - r, y0: y - r, x1: x + r, y1: y + r };
+          });
+          if (is2d && focusId) {
             const fp = points.get(focusId);
             if (fp) {
               const fr = (entryRadii.get(focusId) || 6) + 3;
@@ -5119,22 +5325,39 @@ void main() {
             }
             return false;
           };
-          const topSafeY = is2d ? 46 : 24;
+          const topSafeY = is2d ? 46 : 40;
+          const bottomSafeY = height - (canvas.parentElement?.querySelector?.('.mv-memory-hud') ? 56 : 22);
+          const labelLimit = is2d ? Infinity : Math.max(4, Math.min(16, Math.round(width * height / 58000)));
+          let shown = 0;
           for (const entry of candidates) {
             const node = entry.node;
             const active = focusId === node.id;
             const isNeighbor = Boolean(focusNeighbors?.has(node.id));
-            if (!is2d && !active && !isNeighbor && !labelIds.has(node.id)) continue;
+            if (shown >= labelLimit) break;
+            // High-priority labels can all be blocked in the centre of a dense graph.
+            // Let peripheral nodes fill a few open positions in that case.
+            if (!is2d && !active && !isNeighbor && !labelIds.has(node.id)) {
+              if (shown >= 4) break;
+              if (Math.abs(entry.x - width / 2) < width * 0.23 && Math.abs(entry.y - height / 2) < height * 0.2) continue;
+            }
             if (kindFilter && node.kind !== kindFilter && !active) continue;
             if (entry.x < 12 || entry.x > width - 12 || entry.y < topSafeY || entry.y > height - 28) continue;
             const rawTitle = String(node.title || '').trim();
             if (!rawTitle) continue;
             const maxChars = active ? 46 : (camera.zoom >= 3.2 ? 32 : (camera.zoom >= 2.0 ? 22 : (nodes.length > 60 ? 16 : 22)));
-            const label = rawTitle.length > maxChars ? rawTitle.slice(0, maxChars - 1) + '…' : rawTitle;
-            ctx.font = active ? '600 12px sans-serif' : '11.5px sans-serif';
-            const tw = estimateWidth(label, active);
-            const r = entryRadii.get(node.id) || 5;
-            const midX = Math.max(10, Math.min(width - 12 - tw, entry.x - tw / 2));
+            const chars = Array.from(rawTitle.slice(0, maxChars * 2 + 1));
+            let label = chars.length > maxChars ? chars.slice(0, maxChars - 1).join('') + '…' : rawTitle;
+            ctx.font = active ? '600 13px system-ui' : is2d ? '11.5px sans-serif' : '500 12px system-ui';
+            let tw = estimateWidth(label, active);
+            if (tw > width - 36) {
+              let take = Math.min(chars.length, maxChars);
+              while (take > 1 && tw > width - 36) {
+                label = chars.slice(0, --take).join('') + '…';
+                tw = estimateWidth(label, active);
+              }
+            }
+            const r = (entryRadii.get(node.id) || 5) + (active ? 5 : 0);
+            const midX = Math.max(10, Math.min(width - 14 - tw, entry.x - tw / 2));
             const anchors = [
               [entry.x + r + 6, entry.y + 4],
               [entry.x - r - 6 - tw, entry.y + 4],
@@ -5144,9 +5367,7 @@ void main() {
             let picked = null;
             for (let aIdx = 0; aIdx < anchors.length; aIdx++) {
               const ax = anchors[aIdx][0], ay = anchors[aIdx][1];
-              if (ax < 8 || ax + tw + 8 > width - 6 || ay - 12 < topSafeY - 8 || ay + 6 > height - 22) {
-                if (!active) continue;
-              }
+              if (ax < 8 || ax + tw + 8 > width - 6 || ay - 12 < topSafeY - 8 || ay + 6 > bottomSafeY) continue;
               const cx0 = ax - 5, cy0 = ay - 12, cx1 = ax + tw + 7, cy1 = ay + 5;
               if (active || !collides(cx0, cy0, cx1, cy1, node.id)) {
                 picked = [ax, ay, cx0, cy0, cx1, cy1];
@@ -5154,29 +5375,27 @@ void main() {
               }
             }
             if (!picked) continue;
+            shown++;
             const lx = picked[0], ly = picked[1], bx0 = picked[2], by0 = picked[3], bx1 = picked[4], by1 = picked[5];
-            boxes.push({ owner: node.id, x0: entry.x - r - 2, y0: entry.y - r - 2, x1: entry.x + r + 2, y1: entry.y + r + 2 });
+            if (is2d) boxes.push({ owner: node.id, x0: entry.x - r - 2, y0: entry.y - r - 2, x1: entry.x + r + 2, y1: entry.y + r + 2 });
             boxes.push({ owner: null, x0: bx0 - 6, y0: by0 - 4, x1: bx1 + 6, y1: by1 + 4 });
-            if (is2d && surfaceBg && typeof ctx.fillRect === 'function') {
-              ctx.globalAlpha = active ? 0.94 : 0.78;
-              ctx.fillStyle = surfaceBg;
-              ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
-              if (active) {
-                ctx.globalAlpha = 0.9;
-                ctx.fillStyle = colors[kinds.indexOf(node.kind)] || ink;
-                ctx.fillRect(bx0, by0, 2.5, by1 - by0);
-              }
+            if (ctx.strokeText) {
+              ctx.globalAlpha = 0.9;
+              ctx.strokeStyle = is2d ? surfaceBg : '#080f22';
+              ctx.lineJoin = 'round'; ctx.lineWidth = 4;
+              ctx.strokeText(label, lx, ly);
             }
-            ctx.globalAlpha = active ? 1 : (isNeighbor ? 0.92 : (focusId ? 0.62 : 0.86));
+            ctx.globalAlpha = active ? 1 : (isNeighbor ? 0.92 : (focusId ? 0.68 : 0.9));
             ctx.fillStyle = ink;
             ctx.fillText(label, lx, ly);
           }
           ctx.globalAlpha = 0.76;
           ctx.fillStyle = ink; ctx.font = '12px sans-serif';
-          ctx.fillText(is2d ? '2D 平面图谱 · 拖拽平移 · 滚轮放大展开更多标题 · 点击节点查看记忆' : '拖拽旋转 · 滚轮缩放 · 点击查看记忆', 14, height - 14);
+          const hint = is2d ? '2D 平面图谱 · 拖拽平移 · 滚轮放大展开更多标题 · 点击节点查看记忆' : '拖拽旋转 · 滚轮缩放 · 点击查看记忆';
+          ctx.fillText(estimateWidth(hint) <= width - 32 ? hint : (is2d ? '2D 平面图谱 · 拖拽平移' : '拖拽旋转 · 滚轮缩放'), 16, 24);
           ctx.globalAlpha = 1;
           if (is2d) return false;
-          return !pausedRef.current && ((hover === undefined && !dragging) || drift > 0.001);
+          return !still && nodes.length > 0 && ((hover === undefined && !dragging) || drift > 0.001);
         };
         const schedule = () => {
           if (disposed || raf !== null) return;
@@ -5293,6 +5512,7 @@ void main() {
         observer?.observe(canvas);
         const colorScheme = window.matchMedia?.('(prefers-color-scheme: dark)');
         colorScheme?.addEventListener?.('change', schedule);
+        reducedMotion?.addEventListener?.('change', schedule);
         const themeObserver = typeof MutationObserver !== 'undefined' ? new MutationObserver(schedule) : null;
         for (let parent = canvas.parentElement; parent; parent = parent.parentElement) {
           themeObserver?.observe(parent, { attributes: true, attributeFilter: [
@@ -5309,18 +5529,23 @@ void main() {
           observer?.disconnect();
           themeObserver?.disconnect();
           colorScheme?.removeEventListener?.('change', schedule);
+          reducedMotion?.removeEventListener?.('change', schedule);
           for (const [type, listener] of Object.entries(listeners)) canvas.removeEventListener(type, listener);
           if (pointerId !== null && canvas.hasPointerCapture?.(pointerId)) canvas.releasePointerCapture?.(pointerId);
           canvas.style.cursor = 'grab';
         };
       }, []);
       React.useEffect(() => { scheduleRef.current?.(); }, [graph, selectedId, paused, viewMode, focusKind]);
-      return h('canvas', { ref: canvasRef, 'aria-label': viewMode === '2d' ? '2D 记忆图谱' : '3D 记忆星系', role: 'img', style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, background: 'radial-gradient(ellipse at center, ' + dswTheme.layer + ', ' + dswTheme.layer3 + ')', cursor: 'grab', touchAction: 'none' } });
+      const backdrop = viewMode === '2d'
+        ? { background: 'var(--dsw-alias-marshal-surface)' }
+        : { color: '#e8efff', background: 'radial-gradient(ellipse at 28% 33%, #173b673e, transparent 56%), radial-gradient(ellipse at 73% 63%, #3f2b7233, transparent 55%), radial-gradient(ellipse at center, #111c33, #050811)' };
+      return h('canvas', { ref: canvasRef, 'aria-label': viewMode === '2d' ? '2D 记忆图谱' : '3D 记忆星系', role: 'img',
+        style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, ...backdrop, cursor: 'grab', touchAction: 'none' } });
     }
 
     const MV_MEMORY_SCOPES = { global: ['全局', '#4e93e8'], agent: ['智能体私有', '#2ea36a'], workspace: ['工作区共享', '#d08a2a'] };
-    const MV_MEMORY_KINDS = { profile: ['偏好', '#4e93e8'], decision: ['决策', '#2ea36a'], fact: ['事实', '#4a9fb5'],
-      episode: ['片段', '#d08a2a'], handoff: ['交接', '#b456c8'], scene: ['场景', '#cf5f7a'] };
+    const MV_MEMORY_KINDS = { profile: ['偏好', '#f6c35c'], decision: ['决策', '#5aa7ff'], fact: ['事实', '#4fd1c5'],
+      episode: ['片段', '#b18cff'], handoff: ['交接', '#ff9f5a'], scene: ['场景', '#7bd88f'] };
     const mvMemoryScopeLabel = scope => (MV_MEMORY_SCOPES[scope] ?? [scope || '记忆', '#8b93a1']);
     const mvMemoryKindLabel = kind => (MV_MEMORY_KINDS[kind] ?? [kind || '记忆', '#8b93a1']);
     const mvMemoryClarity = clarity => ({ vivid: '清晰', clear: '清楚', fuzzy: '模糊', trace: '只剩印象' }[clarity] || clarity || '清晰');
@@ -5672,6 +5897,7 @@ void main() {
       };
       const submitSearch = () => {
         setError('');
+        setFocusKind('');
         void search(query.trim());
       };
 
@@ -5804,48 +6030,52 @@ void main() {
         ['workspace', '工作区共享记忆'],
       ];
 
-      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } },
-        h('div', { style: { padding: '12px 18px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #8883', flexWrap: 'wrap' } },
-          h('div', { role: 'tablist', 'aria-label': '三层记忆视图', style: { display: 'flex', alignItems: 'center', gap: 4, padding: 3, borderRadius: 10, border: '1px solid ' + dswTheme.border, background: dswTheme.layer } },
+      return h('div', { className: 'mv-memory-page' },
+        h('header', { className: 'mv-memory-tools' },
+          h('div', { role: 'tablist', className: 'mv-segment', 'aria-label': '三层记忆视图' },
             layerTabs.map(([key, label]) => h('button', {
               key, type: 'button', role: 'tab', 'aria-selected': layer === key,
-              style: tabStyle(layer === key),
               onClick: () => setLayer(key),
             }, label))),
           (fullCanvas || layer === 'agent') && h('select', { 'aria-label': '智能体', value: agentId, disabled: busy, onChange: event => {
             setAgentId(event.target.value); void selectMemory(null); setResults(null);
             setPrivateBackend(''); setHealth(null); setAllowTaskRecall(false); setError('');
-          }, style: { ...uiInput, width: 170 } },
+          }, className: 'mv-scope-pick' },
             agents.length === 0 ? h('option', { value: '' }, '暂无智能体') : agents.map(item => h('option', { key: item.id, value: item.id }, item.name))),
           (fullCanvas || layer === 'workspace') && h('select', { 'aria-label': '项目工作区', value: workspaceId, disabled: busy, onChange: event => {
             setWorkspaceId(event.target.value); void selectMemory(null); setResults(null);
             setHealth(null); setError('');
-          }, style: { ...uiInput, width: 220 } },
+          }, className: 'mv-scope-pick' },
             realWorkspaces.length === 0 ? h('option', { value: '' }, '暂无项目工作区') : realWorkspaces.map(ws => h('option', { key: ws.id, value: ws.id }, ws.label))),
-          layer !== 'global' && privateBackend === 'mnemon' && h('span', { style: { color: '#10b981', fontSize: 11, padding: '2px 8px', borderRadius: 999, border: '1px solid color-mix(in srgb, #10b981 35%, transparent)', background: 'color-mix(in srgb, #10b981 12%, transparent)' } }, 'Mnemon · 意图图谱 + 推索引引擎'),
-          h('input', { value: query, onChange: event => setQuery(event.target.value), onKeyDown: event => { if (event.key === 'Enter') submitSearch(); }, placeholder: fullCanvas ? '搜索全域记忆…' : '搜索当前层级记忆…', style: { ...uiInput, width: 190 } }),
-          h('button', { type: 'button', style: uiButton(false), onClick: submitSearch }, '搜索'),
-          h('div', { className: 'mv-actions mv-toolbar-group', role: 'group', 'aria-label': '视图维度' },
-            h('button', { type: 'button', style: uiButton(viewMode === '2d'), onClick: () => { setViewMode('2d'); galaxyCtrlRef.current?.reset(); } }, '2D 平面'),
-            h('button', { type: 'button', style: uiButton(viewMode === '3d'), onClick: () => { setViewMode('3d'); galaxyCtrlRef.current?.reset(); } }, '3D 星系')),
-          h('div', { className: 'mv-actions mv-toolbar-group' },
-            !fullCanvas && h('button', { type: 'button', style: uiButton(listOpen), onClick: () => setListOpen(v => !v) }, listOpen ? '收起列表' : '记忆列表'),
-            h('button', { type: 'button', style: uiButton(false), onClick: () => setPaused(value => !value) }, paused ? '恢复漂移' : '暂停漂移'),
-            h('button', { type: 'button', style: uiButton(false), onClick: () => {
+          layer !== 'global' && privateBackend === 'mnemon' && h('span', { className: 'mv-memory-engine', title: '意图图谱与推索引引擎' }, 'Mnemon'),
+          h('div', { className: 'mv-memory-search', role: 'search' },
+            h(MvIcon, { name: 'search' }),
+            h('input', { value: query, 'aria-label': '搜索记忆', onChange: event => setQuery(event.target.value),
+              onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent?.isComposing) submitSearch(); },
+              placeholder: fullCanvas ? '搜索全域记忆…' : '搜索当前层级记忆…' }),
+            h('button', { type: 'button', onClick: submitSearch }, '搜索')),
+          h('div', { className: 'mv-memory-actions' },
+            mvOpenDirect && mvDirectAgent && h(mvDirectLink, { key: activeAgentId, agent: mvDirectAgent, open: mvOpenDirect }),
+            !fullCanvas && h('button', { type: 'button', className: 'mv-memory-new', 'aria-expanded': formOpen, onClick: () => { setScope(layer); setFormOpen(value => !value); } }, '＋ 记忆'),
+            !fullCanvas && h('button', { type: 'button', 'aria-expanded': settingsOpen, onClick: () => setSettingsOpen(value => !value) }, '设置'))),
+        h('div', { className: 'mv-memory-tools mv-memory-views' },
+          h('div', { className: 'mv-segment', role: 'group', 'aria-label': '视图维度' },
+            h('button', { type: 'button', 'aria-pressed': viewMode === '2d', onClick: () => { setViewMode('2d'); galaxyCtrlRef.current?.reset(); } }, '2D 平面'),
+            h('button', { type: 'button', 'aria-pressed': viewMode === '3d', onClick: () => { setViewMode('3d'); galaxyCtrlRef.current?.reset(); } }, '3D 星系')),
+          h('div', { className: 'mv-memory-actions' },
+            !fullCanvas && h('button', { type: 'button', 'aria-pressed': listOpen, onClick: () => setListOpen(v => !v) }, listOpen ? '收起列表' : '记忆列表'),
+            h('button', { type: 'button', 'aria-pressed': paused, onClick: () => setPaused(value => !value) }, paused ? '恢复漂移' : '暂停漂移'),
+            h('button', { type: 'button', 'aria-pressed': fullCanvas, onClick: () => {
               if (!fullCanvas) { closeSidebar(); setFormOpen(false); setSettingsOpen(false); }
               setFullCanvas(!fullCanvas);
-            } }, fullCanvas ? '退出全画布' : '全画布'),
-            mvOpenDirect && mvDirectAgent && h(mvDirectLink, { key: activeAgentId, agent: mvDirectAgent, open: mvOpenDirect }),
-            !fullCanvas && h('button', { type: 'button', style: uiButton(false), onClick: () => { setScope(layer); setFormOpen(value => !value); } }, '＋ 记忆'),
-            !fullCanvas && h('button', { type: 'button', style: uiButton(false), onClick: () => setSettingsOpen(value => !value) }, '设置')),
-          h('div', { className: 'mv-actions mv-toolbar-group' },
-            h('button', { type: 'button', style: uiButton(false), onClick: async () => { setSyncNotice('同步中…'); try { const result = await requestMemory('marshal/memory/sync', { ...(activeAgentId ? { agentId: activeAgentId } : {}), ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}) }); setSyncNotice('推送 ' + (result.pushed ?? 0) + ' · 拉取 ' + (result.pulled ?? 0)); await refresh(); } catch (e) { if (lifetime.current) setSyncNotice(String(e.message || e)); } } }, '同步'),
-            layer === 'global' && h('button', { type: 'button', style: uiButton(false), onClick: async () => { setSyncNotice('迁移旧同步…'); try { const result = await requestMemory('marshal/memory/migrate-legacy', {}); setSyncNotice(result.migrated ? '已绑定 ' + result.migrated + ' 条旧记录' : '没有待迁移的旧记录'); } catch (e) { if (!lifetime.current) return; if (e && (e.code === 'sign-in-to-approve' || String(e.message || '').includes('sign-in-to-approve'))) setApprovalNotice('请先登录机主账号后再审批全局记忆'); setSyncNotice(String(e.message || e)); } } }, '迁移旧同步'),
-            h('button', { type: 'button', style: uiButton(false), onClick: () => { void refresh(); } }, '刷新')),
-          h('span', { className: 'mv-tone-chip', 'aria-label': '星系统计',
-            style: { '--mv-tone': '#8b93a1', marginLeft: 'auto' } },
+            } }, fullCanvas ? '退出全画布' : '全画布')),
+          h('span', { className: 'mv-memory-meta', 'aria-label': '星系统计' },
             visibleGraph.nodes.length + ' 节点 · ' + visibleGraph.edges.length + ' 关联' +
-            (health?.health?.length ? ' · 模糊 ' + health.health.reduce((sum, item) => sum + (item.fuzzy || 0), 0) + ' · 档案 ' + health.health.reduce((sum, item) => sum + (item.archived || 0), 0) : ''))),
+            (health?.health?.length ? ' · 模糊 ' + health.health.reduce((sum, item) => sum + (item.fuzzy || 0), 0) + ' · 档案 ' + health.health.reduce((sum, item) => sum + (item.archived || 0), 0) : '')),
+          h('div', { className: 'mv-memory-actions mv-memory-sync' },
+            h('button', { type: 'button', onClick: async () => { setSyncNotice('同步中…'); try { const result = await requestMemory('marshal/memory/sync', { ...(activeAgentId ? { agentId: activeAgentId } : {}), ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}) }); setSyncNotice('推送 ' + (result.pushed ?? 0) + ' · 拉取 ' + (result.pulled ?? 0)); await refresh(); } catch (e) { if (lifetime.current) setSyncNotice(String(e.message || e)); } } }, '同步'),
+            layer === 'global' && h('button', { type: 'button', onClick: async () => { setSyncNotice('迁移旧同步…'); try { const result = await requestMemory('marshal/memory/migrate-legacy', {}); setSyncNotice(result.migrated ? '已绑定 ' + result.migrated + ' 条旧记录' : '没有待迁移的旧记录'); } catch (e) { if (!lifetime.current) return; if (e && (e.code === 'sign-in-to-approve' || String(e.message || '').includes('sign-in-to-approve'))) setApprovalNotice('请先登录机主账号后再审批全局记忆'); setSyncNotice(String(e.message || e)); } } }, '迁移旧同步'),
+            h('button', { type: 'button', onClick: () => { void refresh(); } }, '刷新'))),
         syncNotice !== '' && h('div', { style: { padding: '6px 18px', fontSize: 11, color: dswTheme.dim } }, syncNotice),
         !fullCanvas && settingsOpen && settings && h('div', { style: { padding: '10px 18px', display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, borderBottom: '1px solid #8883' } },
           [['autoSummary', '会话结束自动摘要'], ['autoRecall', '每轮自动召回'], ['allowGroupQuote', '群聊允许引用私有记忆']].map(([key, label]) => h('label', { key, style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
@@ -5855,7 +6085,7 @@ void main() {
           h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, '摘要 provider', h('input', { defaultValue: settings.summaryProvider ?? '', placeholder: 'empty = 本地', onBlur: async event => { const value = event.target.value.trim(); try { const saved = await requestMemory('marshal/memory/settings', { summaryProvider: value }); setSettings(saved.settings); } catch { /* keep local */ } }, style: { ...uiInput, width: 150 } })),
           h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, '摘要模型', h('input', { defaultValue: settings.summaryModel ?? '', placeholder: 'empty = 本地', onBlur: async event => { const value = event.target.value.trim(); try { const saved = await requestMemory('marshal/memory/settings', { summaryModel: value }); setSettings(saved.settings); } catch { /* keep local */ } }, style: { ...uiInput, width: 180 } }))),
         error !== '' && h('div', { style: { padding: '8px 18px', color: dswTheme.danger, fontSize: 12 } }, error),
-        !fullCanvas && layer === 'global' && h('section', { style: { maxHeight: '30%', overflow: 'auto', padding: '10px 18px', borderBottom: '1px solid #8883', display: 'grid', gap: 8 } },
+        !fullCanvas && layer === 'global' && (proposals.length > 0 || approvalNotice !== '') && h('section', { style: { maxHeight: '30%', overflow: 'auto', padding: '10px 18px', borderBottom: '1px solid #8883', display: 'grid', gap: 8 } },
           h('div', { style: { fontSize: 13, fontWeight: 600 } }, '全局记忆审批' + (proposals.length > 0 ? ' · ' + proposals.length + ' 条待处理' : '')),
           approvalNotice !== '' && h('div', { style: { fontSize: 12, color: dswTheme.danger } }, approvalNotice),
           proposals.length === 0
@@ -5886,12 +6116,12 @@ void main() {
             h('input', { type: 'checkbox', checked: allowTaskRecall, onChange: event => setAllowTaskRecall(event.target.checked) }),
             ' 允许本智能体在所选项目工作区的工单中使用这条记忆'),
           h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } }, h('button', { type: 'button', style: uiButton(false), onClick: () => setFormOpen(false) }, '取消'), h('button', { type: 'button', disabled: busy, style: uiButton(true), onClick: () => { void create(); } }, busy ? '保存中…' : '保存'))),
-        visibleResults !== null && h('div', { style: { maxHeight: 180, overflow: 'auto', borderBottom: '1px solid #8883', padding: '8px 18px', display: 'grid', gap: 4 } },
+        visibleResults !== null && (!visibleResults.length || !listOpen || fullCanvas) && h('div', { style: { maxHeight: 180, overflow: 'auto', borderBottom: '1px solid #8883', padding: '8px 18px', display: 'grid', gap: 4 } },
           visibleResults.length === 0 ? h('div', { style: { fontSize: 12, color: dswTheme.dim } }, '没有匹配的记忆') : visibleResults.map(item => h('button', { key: item.id, type: 'button', onClick: () => { void selectMemory(item); }, style: { textAlign: 'left', border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '5px 0' } }, '[' + item.scope + '] ' + item.title))),
-        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', padding: 14, gap: 14 } },
+        h('div', { className: 'mv-memory-workbench' },
           !fullCanvas && listOpen && visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-list', 'aria-label': '记忆目录' },
             h('div', { className: 'mv-memory-list-head' },
-              h('span', { style: { fontWeight: 600, color: dswTheme.text } }, '记忆目录'),
+              h('span', { style: { fontWeight: 600, color: dswTheme.text } }, searchActive ? '搜索结果' : '记忆目录'),
               h('span', null, directoryNodes.length + (focusKind ? ' / ' + visibleGraph.nodes.length : '') + ' 条')),
             h('div', { className: 'mv-memory-list-body' },
               directoryNodes.map(item => {
@@ -5901,7 +6131,7 @@ void main() {
                   key: (item.scope || '') + ':' + item.id,
                   type: 'button',
                   className: 'mv-memory-row',
-                  'data-active': isSel ? 'true' : undefined,
+                  'data-active': isSel ? 'true' : undefined, 'aria-pressed': isSel,
                   onClick: () => { void selectMemory(item); galaxyCtrlRef.current?.centerOn(item.id); },
                 },
                   h('div', { className: 'mv-memory-row-title' }, item.title || '未命名记忆'),
@@ -5911,27 +6141,31 @@ void main() {
                     domains.length > 1 && h('span', null, '· ' + mvMemoryScopeLabel(item.scope)[0]),
                     Number.isFinite(Number(item.importance)) && Number(item.importance) > 0 && h('span', { style: { marginLeft: 'auto' } }, Math.round(Number(item.importance) * 100) + '%')));
               }))),
-          h('div', { className: 'mv-memory-canvas-shell' },
+          h('div', { className: 'mv-memory-canvas-shell', 'data-mode': viewMode },
             visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-hud' },
-              h('div', { className: 'mv-memory-hud-bar' },
+              h('select', { className: 'mv-kind-picker', 'aria-label': '记忆类别', value: focusKind,
+                onChange: event => setFocusKind(event.target.value) },
+                h('option', { value: '' }, '全部 ' + visibleGraph.nodes.length),
+                kindSummary.map(entry => h('option', { key: entry.kind, value: entry.kind }, entry.label + ' ' + entry.count))),
+              h('div', { className: 'mv-memory-hud-bar mv-kind-legend', role: 'group', 'aria-label': '记忆类别' },
                 kindSummary.length > 1 && h('button', {
                   type: 'button',
-                  style: { ...uiButton(focusKind === ''), padding: '2px 8px', fontSize: 11, minHeight: 24 },
+                  'aria-pressed': focusKind === '',
                   onClick: () => setFocusKind(''),
                 }, '全部 ' + visibleGraph.nodes.length),
                 kindSummary.map(entry => h('button', {
                   key: entry.kind,
                   type: 'button',
-                  style: { ...uiButton(focusKind === entry.kind), padding: '2px 8px', fontSize: 11, minHeight: 24, display: 'inline-flex', alignItems: 'center', gap: 5 },
+                  'aria-pressed': focusKind === entry.kind,
                   onClick: () => setFocusKind(cur => cur === entry.kind ? '' : entry.kind),
                 },
                   h('span', { style: { width: 7, height: 7, borderRadius: 99, background: entry.color, flex: 'none' } }),
                   entry.label + ' ' + entry.count))),
               h('div', { className: 'mv-memory-hud-bar' },
-                h('button', { type: 'button', 'aria-label': '缩小视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1 / 1.25) }, '-'),
-                h('span', { style: { fontSize: 11, padding: '0 4px', color: dswTheme.dim, fontVariantNumeric: 'tabular-nums', minWidth: 38, textAlign: 'center' } }, zoomPct + '%'),
-                h('button', { type: 'button', 'aria-label': '放大视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1.25) }, '+'),
-                h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 8px', fontSize: 11, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.reset() }, '居中'))),
+                h('button', { type: 'button', 'aria-label': '缩小视图', onClick: () => galaxyCtrlRef.current?.zoomBy(1 / 1.25) }, '−'),
+                h('span', { className: 'mv-zoom' }, zoomPct + '%'),
+                h('button', { type: 'button', 'aria-label': '放大视图', onClick: () => galaxyCtrlRef.current?.zoomBy(1.25) }, '+'),
+                h('button', { type: 'button', onClick: () => galaxyCtrlRef.current?.reset() }, '居中'))),
             h(MemoryGalaxy, { graph: visibleGraph, paused, viewMode, focusKind, controlRef: galaxyCtrlRef, onZoomChange: setZoomPct, selectedId: selected?.id, onSelect: selectMemory })),
           selected && h('aside', { className: 'mv-memory-detail', 'aria-label': '记忆详情' },
             h('div', { className: 'mv-memory-head' },
@@ -8195,8 +8429,9 @@ void main() {
         return () => { clearTimeout(id); controller.abort(); };
       }, [sessionId, pendingDrawer, runtime, navigation]);
       if (!agent) return null;
-      return h('div', { className: 'mv-scope mv-actions mv-composer-dock', 'aria-label': '智能体会话快捷操作' },
-        h(MvIcon, { name: 'agent' }), h('strong', { className: 'mv-truncate' }, agent.name),
+      return h('div', { className: 'mv-scope mv-actions mv-composer-dock mv-direct-dock', role: 'group', 'aria-label': '智能体会话快捷操作' },
+        h('span', { className: 'mv-dock-owner', title: agent.name },
+          h(MvIcon, { name: 'agent' }), h('strong', { className: 'mv-truncate' }, agent.name)),
         h(MvButton, { icon: 'room', 'aria-label': '任务清单 · ' + pending + ' 待处理',
           onClick: async () => {
             if (owner) { runtime.drawer.set(sessionId); return; }
@@ -8205,9 +8440,10 @@ void main() {
           } },
           '任务清单', h('span', { className: 'mv-model' }, pending)),
         mvGuidanceButton(runtime, agent, selection, true),
-        voice && h(MvButton, { icon: 'phone', iconOnly: true, label: calling ? '查看语音通话' : '语音通话',
-          onClick: () => mvStartVoice(voice, call, agent, selection.ticket) }),
-        h('span', { className: 'mv-muted' }, 'SenseVoice 听写仍在输入框'),
+        voice && h('span', { className: 'mv-dock-call' },
+          h(MvButton, { icon: 'phone', iconOnly: true, label: calling ? '查看语音通话' : '语音通话',
+            onClick: () => mvStartVoice(voice, call, agent, selection.ticket) }),
+          h('span', { className: 'mv-dock-tip', role: 'tooltip' }, 'SenseVoice 听写仍在输入框')),
         drawerError && drawerError.sessionId === sessionId && h('span', { className: 'mv-danger', role: 'status' }, drawerError.message));
     }
 
@@ -8442,7 +8678,7 @@ void main() {
       const [error, setError] = React.useState('');
       const [catalog, setCatalog] = React.useState(null);
       const [selection, setSelection] = React.useState({ model: '', reasoning: '' });
-      const [drawerOpen, setDrawerOpen] = React.useState(Boolean(agent?.isPrimary));
+      const [drawerOpen, setDrawerOpen] = React.useState(false);
       const [steerDrafts, setSteerDrafts] = React.useState({});
       const [steerBusyId, setSteerBusyId] = React.useState('');
       const [steerNotice, setSteerNotice] = React.useState('');
@@ -8650,18 +8886,17 @@ void main() {
       const managed = sessionInfo?.managedSessions ?? [];
       const isPrimary = Boolean(sessionInfo?.isPrimary ?? agent?.isPrimary);
 
-      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
-        h('header', { style: { padding: '10px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 } },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
-            h(Avatar, { name: agent?.name || '?', size: 30 }),
-            h('div', { style: { minWidth: 0 } },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-                h('strong', { style: { fontSize: 14 } }, agent?.name || '智能体'),
-                h('span', { style: { fontSize: 11, padding: '1px 7px', borderRadius: 999, border: '1px solid ' + dswTheme.border, color: dswTheme.muted } },
-                  isPrimary ? '驻机主智能体' : '专职智能体')),
-              h('div', { style: { fontSize: 11, color: dswTheme.faint } },
-                isPrimary ? ('独立记忆 · 自动统管本机 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定任何代码工作区'))),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+      return h('div', { className: 'mv-direct-pane' },
+        h('header', { className: 'mv-direct-head' },
+          h('div', { className: 'mv-direct-identity' },
+            h(Avatar, { name: agent?.name || '?', size: 36 }),
+            h('div', { className: 'mv-copy' },
+              h('div', { className: 'mv-line' },
+                h('strong', { className: 'mv-truncate', title: agent?.name }, agent?.name || '智能体'),
+                h('span', { className: 'mv-direct-role' }, isPrimary ? '驻机主智能体' : '专职智能体')),
+              h('div', { className: 'mv-muted mv-truncate' },
+                isPrimary ? ('独立记忆 · 统管 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定工作区'))),
+          h('div', { className: 'mv-direct-tools' },
             !isNativeDirect && catalog?.models?.length > 0 && h('select', {
               'aria-label': '对话模型',
               value: selection.model,
@@ -8688,14 +8923,15 @@ void main() {
               onClick: () => setDrawerOpen(v => !v),
             }))),
         error && h('div', { role: 'alert', style: { margin: '8px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12, color: dswTheme.danger, border: '1px solid ' + dswTheme.border } }, error),
-        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
-          h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+        h('div', { className: 'mv-direct-body' },
+          h('div', { className: 'mv-direct-session' },
             loading && !binding
               ? h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '正在连接 ' + (agent?.name || '智能体') + '…')
               : binding && SessionProvider && renderSlot
                 ? h(SessionProvider, { session: binding, key: (sessionInfo?.sessionId || '') + ':' + (binding.sessionId || '') }, renderSlot('marshal.native.body', { canSend: true, reason: '', nativeSession: isNativeDirect }))
                 : h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '当前宿主环境未挂载嵌入式对话组件')),
-          drawerOpen && h('aside', { 'aria-label': '名下会话与切换', style: { width: 290, flexShrink: 0, borderLeft: '1px solid ' + dswTheme.border, padding: 12, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 } },
+          drawerOpen && h('aside', { className: 'mv-direct-drawer', 'aria-label': '名下会话与切换' },
+            h(MvButton, { icon: 'close', iconOnly: true, label: '关闭会话侧栏', className: 'mv-drawer-close', onClick: () => setDrawerOpen(false) }),
             isPrimary && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
                 h('strong', { style: { fontSize: 12 } }, '本机工作区会话 (' + managed.length + ')'),
@@ -8703,7 +8939,7 @@ void main() {
               steerNotice && h('div', { role: 'status', style: { fontSize: 11, color: dswTheme.muted } }, steerNotice),
               managed.length === 0
                 ? h('p', { style: { fontSize: 12, color: dswTheme.faint, margin: 0 } }, '当前各代码工作区暂无活跃会话。你在左侧原生工作区开启的会话会自动归入此处统管。')
-                : managed.map(ms => h('div', { key: ms.id, style: { border: '1px solid ' + dswTheme.border, borderRadius: 8, padding: 9, display: 'flex', flexDirection: 'column', gap: 6 } },
+                : managed.map(ms => h('div', { key: ms.id, className: 'mv-managed-item' },
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
                       h('span', { className: ms.running ? 'mv-online' : 'mv-muted' }, h(MvIcon, { name: 'dot', size: 10 })),
                       h('span', { style: { fontSize: 12, fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: ms.title }, ms.title)),
@@ -8725,11 +8961,11 @@ void main() {
               ...historyItems.slice(0, 12).map(item => h('button', {
                 key: item.sessionId,
                 type: 'button',
-                style: { ...uiButton(item.sessionId === sessionInfo?.sessionId), textAlign: 'left', padding: '6px 9px', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 2 },
-                onClick: () => setSessionInfo(prev => ({ ...(prev || {}), sessionId: item.sessionId })),
+                className: 'mv-recent-chat', 'aria-current': item.sessionId === sessionInfo?.sessionId ? 'true' : undefined,
+                onClick: () => { setSessionInfo(prev => ({ ...(prev || {}), sessionId: item.sessionId })); setDrawerOpen(false); },
               },
                 h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title || '单聊会话'),
-                h('span', { style: { fontSize: 10, opacity: 0.7 } }, formatSessionTime(item.updatedAt || item.createdAt))))))));
+                h('span', { className: 'mv-muted' }, formatSessionTime(item.updatedAt || item.createdAt))))))));
     }
 
     function AgentDirectChatsView({ openSession, mvOpenDirect, onOpenAgents, onOpenMemory, onStartVoice,
@@ -8824,22 +9060,20 @@ void main() {
         finally { setBusy(false); }
       };
 
-      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
-        h('aside', { style: { width: 210, flexShrink: 0, borderRight: '1px solid ' + dswTheme.border, overflow: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 4 } },
-          h('div', { style: { fontSize: 11, color: dswTheme.faint, padding: '4px 8px', fontWeight: 600 } }, '按智能体筛选'),
+      return h('div', { className: 'mv-direct' },
+        h('aside', { className: 'mv-direct-rail', 'aria-label': '按智能体筛选' },
+          h('div', { className: 'mv-rail-title' }, '按智能体筛选'),
           h('button', {
-            type: 'button',
-            style: { ...tabStyle(selectedAgentId === 'all'), textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px' },
+            type: 'button', 'aria-pressed': selectedAgentId === 'all', title: '全部历史单聊',
             onClick: () => { setSelectedAgentId('all'); setMode('history'); },
-          }, h('span', null, '全部历史单聊'), h('span', { style: { fontSize: 11, opacity: .65 } }, String(sessions.length))),
+          }, h(MvIcon, { name: 'list', size: 18 }), h('span', { className: 'mv-copy mv-truncate' }, '全部历史单聊'), h('small', null, sessions.length)),
           agents.map(agent => h('button', {
-            key: agent.id, type: 'button',
-            style: { ...tabStyle(selectedAgentId === agent.id), textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px' },
+            key: agent.id, type: 'button', 'aria-pressed': selectedAgentId === agent.id, title: agent.name,
             onClick: () => { setSelectedAgentId(agent.id); setMode('chat'); setPickedSessionId(''); },
           },
-            h(Avatar, { name: agent.name, size: 22 }),
-            h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, agent.name),
-            h('span', { style: { fontSize: 11, opacity: .65 } }, String(countForAgent(agent)))))),
+            h(Avatar, { name: agent.name, size: 26 }),
+            h('span', { className: 'mv-copy mv-truncate' }, agent.name),
+            h('small', null, countForAgent(agent))))),
         canEmbedOfficial && mode === 'chat'
           ? h(MarshalAgentEmbeddedPane, {
               key: (selectedAgent.id ?? selectedAgent.agentId ?? selectedAgent.agentKey) + ':' + (pickedSessionId || 'main'),
@@ -8857,13 +9091,13 @@ void main() {
           : h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
           h('div', { style: { padding: '12px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
             h('div', { style: { fontSize: 14, fontWeight: 600 } }, selectedAgent ? selectedAgent.name + ' · 单聊历史' : '全部智能体单聊历史'),
-            h('input', { value: search, onChange: event => setSearch(event.target.value), placeholder: '搜索历史会话标题或智能体…', style: { ...uiInput, width: 220, marginLeft: 'auto' } }),
+            h('input', { value: search, onChange: event => setSearch(event.target.value), placeholder: '搜索历史会话标题或智能体…', style: { ...uiInput, width: 220, maxWidth: '100%', marginLeft: 'auto' } }),
             canEmbedOfficial && h('button', { type: 'button', style: uiButton(true), onClick: () => setMode('chat') }, '返回实时对话'),
             !canEmbedOfficial && selectedAgent && mvOpenDirect && h(mvDirectLink, { key: selectedAgent.id, agent: selectedAgent, open: mvOpenDirect }),
             selectedAgent && h('button', { type: 'button', disabled: busy, style: uiButton(false), onClick: () => { void startNewChat(selectedAgent); } }, busy ? '创建中…' : '＋ 新建单聊'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => { void load(); } }, '刷新')),
           error && h('div', { style: { padding: '8px 16px', color: dswTheme.danger, fontSize: 12 } }, error),
-          h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { className: 'mv-chat-history' },
             filtered.length === 0
               ? h(EmptyState, {
                 title: selectedAgent ? '还没有与「' + selectedAgent.name + '」的闲聊记录' : '暂无历史单聊会话',
@@ -8873,7 +9107,7 @@ void main() {
               })
               : filtered.map(item => h('div', {
                 key: item.sessionId,
-                style: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', borderRadius: 10, border: '1px solid ' + dswTheme.border, background: dswTheme.layer, cursor: renamingId === item.sessionId ? 'default' : 'pointer' },
+                className: 'mv-chat-record', 'data-editing': renamingId === item.sessionId || undefined,
                 onClick: () => {
                   if (renamingId === item.sessionId) return;
                   if (canEmbedOfficial) { setPickedSessionId(item.sessionId); setMode('chat'); }
@@ -8888,7 +9122,7 @@ void main() {
                           value: renameDraft,
                           autoFocus: true,
                           placeholder: '输入新标题（留空恢复自动标题）',
-                          style: { ...uiInput, flex: 1, padding: '4px 8px', fontSize: 12 },
+                          style: { ...uiInput, flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 },
                           onChange: e => setRenameDraft(e.target.value),
                           onKeyDown: e => { if (e.key === 'Enter') void saveRename(item.sessionId); if (e.key === 'Escape') setRenamingId(''); },
                         }),
@@ -8902,10 +9136,10 @@ void main() {
                         item.legacyReadOnly && h('span', { title: '原独立工作区已迁出清壳，仅作历史查阅；继续对话请点「新建闲聊」', style: { fontSize: 10, color: '#f59e0b', border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)', background: 'color-mix(in srgb, #f59e0b 10%, transparent)', borderRadius: 999, padding: '1px 6px', flexShrink: 0 } }, '历史只读')),
                   h('div', { style: { fontSize: 11, color: dswTheme.faint, marginTop: 3 } },
                     [item.agentName || '智能体', formatSessionTime(item.updatedAt || item.createdAt), item.sessionId.slice(0, 8)].filter(Boolean).join(' · '))),
-                renamingId !== item.sessionId && h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 }, onClick: e => e.stopPropagation() },
-                  h('button', { type: 'button', title: '手动重命名', style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { setRenamingId(item.sessionId); setRenameDraft(item.title || ''); } }, '重命名'),
-                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '自动总结'),
-                  h('button', { type: 'button', style: { ...uiButton(false), padding: '5px 10px', fontSize: 11 }, onClick: () => openSession && openSession(item.sessionId) }, '打开')))))));
+                renamingId !== item.sessionId && h('div', { className: 'mv-history-actions', onClick: e => e.stopPropagation() },
+                  h('button', { type: 'button', title: '手动重命名', onClick: () => { setRenamingId(item.sessionId); setRenameDraft(item.title || ''); } }, '重命名'),
+                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '自动总结'),
+                  h('button', { type: 'button', onClick: () => openSession && openSession(item.sessionId) }, '打开')))))));
     }
 
     function pairingErrorText(code, status) {

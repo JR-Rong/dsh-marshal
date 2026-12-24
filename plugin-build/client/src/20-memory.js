@@ -23,11 +23,11 @@
           return hVal >>> 0;
         };
         if (rawNodes.length === 0) {
-          return { nodes: [], edges: [], neighbors: new Map(), labelIds: new Set(), pinnedCount: 0, spanX: 360, spanY: 260, span3d: 260 };
+          return { nodes: [], edges: [], neighbors: new Map(), labelIds: new Set(), pinnedCount: 0, spanX: 360, spanY: 260 };
         }
         if (rawNodes.length === 1) {
           const only = { ...rawNodes[0], x2d: 0, y2d: 0, x: 0, y: 0, z: 0 };
-          return { nodes: [only], edges: [], neighbors: new Map(), labelIds: new Set([only.id]), pinnedCount: only.pinned ? 1 : 0, spanX: 360, spanY: 260, span3d: 260 };
+          return { nodes: [only], edges: [], neighbors: new Map(), labelIds: new Set([only.id]), pinnedCount: only.pinned ? 1 : 0, spanX: 360, spanY: 260 };
         }
         const groupOrder = ['global', 'workspace', 'agent'];
         const buckets = new Map();
@@ -126,19 +126,20 @@
         const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
         const spanX = Math.max(360, (maxX - minX) + 180);
         const spanY = Math.max(260, (maxY - minY) + 120);
-        const zSpread = Math.min(260, Math.max(110, Math.sqrt(placed.length) * 22));
-        const nodes = placed.map(n => {
-          const x2d = n.x2d - cx;
-          const y2d = n.y2d - cy;
-          const z = ((hash('depth:' + n._seed) % 1000) / 1000 - 0.5) * zSpread;
-          const { _seed, ...rest } = n;
-          return { ...rest, x2d, y2d, x: x2d * 0.58, y: y2d * 0.68, z };
+        // Give the 2D clusters depth, keeping every orbit inside a sphere smaller
+        // than the focal length even when the graph has hundreds of entries.
+        const outer = Math.max(1, ...placed.map(n => Math.hypot((n.x2d - cx) / 1.36, (n.y2d - cy) / 0.92)));
+        const nodes = placed.map(({ _seed, ...node }) => {
+          const x2d = node.x2d - cx, y2d = node.y2d - cy;
+          const x = 300 * (x2d / 1.36) / outer, y = 300 * (y2d / 0.92) / outer;
+          const depth = (hash('depth:' + _seed) / 0xffffffff - 0.5) * 1.6;
+          const z = depth * Math.sqrt(Math.max(0, 300 ** 2 - x ** 2 - y ** 2));
+          return { ...node, x2d, y2d, x, y, z };
         });
-        const span3d = Math.max(280, Math.hypot(spanX * 0.58, spanY * 0.68) * 0.62);
         const labelIds = new Set([...nodes]
           .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (Number(b.importance) || 0) - (Number(a.importance) || 0))
-          .slice(0, nodes.length > 40 ? 18 : 24).map(node => node.id));
-        return { nodes, edges, neighbors, labelIds, pinnedCount, spanX, spanY, span3d };
+          .slice(0, Math.max(24, Math.ceil(nodes.length / 8))).map(node => node.id));
+        return { nodes, edges, neighbors, labelIds, pinnedCount, spanX, spanY };
       }, [graph]);
       const layoutRef = React.useRef(layout);
       layoutRef.current = layout;
@@ -146,10 +147,42 @@
       React.useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return undefined;
-        const tokens = ['state-warning-primary', 'marshal-accent', 'marshal-success',
-          'label-secondary', 'marshal-danger', 'state-info-primary'];
-        const fallbackHues = [38, 215, 155, 265, 5, 185];
-        const stars = Array.from({ length: 120 }, (_, index) => ({ x: (index * 73 % 997) / 997, y: (index * 151 % 991) / 991, r: (index % 7) / 7 + 0.2 }));
+        // MemoryPage supplies the user's pause/resume setting. Standalone canvases
+        // follow the system preference until an explicit setting is provided.
+        const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+        const reducedMotion = typeof motionQuery?.matches === 'boolean' ? motionQuery : null;
+        const colors = kinds.map(kind => mvMemoryKindLabel(kind)[1]);
+        let seed = 9137;
+        const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+        const stars = Array.from({ length: 640 }, () => ({
+          x: random(), y: random(), r: 0.35 + random() ** 3, phase: random() * 2 * Math.PI,
+        }));
+        // Reuse one small sprite per kind instead of rebuilding hundreds of gradients every frame.
+        const sprites = new Map();
+        const starSprite = color => {
+          if (sprites.has(color)) return sprites.get(color);
+          const sprite = canvas.ownerDocument?.createElement('canvas');
+          if (!sprite) return;
+          sprite.width = sprite.height = 160;
+          const paint = sprite.getContext('2d');
+          if (!paint) return;
+          const halo = paint.createRadialGradient(80, 80, 0, 80, 80, 80);
+          halo.addColorStop(0, color);
+          halo.addColorStop(0.24, color);
+          halo.addColorStop(0.25, color + '65');
+          halo.addColorStop(0.5, color + '1b');
+          halo.addColorStop(1, color + '00');
+          paint.fillStyle = halo;
+          paint.fillRect(0, 0, 160, 160);
+          const light = paint.createRadialGradient(74, 73, 0, 80, 80, 20);
+          light.addColorStop(0, '#ffffffe0');
+          light.addColorStop(0.62, color);
+          light.addColorStop(1, color + 'bb');
+          paint.fillStyle = light;
+          paint.beginPath(); paint.arc(80, 80, 20, 0, Math.PI * 2); paint.fill();
+          sprites.set(color, sprite);
+          return sprite;
+        };
         const camera = cameraRef.current;
         let width = 0, height = 0, pointerId = null;
         let rotY = camera.yaw;
@@ -175,18 +208,21 @@
               depth: 0,
             };
           }
-          const cur = layoutRef.current;
           const cy = Math.cos(rotY), sy = Math.sin(rotY);
           const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
-          let x = node.x * cy - node.z * sy;
-          let z = node.x * sy + node.z * cy;
-          let y = node.y * cp - z * sp;
-          z = node.y * sp + z * cp;
-          const focal = 900;
-          const denomX = Math.max(560, (cur.span3d || 260) * 1.35);
-          const denomY = Math.max(340, (cur.span3d || 260) * 0.95);
-          const scale = focal / (focal + z) * camera.zoom * Math.min(1.2, w / denomX, h / denomY);
-          return { x: w / 2 + x * scale, y: h / 2 + y * scale, scale, depth: z };
+          const x = node.x * cy - node.z * sy;
+          const z = node.x * sy + node.z * cy;
+          const y = node.y * cp - z * sp;
+          const depth = node.y * sp + z * cp;
+          const perspective = 900 / (900 + depth);
+          const areaH = Math.max(60, h - 96);
+          const factor = perspective * camera.zoom / 750;
+          return {
+            x: w / 2 + x * Math.min(w, areaH * 2.1) * factor,
+            y: h / 2 - 10 + y * Math.min(areaH, w * 1.55) * factor,
+            scale: perspective * Math.sqrt(camera.zoom),
+            depth,
+          };
         };
         const estimateWidth = (str, bold) => {
           if (typeof ctx.measureText === 'function') {
@@ -199,6 +235,7 @@
         const draw = () => {
           if (disposed) return false;
           const is2d = modeRef.current === '2d';
+          const still = pausedRef.current ?? reducedMotion?.matches;
           const dpr = Math.min(2, window.devicePixelRatio || 1);
           width = canvas.clientWidth || 600; height = canvas.clientHeight || 480;
           if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
@@ -208,15 +245,15 @@
           ctx.clearRect(0, 0, width, height);
           const theme = window.getComputedStyle(canvas);
           const ink = theme.color;
-          const surfaceBg = theme.getPropertyValue('--dsw-alias-marshal-surface').trim();
-          const colors = tokens.map((token, index) => theme.getPropertyValue('--dsw-alias-' + token).trim() || 'hsl(' + fallbackHues[index] + ' 56% 50%)');
-          if (typeof ctx.createRadialGradient === 'function' && typeof ctx.fillRect === 'function') {
+          // Canvas needs the resolved colour, not a raw CSS light-dark() token.
+          const surfaceBg = theme.backgroundColor;
+          if (is2d && typeof ctx.createRadialGradient === 'function' && typeof ctx.fillRect === 'function') {
             try {
               const vignette = ctx.createRadialGradient(width / 2, height * 0.46, Math.min(width, height) * 0.12,
                 width / 2, height / 2, Math.max(width, height) * 0.72);
               vignette.addColorStop(0, ink);
               vignette.addColorStop(1, 'transparent');
-              ctx.globalAlpha = is2d ? 0.035 : 0.06; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
+              ctx.globalAlpha = 0.035; ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
             } catch { /* A host colour the canvas cannot parse simply skips the wash. */ }
           }
           if (is2d && typeof ctx.fillRect === 'function') {
@@ -228,8 +265,11 @@
               for (let gy = oy; gy < height; gy += step) ctx.fillRect(gx, gy, 1.3, 1.3);
             }
           } else {
-            ctx.globalAlpha = 0.16; ctx.fillStyle = ink;
-            for (const star of stars) {
+            ctx.fillStyle = '#c5ddff';
+            const count = Math.min(stars.length, Math.max(100, Math.round(width * height / 2100)));
+            for (let i = 0; i < count; i++) {
+              const star = stars[i];
+              ctx.globalAlpha = 0.34 + 0.18 * Math.sin(rotY * 56 + star.phase);
               ctx.beginPath(); ctx.arc(star.x * width, star.y * height, star.r, 0, Math.PI * 2); ctx.fill();
             }
           }
@@ -242,7 +282,7 @@
             const target = hover !== undefined || dragging ? 0 : 1;
             drift += (target - drift) * 0.09;
             if (Math.abs(drift - target) < 0.001) drift = target;
-            if (!pausedRef.current) {
+            if (!still) {
               if (drift === 1) rotY += 0.00028;
               else rotY += 0.00028 * drift;
             }
@@ -252,7 +292,7 @@
           const focusNeighbors = focusId && neighbors ? neighbors.get(focusId) : undefined;
           const kindFilter = focusKindRef.current;
           const projected = nodes.map(node => ({ node, ...toScreen(node, width, height) }));
-          if (!is2d) projected.sort((a, b) => b.depth - a.depth);
+          if (!is2d) projected.sort((a, b) => Number(a.node.id === focusId) - Number(b.node.id === focusId) || b.depth - a.depth);
           const points = new Map(projected.map(entry => [entry.node.id, entry]));
           if (typeof ctx.moveTo === 'function' && typeof ctx.stroke === 'function') {
             const dense = edges.length > 90;
@@ -264,30 +304,50 @@
                 ctx.lineWidth = isFocusEdge ? 1.6 : 0.8;
                 ctx.globalAlpha = isFocusEdge ? 0.58 : (focusId ? 0.035 : (dense ? 0.065 : 0.14));
               } else {
-                const depth = Math.max(0.12, Math.min(1, 1 - (a.depth + 350) / 900));
-                ctx.lineWidth = isFocusEdge ? 1.4 : 0.7;
-                ctx.globalAlpha = isFocusEdge ? 0.55 : (0.04 + depth * 0.1);
+                const depth = 1 - (a.depth + b.depth) / 900;
+                ctx.lineWidth = isFocusEdge ? 1.25 : 0.85;
+                ctx.globalAlpha = isFocusEdge ? 0.75 : (focusId ? 0.055 : dense ? 0.105 : 0.25) * depth;
               }
-              ctx.strokeStyle = isFocusEdge ? (colors[1] || ink) : ink;
+              ctx.strokeStyle = isFocusEdge ? colors[1] : is2d ? ink : edge.relation === 'session' ? '#7bb8ff' : '#b8a5ff';
               ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
             }
           }
           const sparsePinned = (pinnedCount || 0) <= 12;
+          const density = Math.max(0.45, Math.min(1.08, Math.sqrt(width * height / Math.max(1, nodes.length)) / 88));
           const entryRadii = new Map();
           for (const entry of projected) {
             const node = entry.node;
             const base = is2d
               ? (4.2 + Math.sqrt(Math.max(0.05, Number(node.importance) || 0.5)) * 4.6 + Math.min(2.4, Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 0.9))
-              : (3.2 + Math.sqrt(Math.max(0.01, Number(node.importance) || 0)) * 8 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 1.6);
-            const radius = Math.max(is2d ? 3.8 : 2, base * entry.scale);
+              : (2.3 + Math.sqrt(Math.max(0.01, Number(node.importance) || 0)) * 4.5 + Math.log1p(Math.max(0, Number(node.accessCount) || 0)) * 0.7);
+            const radius = is2d ? Math.max(3.8, base * entry.scale)
+              : Math.max(2.3, Math.min(16, base * density * entry.scale));
             entryRadii.set(node.id, radius);
             const clarityAlpha = node.clarity === 'fuzzy' ? 0.55 : node.clarity === 'trace' ? 0.34 : node.clarity === 'clear' ? 0.88 : 1;
-            let alpha = is2d ? clarityAlpha : Math.max(0.14, Math.min(1, 1 - (entry.depth + 350) / 900)) * clarityAlpha;
+            let alpha = is2d ? clarityAlpha : Math.min(1, 0.86 - entry.depth / 640) * clarityAlpha;
             const active = focusId === node.id;
             const isNeighbor = Boolean(focusNeighbors?.has(node.id));
             if (kindFilter && node.kind !== kindFilter && !active) alpha *= 0.2;
             else if (focusId && !active && !isNeighbor) alpha *= is2d ? 0.48 : 0.6;
-            const color = colors[kinds.indexOf(node.kind)] || ink;
+            const color = colors[kinds.indexOf(node.kind)] || '#8b93a1';
+            if (!is2d) {
+              if (active) alpha = 1;
+              const sprite = starSprite(color);
+              if (sprite) {
+                ctx.globalAlpha = alpha;
+                ctx.drawImage(sprite, entry.x - radius * 4, entry.y - radius * 4, radius * 8, radius * 8);
+              } else {
+                ctx.globalAlpha = alpha; ctx.fillStyle = color;
+                ctx.beginPath(); ctx.arc(entry.x, entry.y, radius, 0, Math.PI * 2); ctx.fill();
+              }
+              if ((active || selectedRef.current === node.id || (sparsePinned && node.pinned)) && ctx.stroke) {
+                ctx.globalAlpha = active ? 1 : alpha;
+                ctx.strokeStyle = node.pinned && !active && selectedRef.current !== node.id ? '#ffdc96' : '#f5faff';
+                ctx.lineWidth = active ? 1.6 : 1.2;
+                ctx.beginPath(); ctx.arc(entry.x, entry.y, radius + (active ? 5 : 3), 0, Math.PI * 2); ctx.stroke();
+              }
+              continue;
+            }
             if ((active || isNeighbor || (sparsePinned && node.pinned)) && typeof ctx.createRadialGradient === 'function' && radius > 3) {
               try {
                 const haloR = active ? radius * 3.2 : radius * 2.3;
@@ -305,8 +365,11 @@
             ctx.globalAlpha = alpha; ctx.fillStyle = color;
             ctx.beginPath(); ctx.arc(entry.x, entry.y, radius, 0, Math.PI * 2); ctx.fill();
           }
-          const boxes = [];
-          if (focusId) {
+          const boxes = is2d ? [] : projected.map(({ node, x, y }) => {
+            const r = entryRadii.get(node.id) + 2;
+            return { owner: node.id, x0: x - r, y0: y - r, x1: x + r, y1: y + r };
+          });
+          if (is2d && focusId) {
             const fp = points.get(focusId);
             if (fp) {
               const fr = (entryRadii.get(focusId) || 6) + 3;
@@ -334,22 +397,39 @@
             }
             return false;
           };
-          const topSafeY = is2d ? 46 : 24;
+          const topSafeY = is2d ? 46 : 40;
+          const bottomSafeY = height - (canvas.parentElement?.querySelector?.('.mv-memory-hud') ? 56 : 22);
+          const labelLimit = is2d ? Infinity : Math.max(4, Math.min(16, Math.round(width * height / 58000)));
+          let shown = 0;
           for (const entry of candidates) {
             const node = entry.node;
             const active = focusId === node.id;
             const isNeighbor = Boolean(focusNeighbors?.has(node.id));
-            if (!is2d && !active && !isNeighbor && !labelIds.has(node.id)) continue;
+            if (shown >= labelLimit) break;
+            // High-priority labels can all be blocked in the centre of a dense graph.
+            // Let peripheral nodes fill a few open positions in that case.
+            if (!is2d && !active && !isNeighbor && !labelIds.has(node.id)) {
+              if (shown >= 4) break;
+              if (Math.abs(entry.x - width / 2) < width * 0.23 && Math.abs(entry.y - height / 2) < height * 0.2) continue;
+            }
             if (kindFilter && node.kind !== kindFilter && !active) continue;
             if (entry.x < 12 || entry.x > width - 12 || entry.y < topSafeY || entry.y > height - 28) continue;
             const rawTitle = String(node.title || '').trim();
             if (!rawTitle) continue;
             const maxChars = active ? 46 : (camera.zoom >= 3.2 ? 32 : (camera.zoom >= 2.0 ? 22 : (nodes.length > 60 ? 16 : 22)));
-            const label = rawTitle.length > maxChars ? rawTitle.slice(0, maxChars - 1) + '…' : rawTitle;
-            ctx.font = active ? '600 12px sans-serif' : '11.5px sans-serif';
-            const tw = estimateWidth(label, active);
-            const r = entryRadii.get(node.id) || 5;
-            const midX = Math.max(10, Math.min(width - 12 - tw, entry.x - tw / 2));
+            const chars = Array.from(rawTitle.slice(0, maxChars * 2 + 1));
+            let label = chars.length > maxChars ? chars.slice(0, maxChars - 1).join('') + '…' : rawTitle;
+            ctx.font = active ? '600 13px system-ui' : is2d ? '11.5px sans-serif' : '500 12px system-ui';
+            let tw = estimateWidth(label, active);
+            if (tw > width - 36) {
+              let take = Math.min(chars.length, maxChars);
+              while (take > 1 && tw > width - 36) {
+                label = chars.slice(0, --take).join('') + '…';
+                tw = estimateWidth(label, active);
+              }
+            }
+            const r = (entryRadii.get(node.id) || 5) + (active ? 5 : 0);
+            const midX = Math.max(10, Math.min(width - 14 - tw, entry.x - tw / 2));
             const anchors = [
               [entry.x + r + 6, entry.y + 4],
               [entry.x - r - 6 - tw, entry.y + 4],
@@ -359,9 +439,7 @@
             let picked = null;
             for (let aIdx = 0; aIdx < anchors.length; aIdx++) {
               const ax = anchors[aIdx][0], ay = anchors[aIdx][1];
-              if (ax < 8 || ax + tw + 8 > width - 6 || ay - 12 < topSafeY - 8 || ay + 6 > height - 22) {
-                if (!active) continue;
-              }
+              if (ax < 8 || ax + tw + 8 > width - 6 || ay - 12 < topSafeY - 8 || ay + 6 > bottomSafeY) continue;
               const cx0 = ax - 5, cy0 = ay - 12, cx1 = ax + tw + 7, cy1 = ay + 5;
               if (active || !collides(cx0, cy0, cx1, cy1, node.id)) {
                 picked = [ax, ay, cx0, cy0, cx1, cy1];
@@ -369,29 +447,27 @@
               }
             }
             if (!picked) continue;
+            shown++;
             const lx = picked[0], ly = picked[1], bx0 = picked[2], by0 = picked[3], bx1 = picked[4], by1 = picked[5];
-            boxes.push({ owner: node.id, x0: entry.x - r - 2, y0: entry.y - r - 2, x1: entry.x + r + 2, y1: entry.y + r + 2 });
+            if (is2d) boxes.push({ owner: node.id, x0: entry.x - r - 2, y0: entry.y - r - 2, x1: entry.x + r + 2, y1: entry.y + r + 2 });
             boxes.push({ owner: null, x0: bx0 - 6, y0: by0 - 4, x1: bx1 + 6, y1: by1 + 4 });
-            if (is2d && surfaceBg && typeof ctx.fillRect === 'function') {
-              ctx.globalAlpha = active ? 0.94 : 0.78;
-              ctx.fillStyle = surfaceBg;
-              ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
-              if (active) {
-                ctx.globalAlpha = 0.9;
-                ctx.fillStyle = colors[kinds.indexOf(node.kind)] || ink;
-                ctx.fillRect(bx0, by0, 2.5, by1 - by0);
-              }
+            if (ctx.strokeText) {
+              ctx.globalAlpha = 0.9;
+              ctx.strokeStyle = is2d ? surfaceBg : '#080f22';
+              ctx.lineJoin = 'round'; ctx.lineWidth = 4;
+              ctx.strokeText(label, lx, ly);
             }
-            ctx.globalAlpha = active ? 1 : (isNeighbor ? 0.92 : (focusId ? 0.62 : 0.86));
+            ctx.globalAlpha = active ? 1 : (isNeighbor ? 0.92 : (focusId ? 0.68 : 0.9));
             ctx.fillStyle = ink;
             ctx.fillText(label, lx, ly);
           }
           ctx.globalAlpha = 0.76;
           ctx.fillStyle = ink; ctx.font = '12px sans-serif';
-          ctx.fillText(is2d ? '2D 平面图谱 · 拖拽平移 · 滚轮放大展开更多标题 · 点击节点查看记忆' : '拖拽旋转 · 滚轮缩放 · 点击查看记忆', 14, height - 14);
+          const hint = is2d ? '2D 平面图谱 · 拖拽平移 · 滚轮放大展开更多标题 · 点击节点查看记忆' : '拖拽旋转 · 滚轮缩放 · 点击查看记忆';
+          ctx.fillText(estimateWidth(hint) <= width - 32 ? hint : (is2d ? '2D 平面图谱 · 拖拽平移' : '拖拽旋转 · 滚轮缩放'), 16, 24);
           ctx.globalAlpha = 1;
           if (is2d) return false;
-          return !pausedRef.current && ((hover === undefined && !dragging) || drift > 0.001);
+          return !still && nodes.length > 0 && ((hover === undefined && !dragging) || drift > 0.001);
         };
         const schedule = () => {
           if (disposed || raf !== null) return;
@@ -508,6 +584,7 @@
         observer?.observe(canvas);
         const colorScheme = window.matchMedia?.('(prefers-color-scheme: dark)');
         colorScheme?.addEventListener?.('change', schedule);
+        reducedMotion?.addEventListener?.('change', schedule);
         const themeObserver = typeof MutationObserver !== 'undefined' ? new MutationObserver(schedule) : null;
         for (let parent = canvas.parentElement; parent; parent = parent.parentElement) {
           themeObserver?.observe(parent, { attributes: true, attributeFilter: [
@@ -524,18 +601,23 @@
           observer?.disconnect();
           themeObserver?.disconnect();
           colorScheme?.removeEventListener?.('change', schedule);
+          reducedMotion?.removeEventListener?.('change', schedule);
           for (const [type, listener] of Object.entries(listeners)) canvas.removeEventListener(type, listener);
           if (pointerId !== null && canvas.hasPointerCapture?.(pointerId)) canvas.releasePointerCapture?.(pointerId);
           canvas.style.cursor = 'grab';
         };
       }, []);
       React.useEffect(() => { scheduleRef.current?.(); }, [graph, selectedId, paused, viewMode, focusKind]);
-      return h('canvas', { ref: canvasRef, 'aria-label': viewMode === '2d' ? '2D 记忆图谱' : '3D 记忆星系', role: 'img', style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, background: 'radial-gradient(ellipse at center, ' + dswTheme.layer + ', ' + dswTheme.layer3 + ')', cursor: 'grab', touchAction: 'none' } });
+      const backdrop = viewMode === '2d'
+        ? { background: 'var(--dsw-alias-marshal-surface)' }
+        : { color: '#e8efff', background: 'radial-gradient(ellipse at 28% 33%, #173b673e, transparent 56%), radial-gradient(ellipse at 73% 63%, #3f2b7233, transparent 55%), radial-gradient(ellipse at center, #111c33, #050811)' };
+      return h('canvas', { ref: canvasRef, 'aria-label': viewMode === '2d' ? '2D 记忆图谱' : '3D 记忆星系', role: 'img',
+        style: { width: '100%', height: '100%', display: 'block', borderRadius: 14, ...backdrop, cursor: 'grab', touchAction: 'none' } });
     }
 
     const MV_MEMORY_SCOPES = { global: ['全局', '#4e93e8'], agent: ['智能体私有', '#2ea36a'], workspace: ['工作区共享', '#d08a2a'] };
-    const MV_MEMORY_KINDS = { profile: ['偏好', '#4e93e8'], decision: ['决策', '#2ea36a'], fact: ['事实', '#4a9fb5'],
-      episode: ['片段', '#d08a2a'], handoff: ['交接', '#b456c8'], scene: ['场景', '#cf5f7a'] };
+    const MV_MEMORY_KINDS = { profile: ['偏好', '#f6c35c'], decision: ['决策', '#5aa7ff'], fact: ['事实', '#4fd1c5'],
+      episode: ['片段', '#b18cff'], handoff: ['交接', '#ff9f5a'], scene: ['场景', '#7bd88f'] };
     const mvMemoryScopeLabel = scope => (MV_MEMORY_SCOPES[scope] ?? [scope || '记忆', '#8b93a1']);
     const mvMemoryKindLabel = kind => (MV_MEMORY_KINDS[kind] ?? [kind || '记忆', '#8b93a1']);
     const mvMemoryClarity = clarity => ({ vivid: '清晰', clear: '清楚', fuzzy: '模糊', trace: '只剩印象' }[clarity] || clarity || '清晰');
@@ -887,6 +969,7 @@
       };
       const submitSearch = () => {
         setError('');
+        setFocusKind('');
         void search(query.trim());
       };
 
@@ -1019,48 +1102,52 @@
         ['workspace', '工作区共享记忆'],
       ];
 
-      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } },
-        h('div', { style: { padding: '12px 18px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #8883', flexWrap: 'wrap' } },
-          h('div', { role: 'tablist', 'aria-label': '三层记忆视图', style: { display: 'flex', alignItems: 'center', gap: 4, padding: 3, borderRadius: 10, border: '1px solid ' + dswTheme.border, background: dswTheme.layer } },
+      return h('div', { className: 'mv-memory-page' },
+        h('header', { className: 'mv-memory-tools' },
+          h('div', { role: 'tablist', className: 'mv-segment', 'aria-label': '三层记忆视图' },
             layerTabs.map(([key, label]) => h('button', {
               key, type: 'button', role: 'tab', 'aria-selected': layer === key,
-              style: tabStyle(layer === key),
               onClick: () => setLayer(key),
             }, label))),
           (fullCanvas || layer === 'agent') && h('select', { 'aria-label': '智能体', value: agentId, disabled: busy, onChange: event => {
             setAgentId(event.target.value); void selectMemory(null); setResults(null);
             setPrivateBackend(''); setHealth(null); setAllowTaskRecall(false); setError('');
-          }, style: { ...uiInput, width: 170 } },
+          }, className: 'mv-scope-pick' },
             agents.length === 0 ? h('option', { value: '' }, '暂无智能体') : agents.map(item => h('option', { key: item.id, value: item.id }, item.name))),
           (fullCanvas || layer === 'workspace') && h('select', { 'aria-label': '项目工作区', value: workspaceId, disabled: busy, onChange: event => {
             setWorkspaceId(event.target.value); void selectMemory(null); setResults(null);
             setHealth(null); setError('');
-          }, style: { ...uiInput, width: 220 } },
+          }, className: 'mv-scope-pick' },
             realWorkspaces.length === 0 ? h('option', { value: '' }, '暂无项目工作区') : realWorkspaces.map(ws => h('option', { key: ws.id, value: ws.id }, ws.label))),
-          layer !== 'global' && privateBackend === 'mnemon' && h('span', { style: { color: '#10b981', fontSize: 11, padding: '2px 8px', borderRadius: 999, border: '1px solid color-mix(in srgb, #10b981 35%, transparent)', background: 'color-mix(in srgb, #10b981 12%, transparent)' } }, 'Mnemon · 意图图谱 + 推索引引擎'),
-          h('input', { value: query, onChange: event => setQuery(event.target.value), onKeyDown: event => { if (event.key === 'Enter') submitSearch(); }, placeholder: fullCanvas ? '搜索全域记忆…' : '搜索当前层级记忆…', style: { ...uiInput, width: 190 } }),
-          h('button', { type: 'button', style: uiButton(false), onClick: submitSearch }, '搜索'),
-          h('div', { className: 'mv-actions mv-toolbar-group', role: 'group', 'aria-label': '视图维度' },
-            h('button', { type: 'button', style: uiButton(viewMode === '2d'), onClick: () => { setViewMode('2d'); galaxyCtrlRef.current?.reset(); } }, '2D 平面'),
-            h('button', { type: 'button', style: uiButton(viewMode === '3d'), onClick: () => { setViewMode('3d'); galaxyCtrlRef.current?.reset(); } }, '3D 星系')),
-          h('div', { className: 'mv-actions mv-toolbar-group' },
-            !fullCanvas && h('button', { type: 'button', style: uiButton(listOpen), onClick: () => setListOpen(v => !v) }, listOpen ? '收起列表' : '记忆列表'),
-            h('button', { type: 'button', style: uiButton(false), onClick: () => setPaused(value => !value) }, paused ? '恢复漂移' : '暂停漂移'),
-            h('button', { type: 'button', style: uiButton(false), onClick: () => {
+          layer !== 'global' && privateBackend === 'mnemon' && h('span', { className: 'mv-memory-engine', title: '意图图谱与推索引引擎' }, 'Mnemon'),
+          h('div', { className: 'mv-memory-search', role: 'search' },
+            h(MvIcon, { name: 'search' }),
+            h('input', { value: query, 'aria-label': '搜索记忆', onChange: event => setQuery(event.target.value),
+              onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent?.isComposing) submitSearch(); },
+              placeholder: fullCanvas ? '搜索全域记忆…' : '搜索当前层级记忆…' }),
+            h('button', { type: 'button', onClick: submitSearch }, '搜索')),
+          h('div', { className: 'mv-memory-actions' },
+            mvOpenDirect && mvDirectAgent && h(mvDirectLink, { key: activeAgentId, agent: mvDirectAgent, open: mvOpenDirect }),
+            !fullCanvas && h('button', { type: 'button', className: 'mv-memory-new', 'aria-expanded': formOpen, onClick: () => { setScope(layer); setFormOpen(value => !value); } }, '＋ 记忆'),
+            !fullCanvas && h('button', { type: 'button', 'aria-expanded': settingsOpen, onClick: () => setSettingsOpen(value => !value) }, '设置'))),
+        h('div', { className: 'mv-memory-tools mv-memory-views' },
+          h('div', { className: 'mv-segment', role: 'group', 'aria-label': '视图维度' },
+            h('button', { type: 'button', 'aria-pressed': viewMode === '2d', onClick: () => { setViewMode('2d'); galaxyCtrlRef.current?.reset(); } }, '2D 平面'),
+            h('button', { type: 'button', 'aria-pressed': viewMode === '3d', onClick: () => { setViewMode('3d'); galaxyCtrlRef.current?.reset(); } }, '3D 星系')),
+          h('div', { className: 'mv-memory-actions' },
+            !fullCanvas && h('button', { type: 'button', 'aria-pressed': listOpen, onClick: () => setListOpen(v => !v) }, listOpen ? '收起列表' : '记忆列表'),
+            h('button', { type: 'button', 'aria-pressed': paused, onClick: () => setPaused(value => !value) }, paused ? '恢复漂移' : '暂停漂移'),
+            h('button', { type: 'button', 'aria-pressed': fullCanvas, onClick: () => {
               if (!fullCanvas) { closeSidebar(); setFormOpen(false); setSettingsOpen(false); }
               setFullCanvas(!fullCanvas);
-            } }, fullCanvas ? '退出全画布' : '全画布'),
-            mvOpenDirect && mvDirectAgent && h(mvDirectLink, { key: activeAgentId, agent: mvDirectAgent, open: mvOpenDirect }),
-            !fullCanvas && h('button', { type: 'button', style: uiButton(false), onClick: () => { setScope(layer); setFormOpen(value => !value); } }, '＋ 记忆'),
-            !fullCanvas && h('button', { type: 'button', style: uiButton(false), onClick: () => setSettingsOpen(value => !value) }, '设置')),
-          h('div', { className: 'mv-actions mv-toolbar-group' },
-            h('button', { type: 'button', style: uiButton(false), onClick: async () => { setSyncNotice('同步中…'); try { const result = await requestMemory('marshal/memory/sync', { ...(activeAgentId ? { agentId: activeAgentId } : {}), ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}) }); setSyncNotice('推送 ' + (result.pushed ?? 0) + ' · 拉取 ' + (result.pulled ?? 0)); await refresh(); } catch (e) { if (lifetime.current) setSyncNotice(String(e.message || e)); } } }, '同步'),
-            layer === 'global' && h('button', { type: 'button', style: uiButton(false), onClick: async () => { setSyncNotice('迁移旧同步…'); try { const result = await requestMemory('marshal/memory/migrate-legacy', {}); setSyncNotice(result.migrated ? '已绑定 ' + result.migrated + ' 条旧记录' : '没有待迁移的旧记录'); } catch (e) { if (!lifetime.current) return; if (e && (e.code === 'sign-in-to-approve' || String(e.message || '').includes('sign-in-to-approve'))) setApprovalNotice('请先登录机主账号后再审批全局记忆'); setSyncNotice(String(e.message || e)); } } }, '迁移旧同步'),
-            h('button', { type: 'button', style: uiButton(false), onClick: () => { void refresh(); } }, '刷新')),
-          h('span', { className: 'mv-tone-chip', 'aria-label': '星系统计',
-            style: { '--mv-tone': '#8b93a1', marginLeft: 'auto' } },
+            } }, fullCanvas ? '退出全画布' : '全画布')),
+          h('span', { className: 'mv-memory-meta', 'aria-label': '星系统计' },
             visibleGraph.nodes.length + ' 节点 · ' + visibleGraph.edges.length + ' 关联' +
-            (health?.health?.length ? ' · 模糊 ' + health.health.reduce((sum, item) => sum + (item.fuzzy || 0), 0) + ' · 档案 ' + health.health.reduce((sum, item) => sum + (item.archived || 0), 0) : ''))),
+            (health?.health?.length ? ' · 模糊 ' + health.health.reduce((sum, item) => sum + (item.fuzzy || 0), 0) + ' · 档案 ' + health.health.reduce((sum, item) => sum + (item.archived || 0), 0) : '')),
+          h('div', { className: 'mv-memory-actions mv-memory-sync' },
+            h('button', { type: 'button', onClick: async () => { setSyncNotice('同步中…'); try { const result = await requestMemory('marshal/memory/sync', { ...(activeAgentId ? { agentId: activeAgentId } : {}), ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}) }); setSyncNotice('推送 ' + (result.pushed ?? 0) + ' · 拉取 ' + (result.pulled ?? 0)); await refresh(); } catch (e) { if (lifetime.current) setSyncNotice(String(e.message || e)); } } }, '同步'),
+            layer === 'global' && h('button', { type: 'button', onClick: async () => { setSyncNotice('迁移旧同步…'); try { const result = await requestMemory('marshal/memory/migrate-legacy', {}); setSyncNotice(result.migrated ? '已绑定 ' + result.migrated + ' 条旧记录' : '没有待迁移的旧记录'); } catch (e) { if (!lifetime.current) return; if (e && (e.code === 'sign-in-to-approve' || String(e.message || '').includes('sign-in-to-approve'))) setApprovalNotice('请先登录机主账号后再审批全局记忆'); setSyncNotice(String(e.message || e)); } } }, '迁移旧同步'),
+            h('button', { type: 'button', onClick: () => { void refresh(); } }, '刷新'))),
         syncNotice !== '' && h('div', { style: { padding: '6px 18px', fontSize: 11, color: dswTheme.dim } }, syncNotice),
         !fullCanvas && settingsOpen && settings && h('div', { style: { padding: '10px 18px', display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, borderBottom: '1px solid #8883' } },
           [['autoSummary', '会话结束自动摘要'], ['autoRecall', '每轮自动召回'], ['allowGroupQuote', '群聊允许引用私有记忆']].map(([key, label]) => h('label', { key, style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
@@ -1070,7 +1157,7 @@
           h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, '摘要 provider', h('input', { defaultValue: settings.summaryProvider ?? '', placeholder: 'empty = 本地', onBlur: async event => { const value = event.target.value.trim(); try { const saved = await requestMemory('marshal/memory/settings', { summaryProvider: value }); setSettings(saved.settings); } catch { /* keep local */ } }, style: { ...uiInput, width: 150 } })),
           h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, '摘要模型', h('input', { defaultValue: settings.summaryModel ?? '', placeholder: 'empty = 本地', onBlur: async event => { const value = event.target.value.trim(); try { const saved = await requestMemory('marshal/memory/settings', { summaryModel: value }); setSettings(saved.settings); } catch { /* keep local */ } }, style: { ...uiInput, width: 180 } }))),
         error !== '' && h('div', { style: { padding: '8px 18px', color: dswTheme.danger, fontSize: 12 } }, error),
-        !fullCanvas && layer === 'global' && h('section', { style: { maxHeight: '30%', overflow: 'auto', padding: '10px 18px', borderBottom: '1px solid #8883', display: 'grid', gap: 8 } },
+        !fullCanvas && layer === 'global' && (proposals.length > 0 || approvalNotice !== '') && h('section', { style: { maxHeight: '30%', overflow: 'auto', padding: '10px 18px', borderBottom: '1px solid #8883', display: 'grid', gap: 8 } },
           h('div', { style: { fontSize: 13, fontWeight: 600 } }, '全局记忆审批' + (proposals.length > 0 ? ' · ' + proposals.length + ' 条待处理' : '')),
           approvalNotice !== '' && h('div', { style: { fontSize: 12, color: dswTheme.danger } }, approvalNotice),
           proposals.length === 0
@@ -1101,12 +1188,12 @@
             h('input', { type: 'checkbox', checked: allowTaskRecall, onChange: event => setAllowTaskRecall(event.target.checked) }),
             ' 允许本智能体在所选项目工作区的工单中使用这条记忆'),
           h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } }, h('button', { type: 'button', style: uiButton(false), onClick: () => setFormOpen(false) }, '取消'), h('button', { type: 'button', disabled: busy, style: uiButton(true), onClick: () => { void create(); } }, busy ? '保存中…' : '保存'))),
-        visibleResults !== null && h('div', { style: { maxHeight: 180, overflow: 'auto', borderBottom: '1px solid #8883', padding: '8px 18px', display: 'grid', gap: 4 } },
+        visibleResults !== null && (!visibleResults.length || !listOpen || fullCanvas) && h('div', { style: { maxHeight: 180, overflow: 'auto', borderBottom: '1px solid #8883', padding: '8px 18px', display: 'grid', gap: 4 } },
           visibleResults.length === 0 ? h('div', { style: { fontSize: 12, color: dswTheme.dim } }, '没有匹配的记忆') : visibleResults.map(item => h('button', { key: item.id, type: 'button', onClick: () => { void selectMemory(item); }, style: { textAlign: 'left', border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '5px 0' } }, '[' + item.scope + '] ' + item.title))),
-        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', padding: 14, gap: 14 } },
+        h('div', { className: 'mv-memory-workbench' },
           !fullCanvas && listOpen && visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-list', 'aria-label': '记忆目录' },
             h('div', { className: 'mv-memory-list-head' },
-              h('span', { style: { fontWeight: 600, color: dswTheme.text } }, '记忆目录'),
+              h('span', { style: { fontWeight: 600, color: dswTheme.text } }, searchActive ? '搜索结果' : '记忆目录'),
               h('span', null, directoryNodes.length + (focusKind ? ' / ' + visibleGraph.nodes.length : '') + ' 条')),
             h('div', { className: 'mv-memory-list-body' },
               directoryNodes.map(item => {
@@ -1116,7 +1203,7 @@
                   key: (item.scope || '') + ':' + item.id,
                   type: 'button',
                   className: 'mv-memory-row',
-                  'data-active': isSel ? 'true' : undefined,
+                  'data-active': isSel ? 'true' : undefined, 'aria-pressed': isSel,
                   onClick: () => { void selectMemory(item); galaxyCtrlRef.current?.centerOn(item.id); },
                 },
                   h('div', { className: 'mv-memory-row-title' }, item.title || '未命名记忆'),
@@ -1126,27 +1213,31 @@
                     domains.length > 1 && h('span', null, '· ' + mvMemoryScopeLabel(item.scope)[0]),
                     Number.isFinite(Number(item.importance)) && Number(item.importance) > 0 && h('span', { style: { marginLeft: 'auto' } }, Math.round(Number(item.importance) * 100) + '%')));
               }))),
-          h('div', { className: 'mv-memory-canvas-shell' },
+          h('div', { className: 'mv-memory-canvas-shell', 'data-mode': viewMode },
             visibleGraph.nodes.length > 0 && h('div', { className: 'mv-memory-hud' },
-              h('div', { className: 'mv-memory-hud-bar' },
+              h('select', { className: 'mv-kind-picker', 'aria-label': '记忆类别', value: focusKind,
+                onChange: event => setFocusKind(event.target.value) },
+                h('option', { value: '' }, '全部 ' + visibleGraph.nodes.length),
+                kindSummary.map(entry => h('option', { key: entry.kind, value: entry.kind }, entry.label + ' ' + entry.count))),
+              h('div', { className: 'mv-memory-hud-bar mv-kind-legend', role: 'group', 'aria-label': '记忆类别' },
                 kindSummary.length > 1 && h('button', {
                   type: 'button',
-                  style: { ...uiButton(focusKind === ''), padding: '2px 8px', fontSize: 11, minHeight: 24 },
+                  'aria-pressed': focusKind === '',
                   onClick: () => setFocusKind(''),
                 }, '全部 ' + visibleGraph.nodes.length),
                 kindSummary.map(entry => h('button', {
                   key: entry.kind,
                   type: 'button',
-                  style: { ...uiButton(focusKind === entry.kind), padding: '2px 8px', fontSize: 11, minHeight: 24, display: 'inline-flex', alignItems: 'center', gap: 5 },
+                  'aria-pressed': focusKind === entry.kind,
                   onClick: () => setFocusKind(cur => cur === entry.kind ? '' : entry.kind),
                 },
                   h('span', { style: { width: 7, height: 7, borderRadius: 99, background: entry.color, flex: 'none' } }),
                   entry.label + ' ' + entry.count))),
               h('div', { className: 'mv-memory-hud-bar' },
-                h('button', { type: 'button', 'aria-label': '缩小视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1 / 1.25) }, '-'),
-                h('span', { style: { fontSize: 11, padding: '0 4px', color: dswTheme.dim, fontVariantNumeric: 'tabular-nums', minWidth: 38, textAlign: 'center' } }, zoomPct + '%'),
-                h('button', { type: 'button', 'aria-label': '放大视图', style: { ...uiButton(false), padding: '2px 8px', fontSize: 12, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.zoomBy(1.25) }, '+'),
-                h('button', { type: 'button', style: { ...uiButton(false), padding: '2px 8px', fontSize: 11, minHeight: 24 }, onClick: () => galaxyCtrlRef.current?.reset() }, '居中'))),
+                h('button', { type: 'button', 'aria-label': '缩小视图', onClick: () => galaxyCtrlRef.current?.zoomBy(1 / 1.25) }, '−'),
+                h('span', { className: 'mv-zoom' }, zoomPct + '%'),
+                h('button', { type: 'button', 'aria-label': '放大视图', onClick: () => galaxyCtrlRef.current?.zoomBy(1.25) }, '+'),
+                h('button', { type: 'button', onClick: () => galaxyCtrlRef.current?.reset() }, '居中'))),
             h(MemoryGalaxy, { graph: visibleGraph, paused, viewMode, focusKind, controlRef: galaxyCtrlRef, onZoomChange: setZoomPct, selectedId: selected?.id, onSelect: selectMemory })),
           selected && h('aside', { className: 'mv-memory-detail', 'aria-label': '记忆详情' },
             h('div', { className: 'mv-memory-head' },
