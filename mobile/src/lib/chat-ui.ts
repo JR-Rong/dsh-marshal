@@ -98,6 +98,43 @@ export function transcriptMessageKey(message: { id: string; role: string }): str
   return `${message.role}:${message.id}`
 }
 
+export function toolIssue(payload: Record<string, unknown>): string | undefined {
+  if (payload.isError === true || payload.status === 'error' || payload.status === 'failed') return '失败'
+  if (payload.status === 'interrupted') return '已中断'
+  if (payload.status === 'cancelled') return '已取消'
+}
+
+// Only adjacent execution events can be folded. Assistant text has no reliable
+// intermediate/final marker, so keep every reply and tool problem in the timeline.
+export function groupConversationSteps<T extends { role: string; turnId?: string; toolIssue?: string }>(
+  messages: readonly T[],
+): (T | T[])[] {
+  const rows: (T | T[])[] = []
+  let steps: T[] | undefined
+  let turnId: string | undefined
+  for (const message of messages) {
+    if ((message.role !== 'reason' && message.role !== 'tool') || message.toolIssue) {
+      rows.push(message)
+      steps = undefined
+      continue
+    }
+    if (!steps || (turnId && message.turnId && turnId !== message.turnId)) {
+      steps = []
+      rows.push(steps)
+      turnId = undefined
+    }
+    turnId ??= message.turnId
+    steps.push(message)
+  }
+  return rows
+}
+
+export function stepSummary(steps: readonly { role: string }[], running: boolean): string {
+  const count = steps.filter(step => step.role === 'tool').length
+  if (!count) return running ? '正在思考…' : '思考过程'
+  return `${running ? '执行中' : '执行过程'} · ${count} 步`
+}
+
 interface TranscriptMessage {
   id: string
   role: string

@@ -127,13 +127,14 @@
 .screen-session .topbar { position: relative; top: auto; background: var(--surface); border-bottom: 1px solid var(--separator); }
 .screen-session .topbar button { box-shadow: none; background: var(--fill); }
 .screen-session .transcript {
+  --transcript-inset: 14px;
   flex: 1 1 0;
   overflow-y: auto;
   overscroll-behavior-y: contain;
   overflow-anchor: none;
   min-height: 0;
   gap: 10px;
-  padding-block: 14px;
+  padding-block: var(--transcript-inset);
 }
 .screen-session .transcript > * { flex-shrink: 0; }
 /* Use only the spare height above a short conversation. Cancel the extra
@@ -300,6 +301,31 @@
 .msg-copy svg, .msg-disclosure svg { width: 17px; height: 17px; }
 .msg-disclosure svg { color: var(--accent); }
 .msg-disclosure[aria-expanded="true"] { color: var(--accent); }
+.msg-steps { min-width: 0; }
+.msg-steps > .msg-disclosure {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  font-size: .875rem;
+}
+.msg-steps > .msg-disclosure[aria-expanded="true"] {
+  position: sticky;
+  top: calc(-1 * var(--transcript-inset));
+  z-index: 1;
+  background: var(--surface);
+  border-radius: 0;
+}
+.step-list button { scroll-margin-top: var(--tap-min); }
+.msg-disclosure .step-label { overflow-wrap: anywhere; text-align: start; }
+.msg-disclosure .chevron { width: 7px; height: 7px; border-color: currentColor; border-width: 1.5px; }
+.msg-disclosure[aria-expanded="true"] .chevron { transform: rotate(45deg); }
+.msg-disclosure.step-issue, .msg-disclosure.step-issue svg { color: var(--red); }
+.step-list {
+  margin: 0 0 6px 13px;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--separator);
+}
+.step-list .msg-disclosure svg { color: var(--secondary); }
 .session-composer { margin: 0 -4px; padding-top: 8px; }
 .composer-line {
   display: flex;

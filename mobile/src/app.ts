@@ -53,6 +53,7 @@ import { filterSessionsByCategory, initialWizardState, moveWizardStep, selectWiz
   sessionCenterRoute, groupBackCategory, roomRetryId, createGroupRequests, beginCreateAttempt, finishCreateAttempt, canCloseCreateSheet,
   isWelcomeEmpty, isUnconfirmedEmpty, fillWelcomeStarter, shouldTriggerOlderHistory, preserveScrollAnchor,
   pinTranscriptOnResize, dshTurnPrompts, mergeTranscriptSnapshot, appendTranscriptDelta, historyPageProgress, transcriptMessageKey,
+  groupConversationSteps, stepSummary, toolIssue,
   EFFORT_META, buildEffortSheetOptions, formatThoughtSummary, sessionModelInfo,
   WELCOME_STARTERS, type HistoryStatus, type SessionCategory, type WizardStep } from './lib/chat-ui.ts'
 
@@ -75,6 +76,8 @@ interface Message {
   snapshotPrefix?: string
   streamText?: string
   completed?: boolean
+  turnId?: string
+  toolIssue?: string
   toolTitle?: string
   toolArgs?: string
   artifacts?: ToolArtifactItem[]
@@ -854,6 +857,7 @@ let controlsBusy = false
 let controlsError = ''
 let receivedLiveCapability = false
 let receivedLiveRunning = false
+let liveTurnId: string | undefined
 
 async function openSession(deviceId: string, row: SessionRow, assignment = ''): Promise<void> {
   const api = state.api
@@ -868,6 +872,7 @@ async function openSession(deviceId: string, row: SessionRow, assignment = ''): 
   state.running = row.running
   receivedLiveCapability = false
   receivedLiveRunning = false
+  liveTurnId = undefined
   state.messages = []
   state.historyCursor = null
   historyStatus = 'loading'
@@ -978,11 +983,13 @@ export function historyToMessage(item: { kind: string; payload?: Record<string, 
     case 'tool.completed': {
       const raw = extractPayloadText(payload.text ?? payload.output ?? payload.content)
       const isChunk = Number(payload.chunkIndex) > 0
-      const prefix = isChunk ? '' : (payload.isError === true || payload.status === 'error' ? '失败：' : '完成：')
+      const issue = toolIssue(payload)
+      const prefix = isChunk ? '' : (issue ?? '完成') + '：'
       const body = isChunk ? raw : truncateWithNotice(raw, TOOL_OUTPUT_PREVIEW_LIMIT)
       return {
         id, role: 'tool',
         text: prefix + body,
+        toolIssue: issue,
         toolTitle: String(payload.name ?? payload.tool ?? '工具结果'),
         open: false, at, completed: true,
       }
@@ -999,11 +1006,16 @@ export function historyToMessage(item: { kind: string; payload?: Record<string, 
 
 function historyMessages(items: Parameters<typeof historyToMessage>[0][]): Message[] {
   const messages = new Map<string, Message>()
+  let turnId: string | undefined
   for (const item of items) {
+    if (item.kind === 'turn.started' || item.kind === 'turn.completed') {
+      turnId = item.kind === 'turn.started' && typeof item.payload?.turnId === 'string' ? item.payload.turnId : undefined
+    }
     const message = historyToMessage(item)
     if (!message) continue
     const key = transcriptMessageKey(message)
     const previous = messages.get(key)
+    message.turnId = previous?.turnId ?? turnId
     if (previous && (item.kind === 'reasoning.delta' || item.kind === 'message.delta' || item.kind === 'tool.output'
       || ((item.kind === 'user.message' || item.kind === 'message.completed' || item.kind === 'tool.completed') && Number(item.payload?.chunkIndex) > 0))) {
       if (item.kind === 'tool.output') {
@@ -1148,6 +1160,7 @@ async function onFrame(frame: StreamFrame): Promise<void> {
   if (event.deviceId !== target.deviceId || event.agent !== target.agent || event.sessionId !== target.sessionId) return
   if (event.nodeEpoch !== lastNodeEpoch) {
     lastNodeEpoch = event.nodeEpoch
+    liveTurnId = undefined
     lastSeq = 0
     transcriptChunks.clear()
   }
@@ -1203,13 +1216,18 @@ async function onFrame(frame: StreamFrame): Promise<void> {
     case 'turn.completed': {
       receivedLiveRunning = true
       const running = state.running = kind === 'turn.started'
+      liveTurnId = running && typeof payload.turnId === 'string' ? payload.turnId : undefined
       const indexed = state.sessions.find(s => sameTarget(s, target))
       if (indexed) indexed.running = running
       if (running && target.agent === 'dsh' && state.view === 'session' && state.api
         && typeof payload.turnId === 'string' && state.messages.at(-1)?.role !== 'user') {
         void recoverDesktopPrompt(state.api, target, payload.turnId)
       }
-      if (!running) closeOpenMessages()
+      if (!running) {
+        closeOpenMessages()
+        const notice = historyToMessage(transcriptEvent)
+        if (notice) state.messages = mergeTranscriptSnapshot([notice], state.messages)
+      }
       void showLive(running ? '运行中' : '已结束', running ? 'run-start' : 'run-finish', target.sessionId ?? 'run', !running)
       if (state.view === 'session') render()
       return
@@ -1221,6 +1239,7 @@ async function onFrame(frame: StreamFrame): Promise<void> {
       const message = historyToMessage(transcriptEvent)
       if (!message || !message.text) return
       if (message.role === 'tool') {
+        message.turnId = liveTurnId
         const current = state.messages.find(entry => transcriptMessageKey(entry) === transcriptMessageKey(message))
         if (current) {
           if (kind === 'tool.output') {
@@ -1232,6 +1251,7 @@ async function onFrame(frame: StreamFrame): Promise<void> {
             }
           } else if (message.completed) {
             current.text = current.toolArgs ? `参数：\n${current.toolArgs}\n\n${message.text}` : message.text
+            current.toolIssue = message.toolIssue
             current.completed = true
           } else if (!current.completed) {
             current.text = message.text
@@ -1254,13 +1274,15 @@ function appendDelta(id: string, role: Role, text: string, at: number): void {
     if (existing.completed) return
     Object.assign(existing, appendTranscriptDelta(existing, text))
   } else {
-    state.messages = mergeTranscriptSnapshot([{ id, role, text, open: true, at, streamText: text }], state.messages)
+    state.messages = mergeTranscriptSnapshot([{ id, role, text, open: true, at, streamText: text, turnId: liveTurnId }], state.messages)
   }
   if (state.view !== 'session') return
   const transcript = rootNode().querySelector<HTMLElement>('.transcript')
   const key = transcriptMessageKey({ id, role })
   const node = existing && transcript && [...transcript.querySelectorAll<HTMLElement>('[data-msg]')]
     .find(entry => entry.dataset.msg === key)
+  // Collapsed groups build their contents on demand from the latest messages.
+  if (existing && role === 'reason' && !node) return
   const body = node && node.querySelector('.msg-body')
   if (body && existing && transcript && node?.classList.contains('streaming')) {
     const follow = transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 24
@@ -2975,7 +2997,14 @@ function openSessionArtifactsSheet(): void {
 function conversationRows(messages: Message[]): HTMLElement[] {
   const rows: HTMLElement[] = []
   let previous = 0
-  for (const message of messages) {
+  for (const row of groupConversationSteps(messages)) {
+    if (Array.isArray(row)) {
+      const last = row[row.length - 1]
+      rows.push(row.length === 1 ? messageNode(last) : stepGroupNode(row, state.running && last === messages.at(-1)))
+      previous = last.at
+      continue
+    }
+    const message = row
     if (message.role === 'user' && message.at - previous >= 5 * 60_000) {
       const date = new Date(message.at)
       if (Number.isFinite(date.getTime())) {
@@ -2991,7 +3020,44 @@ function conversationRows(messages: Message[]): HTMLElement[] {
   return rows
 }
 
-function messageNode(message: Message): HTMLElement {
+function messageDisclosure(keys: string[], icon: string, label: string, panel: HTMLElement, populate?: () => HTMLElement[]) {
+  const toggle = button('', () => {
+    const transcript = toggle.closest<HTMLElement>('.transcript')
+    const top = toggle.getBoundingClientRect().top
+    const expand = panel.hidden
+    for (const key of keys) {
+      if (expand) expandedMessages.add(key)
+      else expandedMessages.delete(key)
+    }
+    update(expand)
+    if (transcript) {
+      // Keep the tapped header in view even when collapsing a long, scrolled group.
+      transcript.scrollTop += toggle.getBoundingClientRect().top - top
+      historyScrollPositions.set(transcript, transcript.scrollTop)
+    }
+  }, { type: 'button', class: 'msg-disclosure' })
+  toggle.append(tabIcon(icon), el('span', { class: 'step-label', text: label }),
+    el('span', { class: 'chevron', 'aria-hidden': 'true' }))
+  function update(expanded: boolean) {
+    toggle.setAttribute('aria-expanded', String(expanded))
+    panel.hidden = !expanded
+    if (populate) panel.replaceChildren(...(expanded ? populate() : []))
+  }
+  // Splitting a group on failure must not open the individual logs.
+  update(populate ? keys.some(key => expandedMessages.has(key)) : expandedMessages.has(keys[0]))
+  return toggle
+}
+
+function stepGroupNode(steps: Message[], running: boolean): HTMLElement {
+  // A history prepend can change the first step, while a live event changes the last.
+  const keys = steps.map(step => 'steps:' + transcriptMessageKey(step))
+  const panel = el('div', { class: 'step-list' })
+  const toggle = messageDisclosure(keys, 'list', stepSummary(steps, running), panel,
+    () => steps.map(step => messageNode(step, true)))
+  return el('div', { class: 'msg-steps', 'data-msg': keys[0] }, toggle, panel)
+}
+
+function messageNode(message: Message, nested = false): HTMLElement {
   const key = transcriptMessageKey(message)
   const cls = 'msg msg-' + message.role + (message.failed ? ' failed' : '') + (message.open ? ' streaming' : '')
   const body = message.role === 'assistant'
@@ -2999,34 +3065,17 @@ function messageNode(message: Message): HTMLElement {
     : el('div', { class: 'msg-body', text: message.text })
   if (message.role === 'reason' || message.role === 'tool') {
     const isReason = message.role === 'reason'
-    const label = el('span')
-    const toggle = button('', () => {
-      const transcript = toggle.closest<HTMLElement>('.transcript')
-      const top = transcript?.scrollTop ?? 0
-      if (expandedMessages.has(key)) expandedMessages.delete(key)
-      else expandedMessages.add(key)
-      update()
-      if (transcript) {
-        transcript.scrollTop = top
-        // A shorter panel may clamp scrollTop; that isn't an upward gesture.
-        historyScrollPositions.set(transcript, transcript.scrollTop)
-      }
-    }, { type: 'button', class: 'msg-disclosure' })
-    toggle.append(tabIcon(isReason ? 'thought' : 'terminal'), label)
-    function update(): void {
-      const expanded = expandedMessages.has(key)
-      toggle.setAttribute('aria-expanded', String(expanded))
-      body.hidden = !expanded
-      if (isReason) {
-        const summary = formatThoughtSummary(message)
-        label.textContent = expanded ? summary.replace(/ ›$/, '') + ' ▾' : summary
-      } else label.textContent = `${message.toolTitle ?? '工具调用'} ${expanded ? '▴' : '▾'}`
-    }
-    update()
-    const artifactCards = !isReason && message.artifacts && message.artifacts.length > 0
+    const label = isReason ? formatThoughtSummary(message).replace(/ ›$/, '') : message.toolTitle ?? '工具调用'
+    const artifactCards = message.artifacts?.length
       ? el('div', { class: 'tool-artifact-list' }, ...message.artifacts.map(toolArtifactCardNode))
       : null
-    return el('div', { class: cls, 'data-msg': key }, toggle, artifactCards, body)
+    const panel = !nested && artifactCards ? el('div', {}, artifactCards, body) : body
+    // Keep an open single step visible if more steps arrive while it is being read.
+    const keys = nested ? [key] : [key, 'steps:' + key]
+    const toggle = messageDisclosure(keys, isReason ? 'thought' : 'terminal',
+      message.toolIssue ? message.toolIssue + ' · ' + label : label, panel)
+    if (message.toolIssue) toggle.classList.add('step-issue')
+    return el('div', { class: cls, 'data-msg': key }, toggle, nested ? artifactCards : null, panel)
   }
   const role = message.role === 'assistant' ? agentLabel(state.session?.agent ?? '') : message.role === 'user' ? '我' : '系统'
   return el('div', { class: cls, 'data-msg': key },
