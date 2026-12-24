@@ -175,9 +175,30 @@
   padding: 0;
   background: transparent;
   transition: none;
+  touch-action: none;
+  -webkit-touch-callout: none;
   will-change: transform;
 }
-.office-state, .office-pin > span {
+.office-pin:not(.visiting) {
+  max-width: var(--hit-size, none);
+  max-height: var(--hit-size, none);
+  min-height: min(44px, var(--hit-size, 44px));
+}
+/* The pin stays on the head when its label shifts around a neighbour. */
+.office-pin:not(.visiting)::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  pointer-events: none;
+  height: 1px;
+  background: color-mix(in srgb, var(--text) 48%, transparent);
+  box-shadow: 0 0 2px var(--surface);
+  width: max(0px, hypot(var(--pointer-x), var(--pointer-y)) - 13px);
+  transform-origin: left center;
+  transform: rotate(atan2(calc(-1 * var(--pointer-y)), calc(-1 * var(--pointer-x)))) translateX(13px);
+}
+.office-state {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -191,20 +212,30 @@
   left: 50%;
   bottom: calc(50% + 12px);
   transform: translateX(-50%);
-  border-radius: 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  text-align: center;
+  white-space: nowrap;
+  border-radius: 10px;
   color: var(--text);
   background: var(--floating);
   box-shadow: 0 1px 4px #101a3030, 0 0 0 .5px var(--rule);
-  padding: 3px 7px;
+  padding: 3px 5px;
   width: max-content;
-  max-width: min(27vw, 105px);
-  gap: 4px;
+  min-width: 4.5em;
+  /* Allow four CJK characters plus the status dot at Android's larger text scale. */
+  max-width: clamp(82px, 23vw, 108px);
   font-size: .75rem;
-  line-height: 1.3;
+  line-height: 1.15;
   letter-spacing: normal;
 }
 .office-pin b, .office-focus b { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-.office-pin > span::before, .office-state::before {
+.office-pin small {
+  font-weight: 500;
+  font-size: max(.6875rem, .86em);
+  color: color-mix(in srgb, var(--text) 33%, var(--secondary));
+}
+.office-pin b::before, .office-state::before {
   content: "";
   width: 6px;
   height: 6px;
@@ -212,12 +243,14 @@
   border-radius: 50%;
   background: var(--dot, #279863);
 }
+.office-pin b::before { display: inline-block; vertical-align: .15em; margin-right: 4px; }
 .office-state[data-mode="work"], .office-count [data-mode="work"] { color: var(--accent); }
 .office-state[data-mode="wait"], .office-count [data-mode="wait"] { color: var(--orange); }
 :is(.office-pin, .office-state)[data-mode="work"] { --dot: var(--accent); }
 :is(.office-pin, .office-state)[data-mode="away"] { --dot: var(--secondary); }
 :is(.office-pin, .office-state)[data-mode="wait"] { --dot: #ee941c; }
-.office-pin:is(:focus-visible,:active) > span { box-shadow: 0 0 0 2px var(--accent); }
+.office-pin:is(:focus-visible,:active,[data-phase="lift"]) > span { box-shadow: 0 0 0 2px var(--accent); }
+.office-pin[data-phase="lift"] { cursor: grabbing; }
 .office-pin.visiting { height: 110px; width: 92px; }
 .office-pin.visiting span { bottom: calc(50% + 50px); font-size: .9375rem; padding: 5px 12px; max-width: min(64vw,240px); }
 .office-focus:not([hidden]) {

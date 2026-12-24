@@ -316,17 +316,25 @@ function render(prependHistory = false): void {
   transcriptObserver?.disconnect()
   transcriptObserver = undefined
   const routeChanged = !app.classList.contains('screen-' + state.view)
-  clear(app)
+  // Removing even a reused stage releases the WebView's pointer capture in the
+  // middle of a drag. Replace its siblings in place on Hub updates.
+  let stage = office ? app.querySelector<HTMLElement>(':scope > .office-stage') : null
+  if (stage) {
+    for (const node of [...app.childNodes]) if (node !== stage) node.remove()
+  } else clear(app)
   if (routeChanged) window.scrollTo(0, 0)
   const withTabs = TAB_VIEWS.has(state.view) || state.view === 'ticketGroup' || state.view === 'groups'
   app.className = 'app screen-' + state.view + (withTabs ? ' has-tabs' : '')
   app.classList.toggle('office-home', showingOffice())
-  app.append(el('p', { id: 'config-read-error', class: 'banner warn', role: 'status', hidden: !configReadError, text: configReadError }))
+  app.insertBefore(el('p', { id: 'config-read-error', class: 'banner warn', role: 'status', hidden: !configReadError, text: configReadError }), stage)
   for (const child of screenChildren()) {
     // 浏览器 append(null) 会渲染出 "null" 字样，必须先过滤空槽位。
     if (child === null || child === undefined || child === false) continue
-    app.append(child as Node)
+    if (child === stage) stage = null
+    else if (stage) stage.before(child as Node)
+    else app.append(child as Node)
   }
+  stage?.remove()
   const transcript = state.view === 'session' ? app.querySelector<HTMLElement>('.transcript') : null
   if (transcript) {
     const nextAnchor = anchor && [...transcript.querySelectorAll<HTMLElement>('[data-msg]')]

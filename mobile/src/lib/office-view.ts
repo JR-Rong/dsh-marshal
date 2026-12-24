@@ -104,8 +104,9 @@ export class Office {
     const actors = members.map(person => {
       const pin = el('button', { class: 'office-pin', type: 'button', hidden: true, 'aria-haspopup': 'dialog',
         'aria-label': seatLabel(person) + ' ' + person.member.name + ' ' + person.label,
+        title: person.member.name + ' · 轻点看详情，长按可拖动',
         'data-mode': person.mode, onClick: () => this.actions.employee(person.key) },
-        el('span', {}, el('b', { text: person.member.name })))
+        el('span', {}, el('b', { text: person.member.name }), el('small')))
       stage.append(pin)
       return { person, pin }
     })
@@ -136,7 +137,7 @@ export class Office {
       this.scene?.updateActivity(members)
       change(this.focus)
     }
-    const loading = el('span', { class: 'office-loading', text: '正在布置工位…' })
+    const loading = el('span', { class: 'office-loading', text: '轻点查看详情，长按拖动小人' })
     stage.append(controls, badge, loading)
     void import('./office-scene.ts').then(({ mountOfficeScene }) => {
       if (generation !== this.generation) return

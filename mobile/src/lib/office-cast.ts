@@ -1,7 +1,7 @@
-import { BufferAttribute, Color, Group, Mesh, MeshLambertMaterial, SphereGeometry, TorusGeometry, type BufferGeometry } from 'three'
+import { BufferAttribute, Color, CylinderGeometry, Group, Mesh, MeshLambertMaterial, Quaternion, SphereGeometry, TorusGeometry, type BufferGeometry } from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
-type Pose = 'work' | 'idle' | 'walk' | 'away' | 'wave' | 'wait'
+type Pose = 'work' | 'idle' | 'walk' | 'away' | 'wave' | 'wait' | 'lift' | 'sit' | 'drink' | 'talk'
 const uniforms = [
   '#344561', '#4c7cbd', '#d56f70', '#8d72ad', '#428778', '#386d91',
   '#d77940', '#3795a6', '#c37092', '#895847', '#689054', '#666eb1',
@@ -119,7 +119,8 @@ export function createWorker(style: number) {
   const coat = uniformColor(style)
   const look = style % uniforms.length
   const material = new MeshLambertMaterial({ vertexColors: true })
-  const root = new Group()
+  const root = new Group(), body = new Group()
+  root.add(body)
   const torso = new Assembly()
   torso.oval(coat, 0, 0, 0, .344, .337, .319, 0, 16)
   torso.oval(lemon, 0, -.078, -.284, .117, .086, .15)
@@ -132,7 +133,7 @@ export function createWorker(style: number) {
     torso.oval(cream, .131, .035, .29, .048, .047, .017)
   }
   const trunk = torso.mesh(material)
-  root.add(trunk)
+  body.add(trunk)
 
   const face = new Assembly(), gaze = new Assembly()
   face.oval(lemon, 0, 0, 0, .417, .373, .407, 0, 20)
@@ -157,32 +158,76 @@ export function createWorker(style: number) {
   const wing = sleeve.mesh(material), foot = shoe.mesh(material)
   const wings = [wing, wing.clone()], feet = [foot, foot.clone()]
   trunk.add(...wings)
-  root.add(...feet)
+  body.add(...feet)
 
+  const previousArm = new Quaternion()
+  let previousTime = 0, gestureStart = 0, sitting = 0
+  let previousMode: Pose = 'idle'
+  let cup: Mesh | undefined
   function pose(timeSeconds: number, mode: Pose, phase: number, steps = 0) {
-    const walking = mode === 'walk', seated = mode === 'work', asleep = mode === 'away'
+    const walking = mode === 'walk', working = mode === 'work', asleep = mode === 'away'
+    const talking = mode === 'talk', drinking = mode === 'drink', lifted = mode === 'lift'
+    if (mode !== previousMode) gestureStart = timeSeconds
+    const elapsed = timeSeconds - gestureStart, dt = timeSeconds - previousTime
+    // The first frame and reduced-motion snapshots go straight to the final pose.
+    const ease = !previousTime || dt <= 0 ? 1 : 1 - Math.exp(-dt * 17)
+    previousMode = mode
+    previousTime = timeSeconds
+    sitting += (Number(working || mode === 'sit') - sitting) * ease
     const t = timeSeconds + phase
     const stride = walking ? Math.sin(steps) : 0, lift = walking ? Math.cos(steps) : 0
     const breath = Math.sin(t * (asleep ? 1.4 : 2.7))
-    const nod = seated ? .044 * Math.sin(8 * t) : .037 * breath
-    trunk.position.set(.038 * stride, (seated ? .727 : .54) + .014 * breath + .044 * stride ** 2, seated ? .052 : 0)
-    trunk.rotation.z = .085 * stride
-    head.position.set(0, (seated ? .504 : .573) + .009 * breath, seated ? .049 : 0)
-    head.rotation.set((asleep ? .27 : seated ? .094 : -.155) + nod,
-      Math.sin(1.43 * t) * (seated || walking ? .08 : .27),
-      (mode === 'wait' ? -.2 : 0) + .043 * Math.sin(1.75 * t))
+    const swing = lifted ? Math.sin(5.6 * t) : 0
+    const nod = working ? .065 * Math.sin(8 * t) : talking ? .102 * Math.sin(6 * t) : .037 * breath
+    const sip = drinking ? Math.max(0, Math.min(1, -1.6 * Math.cos(elapsed * 2.4))) : 0
+    // Turn clear of the taps before tilting the cup.
+    body.rotation.y += (1.98 * sip - body.rotation.y) * ease
+    trunk.position.set(.038 * stride, .54 + (working ? .187 : .245) * sitting + .014 * breath + .044 * stride ** 2, .052 * sitting)
+    trunk.rotation.z = .085 * stride + .09 * swing
+    head.position.set(0, .573 - .069 * sitting + .009 * breath, .049 * sitting)
+    head.rotation.set((asleep ? .27 : working ? .104 : drinking ? .16 - .225 * sip : -.155) + nod,
+      Math.sin(1.43 * t) * (working || walking || drinking ? .08 : .27) - (working ? .14 : 0),
+      (mode === 'wait' ? -.2 : 0) + .043 * Math.sin(1.75 * t) - .11 * swing)
     const blink = Math.max(0, (Math.cos(t * 1.85) - .987) / .013)
     eyes.scale.y = asleep ? .116 : 1 - .91 * blink
 
+    if (drinking) {
+      if (!cup) {
+        cup = new Mesh(new CylinderGeometry(.109, .076, .205, 12), new MeshLambertMaterial({ color: cream }))
+        trunk.add(cup)
+      }
+      cup.position.set(.135 - .088 * sip, .176 + .254 * sip, .496 + .078 * sip)
+      cup.rotation.x = -.54 * sip
+    }
+    if (cup) cup.visible = drinking
+
     for (let i = 0; i < 2; i++) {
       const s = sides[i], arm = wings[i], leg = feet[i]
-      arm.position.set(s * .304, .154, seated ? .102 : .036)
-      if (seated) arm.rotation.set(-1.61 + .089 * s * Math.sin(17 * t), -.204 * s, 0, 'YXZ')
-      else if (i === 1 && (mode === 'wave' || mode === 'wait')) {
+      previousArm.copy(arm.quaternion)
+      arm.position.set(s * .304, .154, .036 + .081 * sitting)
+      arm.scale.y = working ? 1.26 : drinking && i === 1 ? 1.36 : 1
+      if (working) {
+        const tap = s * Math.sin(17 * t)
+        arm.rotation.set(-1.887 + .134 * tap, -.26 * s + .084 * Math.sin(5 * t), 0, 'YXZ')
+      } else if (mode === 'sit') {
+        arm.rotation.set(-.78 + .092 * breath, -.18 * s, .19 * s, 'YXZ')
+      } else if (lifted) {
+        arm.rotation.set(.19 * swing, 0, s * (.29 + .054 * breath))
+      } else if (drinking && i === 1) {
+        arm.rotation.set(-1.64 - .54 * sip, -.255 - .154 * sip, 0, 'YXZ')
+      } else if (talking) {
+        arm.rotation.set(-1.07 + s * .38 * Math.sin(t * 5), 0, s * (.48 + .24 * breath), 'ZXY')
+      } else if (i === 1 && (mode === 'wave' || mode === 'wait')) {
         arm.rotation.set(-.45, 0, mode === 'wave' ? 2.29 + .35 * Math.sin(10 * t) : 1.31 + .08 * breath, 'ZXY')
       } else arm.rotation.set(.565 * stride * s - .122, 0, s * (.148 + .041 * breath))
-      leg.position.set(s * .134, seated ? .18 : .11 * Math.max(0, s * lift), seated ? .248 : .158 * stride * s)
-      leg.rotation.set(seated ? -.54 : -.32 * stride * s, .121 * s, 0)
+      if (elapsed < .22) arm.quaternion.slerp(previousArm, 1 - ease)
+
+      const kick = lifted ? .235 * Math.sin(6.1 * t + i * 2) : 0
+      // The sofa seat projects farther than the desk chair. Bring feet over its lip.
+      leg.scale.y = 1 + (working ? .22 : .55) * sitting
+      leg.position.set(s * .134 - .065 * swing, (working ? .18 : .28) * sitting + .11 * Math.max(0, s * lift) - (lifted ? .046 : 0),
+        (working ? .248 : .52) * sitting + .158 * stride * s - .25 * kick)
+      leg.rotation.set(-.54 * sitting - .32 * stride * s + kick, .121 * s, 0)
     }
   }
 
