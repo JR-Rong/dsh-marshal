@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { categorizeSession, filterSessionsByCategory, initialWizardState, moveWizardStep, selectWizardHost,
-  validateWizardState, WELCOME_STARTERS, sessionCenterRoute, groupBackCategory, roomRetryId,
+import { MarshalApi } from '../src/lib/marshal.ts'
+import { pinTranscriptOnResize, dshTurnPrompts, categorizeSession, filterSessionsByCategory, initialWizardState, moveWizardStep, selectWizardHost,
+  validateWizardState, WELCOME_STARTERS, sessionCenterRoute, groupBackCategory, roomRetryId, createGroupRequests,
   beginCreateAttempt, finishCreateAttempt, canCloseCreateSheet, isWelcomeEmpty, isUnconfirmedEmpty,
   fillWelcomeStarter, shouldTriggerOlderHistory, preserveScrollAnchor, mergeTranscriptSnapshot,
+  groupConversationSteps, stepSummary, toolIssue,
   appendTranscriptDelta, historyPageProgress, buildEffortSheetOptions, formatThoughtSummary } from '../src/lib/chat-ui.ts'
 
 test('ticket-linked rooms take priority over both kinds; categories are exclusive', () => {
@@ -201,6 +203,44 @@ test('effort sheet returns a single ordered list filtered by model capability, w
   assert.doesNotMatch(JSON.stringify(rows), /[\u2713\u2611]/u)
 })
 
+test('adjacent thought and tools grow into one group and only tool calls count as steps', () => {
+  const thought = { role: 'reason', id: 'r' }
+  const read = { role: 'tool', id: 'read' }
+  const write = { role: 'tool', id: 'write' }
+  assert.deepEqual(groupConversationSteps([read]), [[read]])
+  assert.equal(stepSummary([thought], true), '正在思考…')
+  assert.equal(stepSummary([thought], false), '思考过程')
+  const live = [thought, read]
+  assert.deepEqual(groupConversationSteps(live), [live])
+  assert.equal(stepSummary(live, true), '执行中 · 1 步')
+  const steps = [...live, write]
+  const answer = { role: 'assistant', id: 'reply' }
+  assert.deepEqual(groupConversationSteps([...steps, answer]), [steps, answer])
+  assert.equal(stepSummary(steps, false), '执行过程 · 2 步')
+})
+
+test('execution groups stop at dialogue, system notices and turn changes even with partial history', () => {
+  const first = { role: 'tool', turnId: 'a' }
+  const thought = { role: 'reason' }
+  const next = { role: 'tool', turnId: 'b' }
+  assert.deepEqual(groupConversationSteps([first, thought, next]), [[first, thought], [next]])
+  for (const role of ['user', 'assistant', 'system']) {
+    const message = { role }
+    assert.deepEqual(groupConversationSteps([first, message, thought]), [[first], message, [thought]])
+  }
+})
+
+test('tool failures and interruptions stay visible between folded steps', () => {
+  const step = { role: 'tool', toolIssue: toolIssue({ status: 'ok' }) }
+  assert.equal(step.toolIssue, undefined)
+  assert.equal(toolIssue({ isError: true }), '失败')
+  for (const [status, label] of Object.entries({ error: '失败', failed: '失败', interrupted: '已中断', cancelled: '已取消' })) {
+    const issue = { role: 'tool', toolIssue: toolIssue({ status }) }
+    assert.equal(issue.toolIssue, label)
+    assert.deepEqual(groupConversationSteps([step, issue, step]), [[step], issue, [step]])
+  }
+})
+
 test('thought summary distinguishes streaming, elapsed and saved completion time', () => {
   assert.equal(formatThoughtSummary({ open: true, at: 1000 }, 6000), '正在深度思考…')
   assert.equal(formatThoughtSummary({ open: false, at: 1000 }, 6000), '已深度思考 ›')
@@ -208,4 +248,66 @@ test('thought summary distinguishes streaming, elapsed and saved completion time
   assert.equal(formatThoughtSummary({ open: false, at: 1000, endedAt: 1000 }), '已深度思考 ›')
   assert.equal(formatThoughtSummary({ open: false, endedAt: 1000 }), '已深度思考 ›')
   assert.equal(formatThoughtSummary({ open: false }), '已深度思考 ›')
+})
+
+for (const status of [401, 403]) for (const source of ['poll', 'send']) {
+  test(`${source} ${status}: room recovery`, async t => {
+    const room = { id: 'room' }
+    const state = { room, groupBusy: false }
+    let stopped = false
+    const requests = createGroupRequests(state, () => { stopped = true })
+    const api = new MarshalApi({ hubUrl: 'https://hub.example', token: 'mph1.test' })
+    const send = Promise.withResolvers<Response>()
+    const refresh = Promise.withResolvers<Response>()
+    const denied = new Response('{}', { status })
+    let response = send.promise
+    t.mock.method(globalThis, 'fetch', () => response)
+    const post = () => api.discussionAction({ action: 'send', roomId: room.id })
+    const accept = (result: { ok: boolean; error?: string }) => requests.accept(result, () => {})
+    const old = requests.run(async current => { const result = await post(); if (current()) accept(result) }, () => {})
+    if (source === 'poll') {
+      response = Promise.resolve(denied)
+      accept(await api.discussion(room.id))
+    } else { send.resolve(denied); await old }
+    assert.deepEqual(state, { room: null, groupBusy: false })
+    assert.ok(stopped)
+    response = refresh.promise
+    const retry = requests.run(async current => {
+      const result = await api.discussion(room.id)
+      assert.ok(current() && accept(result) && result.ok)
+      state.room = result.data
+    }, () => {})
+    send.resolve(Response.json({ room }))
+    await old
+    assert.equal(state.groupBusy, true)
+    refresh.resolve(Response.json({ room }))
+    await retry
+    assert.deepEqual(state, { room, groupBusy: false })
+    response = Promise.resolve(Response.json({ room }))
+    assert.ok((await post()).ok)
+  })
+}
+
+test('DSH remote turn restores only its own user chunks, not the previous prompt or streamed answer', () => {
+  const target = { agent: 'dsh', deviceId: 'mac', sessionId: 's' }
+  const event = (kind: string, payload: Record<string, unknown>) => ({ ...target, kind, payload })
+  const start = event('turn.started', { turnId: '2' })
+  const first = event('user.message', { itemId: 'u2', text: 'hello', chunkIndex: 0 })
+  const second = event('user.message', { itemId: 'u2', text: ' world', chunkIndex: 1 })
+  const other = event('user.message', { itemId: 'u1', text: 'another turn' })
+  const history = [event('turn.started', { turnId: '1' }), other, start,
+    first, second, event('message.completed', { text: 'reply' }), event('turn.completed', { turnId: '2' }),
+    event('turn.started', { turnId: '3' }), other]
+  assert.deepEqual(dshTurnPrompts(history, '2'), [first, second])
+  assert.deepEqual(dshTurnPrompts(history, 'missing'), [])
+  assert.deepEqual(dshTurnPrompts([start, first], '2'), [first])
+  assert.deepEqual(dshTurnPrompts([start, history[7]!, other], '2'), [])
+})
+
+test('keyboard resizing follows the last message without moving readers away from earlier history', () => {
+  assert.equal(pinTranscriptOnResize(580, 320, 1000, 420), true)
+  assert.equal(pinTranscriptOnResize(580, 320, 490, 0), true)
+  assert.equal(pinTranscriptOnResize(580, 320, 1000, 200), false)
+  assert.equal(pinTranscriptOnResize(320, 580, 1000, 420), false)
+  assert.equal(pinTranscriptOnResize(580, 580, 1000, 420), false)
 })

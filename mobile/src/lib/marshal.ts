@@ -135,6 +135,18 @@ export interface RosterEntry {
   id: string
   deviceId: string
   name: string
+  agentId?: string
+  isPrimary?: boolean
+  model?: string
+  permission?: string
+  brief?: string
+  directSessionId?: string
+  status?: string
+  managedCount?: number
+  managedRunningCount?: number
+  managedSessionIds?: string[]
+  excludedSessionIds?: string[]
+  sessionWorkspaces?: Record<string, string>
 }
 
 export interface BoardReceipt {
@@ -161,7 +173,10 @@ export function describeFailure(error: ApiFailure, code?: string): string {
     case 'unreachable': return '连不上 Hub'
     case 'server': return 'Hub 返回异常'
     case 'malformed': return 'Hub 返回了无法解析的数据'
-    case 'rejected': return 'Hub 拒绝：' + (code ?? 'invalid')
+    case 'rejected':
+      return code === 'result-too-large'
+        ? '单条历史消息超过传输上限（1 MB），请换电脑端查看完整记录'
+        : 'Hub 拒绝：' + (code ?? 'invalid')
     case 'conflict': return '状态冲突：' + (code ?? 'conflict')
   }
 }
@@ -295,8 +310,11 @@ export class MarshalApi {
       if (status === 403) {
         return {
           ok: false, error: 'unauthorized',
-          message: 'Hub 拒绝了 App 的来源（403）；请升级到 0.3.2+，或用带正确 Origin 的原生请求',
+          message: code === 'unsupported'
+            ? '节点拒绝读取该路径（受安全策略保护或未开启正文同步）'
+            : 'Hub 拒绝了 App 的来源（403）；请升级到 0.3.2+，或用带正确 Origin 的原生请求',
           status,
+          ...(code ? { code } : {}),
         }
       }
       const failure = statusFailure(status)
@@ -304,7 +322,7 @@ export class MarshalApi {
         return { ok: false, error: failure, message: describeFailure(failure, code), status, ...(code ? { code } : {}) }
       }
       if (status < 200 || status >= 300) {
-        return { ok: false, error: 'server', message: 'Hub 返回 ' + status, status }
+        return { ok: false, error: 'server', message: 'Hub 返回 ' + status, status, ...(code ? { code } : {}) }
       }
       return { ok: true, data: body as T }
     } catch (error) {
@@ -332,10 +350,17 @@ export class MarshalApi {
   }
 
   /** 读取会话可用的模型/思考强度目录（不会改会话设置）。 */
-  async controls(target: Target): Promise<ApiResult<SessionControls | null>> {
+  async controls(target: Target): Promise<ApiResult<SessionControls>> {
     const result = await this.command('controls', target, {})
-    if (!result.ok) return result
-    return { ok: true, data: parseControls(result.data?.result) }
+    if (!result.ok) {
+      if (result.code === 'unsupported') return { ...result, message: '该会话未开放模型目录，请检查主机能力和内容共享权限。' }
+      if (result.code === 'device-offline' || result.code === 'sync-required') {
+        return { ...result, message: '主机尚未连接或同步完成，请稍后重试。' }
+      }
+      return result
+    }
+    const controls = parseControls(result.data?.result)
+    return controls ? { ok: true, data: controls } : { ok: false, error: 'malformed', message: '主机未返回有效的模型目录。' }
   }
 
   /**
@@ -386,6 +411,12 @@ export class MarshalApi {
     const result = await this.request<Record<string, unknown>>('/marshal/api/command', {
       body: { op, target, args, idempotencyKey },
     })
+    // 已配对手机在旧版 Hub 上缺少这两项命令权限，和 WebView 的 Origin 无关。
+    if (!result.ok && result.status === 403 && result.code === 'forbidden' && this.token.startsWith('mph1.')
+      && (op === 'controls' || op === 'upload')) {
+      const action = op === 'controls' ? '读取模型目录' : '上传附件'
+      return { ...result, message: 'Hub 未允许手机' + action + '，请检查 Hub 版本和权限。' }
+    }
     if (!result.ok) return result
     const body = result.data ?? {}
     if (body.ok === false || body.status === 'rejected') {
@@ -422,9 +453,34 @@ export class MarshalApi {
       const id = typeof item.id === 'string' ? item.id : item.agent === 'dsh' ? undefined : item.agent
       if (typeof id !== 'string' || !id || typeof item.deviceId !== 'string' || !item.deviceId
         || typeof item.name !== 'string' || !item.name) return []
-      return [{ id, deviceId: item.deviceId, name: item.name }]
+      const sessionWorkspaces = typeof item.sessionWorkspaces === 'object' && item.sessionWorkspaces !== null && !Array.isArray(item.sessionWorkspaces)
+        ? Object.fromEntries(Object.entries(item.sessionWorkspaces as Record<string, unknown>).filter(([, v]) => typeof v === 'string')) as Record<string, string>
+        : undefined
+      return [{
+        id,
+        deviceId: item.deviceId,
+        name: item.name,
+        ...(typeof item.agentId === 'string' && item.agentId ? { agentId: item.agentId } : {}),
+        ...(item.isPrimary === true ? { isPrimary: true } : {}),
+        ...(typeof item.model === 'string' && item.model ? { model: item.model } : {}),
+        ...(typeof item.permission === 'string' && item.permission ? { permission: item.permission } : {}),
+        ...(typeof item.brief === 'string' && item.brief ? { brief: item.brief } : {}),
+        ...(typeof item.directSessionId === 'string' && item.directSessionId ? { directSessionId: item.directSessionId } : {}),
+        ...(typeof item.status === 'string' && item.status ? { status: item.status } : {}),
+        ...(typeof item.managedCount === 'number' ? { managedCount: item.managedCount } : {}),
+        ...(typeof item.managedRunningCount === 'number' ? { managedRunningCount: item.managedRunningCount } : {}),
+        ...(Array.isArray(item.managedSessionIds) ? { managedSessionIds: item.managedSessionIds.filter((s): s is string => typeof s === 'string') } : {}),
+        ...(Array.isArray(item.excludedSessionIds) ? { excludedSessionIds: item.excludedSessionIds.filter((s): s is string => typeof s === 'string') } : {}),
+        ...(sessionWorkspaces && Object.keys(sessionWorkspaces).length ? { sessionWorkspaces } : {}),
+      }]
     }) : []
     return { ok: true, data: agents }
+  }
+
+  async decideMemoryProposal(deviceId: string, proposalId: string, decision: 'approve' | 'reject'): Promise<ApiResult<{ commandId?: string }>> {
+    return this.request<{ commandId?: string }>('/marshal/api/memory', {
+      body: { deviceId, action: 'decide-proposal', proposalId, decision },
+    })
   }
 
   async board(): Promise<ApiResult<{ tasks: Ticket[]; revisions: Record<string, number>; receipts: BoardReceipt[] }>> {
@@ -523,6 +579,7 @@ export class MarshalApi {
   async history(target: Target, limit = 40, cursor?: string): Promise<ApiResult<{ items: HistoryItem[]; completeness: string; nextCursor?: string }>> {
     const result = await this.request<{ result?: unknown }>('/marshal/api/history', {
       body: { target, limit, ...(cursor ? { cursor } : {}) },
+      timeoutMs: 25_000,
     })
     if (!result.ok) return result
     const payload = (result.data as { result?: unknown })?.result as Record<string, unknown> | undefined
@@ -533,6 +590,131 @@ export class MarshalApi {
         items,
         completeness: typeof payload?.completeness === 'string' ? String(payload.completeness) : 'unconfirmed',
         ...(typeof payload?.nextCursor === 'string' ? { nextCursor: payload.nextCursor } : {}),
+      },
+    }
+  }
+
+  /** 分片读取边缘主机上的文件/图片/视频（512 KiB/片）。 */
+  async artifact(
+    target: Target,
+    path: string,
+    offset = 0,
+    maxBytes = 524_288,
+  ): Promise<ApiResult<{
+    name: string
+    mime: string
+    kind: 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary'
+    size: number
+    offset: number
+    bytes: number
+    eof: boolean
+    encoding: 'utf8' | 'base64'
+    data: string
+  }>> {
+    const result = await this.request<Record<string, unknown>>('/marshal/api/artifact', {
+      body: { target, path, offset, maxBytes },
+      timeoutMs: 25_000,
+    })
+    if (!result.ok) {
+      if (result.status === 404 && !result.code) {
+        return {
+          ...result,
+          code: 'hub-upgrade-required',
+          message: '当前云端 Hub 尚未升级到支持远程文件/媒体预览的版本（需 0.2.0-agent-groups.51+）',
+        }
+      }
+      if (result.code === 'record-unavailable') {
+        return { ...result, message: '电脑上未找到该文件（可能已移动或删除）' }
+      }
+      if (result.status === 413 || result.code === 'size-limit') {
+        return { ...result, message: '文件超过 50 MB 预览上限，请在电脑端打开查看' }
+      }
+      return result
+    }
+    const d = result.data
+    if (d?.ok !== true || typeof d.data !== 'string' || typeof d.name !== 'string' || typeof d.mime !== 'string') {
+      return { ok: false, error: 'malformed', message: '文件预览响应格式异常' }
+    }
+    const kind = (d.kind === 'text' || d.kind === 'image' || d.kind === 'video' || d.kind === 'audio' || d.kind === 'pdf')
+      ? d.kind : 'binary'
+    const encoding = d.encoding === 'utf8' ? 'utf8' : 'base64'
+    return {
+      ok: true,
+      data: {
+        name: d.name,
+        mime: d.mime,
+        kind,
+        size: typeof d.size === 'number' ? d.size : d.data.length,
+        offset: typeof d.offset === 'number' ? d.offset : offset,
+        bytes: typeof d.bytes === 'number' ? d.bytes : 0,
+        eof: d.eof === true,
+        encoding,
+        data: d.data,
+      },
+    }
+  }
+
+  /** 拉取完整远端文件/媒体并组装成文本或 Blob（支持进度回调与中断）。 */
+  async downloadArtifact(
+    target: Target,
+    path: string,
+    options: {
+      onProgress?: (loaded: number, total: number) => void
+      isAborted?: () => boolean
+    } = {},
+  ): Promise<ApiResult<{
+    name: string
+    mime: string
+    kind: 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary'
+    size: number
+    text?: string
+    blob?: Blob
+    truncated?: boolean
+  }>> {
+    const first = await this.artifact(target, path, 0, 524_288)
+    if (!first.ok) return first
+    const head = first.data
+    options.onProgress?.(head.bytes, head.size)
+    if (head.encoding === 'utf8') {
+      let text = head.data
+      let offset = head.offset + head.bytes
+      let eof = head.eof
+      // Text preview reads up to 1.5 MiB (~3 chunks) so huge log files don't freeze mobile DOM.
+      const maxTextBytes = 1_572_864
+      while (!eof && offset < maxTextBytes) {
+        if (options.isAborted?.()) return { ok: false, error: 'timeout', message: '已取消加载' }
+        const next = await this.artifact(target, path, offset, 524_288)
+        if (!next.ok) return next
+        text += next.data.data
+        offset = next.data.offset + next.data.bytes
+        eof = next.data.eof
+        options.onProgress?.(offset, head.size)
+        if (next.data.bytes <= 0) break
+      }
+      return { ok: true, data: { name: head.name, mime: head.mime, kind: head.kind, size: head.size, text, truncated: !eof } }
+    }
+
+    const parts: BlobPart[] = [decodeBase64Chunk(head.data)]
+    let offset = head.offset + head.bytes
+    let eof = head.eof
+    while (!eof) {
+      if (options.isAborted?.()) return { ok: false, error: 'timeout', message: '已取消加载' }
+      const next = await this.artifact(target, path, offset, 524_288)
+      if (!next.ok) return next
+      if (next.data.bytes <= 0) break
+      parts.push(decodeBase64Chunk(next.data.data))
+      offset = next.data.offset + next.data.bytes
+      eof = next.data.eof
+      options.onProgress?.(offset, head.size)
+    }
+    return {
+      ok: true,
+      data: {
+        name: head.name,
+        mime: head.mime,
+        kind: head.kind,
+        size: head.size,
+        blob: new Blob(parts, { type: head.mime }),
       },
     }
   }
@@ -648,23 +830,22 @@ export function decisionIsSafe(decision: CardOption): boolean {
 export function parseControls(value: unknown): SessionControls | null {
   const wrapped = (value as { controls?: unknown } | null | undefined)?.controls
   const source = (wrapped ?? value) as Record<string, unknown> | null | undefined
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return null
+  if (!source || !Array.isArray(source.models)) return null
   const models: ModelRow[] = []
-  if (Array.isArray(source.models)) {
-    for (const row of source.models) {
-      if (typeof row !== 'object' || row === null) continue
-      const item = row as Record<string, unknown>
-      if (typeof item.id !== 'string' || !item.id) continue
-      const efforts = Array.isArray(item.efforts)
-        ? item.efforts.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0)
-        : []
-      models.push({
-        id: item.id,
-        label: typeof item.label === 'string' && item.label ? item.label : item.id,
-        efforts,
-      })
-    }
+  for (const row of source.models) {
+    if (typeof row !== 'object' || row === null) continue
+    const item = row as Record<string, unknown>
+    if (typeof item.id !== 'string' || !item.id) continue
+    const efforts = Array.isArray(item.efforts)
+      ? item.efforts.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0)
+      : []
+    models.push({
+      id: item.id,
+      label: typeof item.label === 'string' && item.label ? item.label : item.id,
+      efforts,
+    })
   }
+  if (source.models.length && !models.length) return null
   const rawCurrent = (source.current ?? {}) as Record<string, unknown>
   return {
     models,
@@ -731,6 +912,15 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(index, index + step))
   }
   return btoa(binary)
+}
+
+function decodeBase64Chunk(encoded: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(encoded)
+  const out = new Uint8Array(new ArrayBuffer(binary.length))
+  for (let index = 0; index < binary.length; index += 1) {
+    out[index] = binary.charCodeAt(index)
+  }
+  return out
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {

@@ -39,8 +39,10 @@ export function decideDeepLink(input: {
 /** 电脑上的配对二维码内容：marshal://pair?code=...&hub=... */
 export function parsePairingLink(url: string): { code: string; hubUrl: string | null } | null {
   try {
+    // 华为 WebView 114 把自定义协议的 //pair 放在 pathname 中，hostname 为空。
+    // 直接核对原始配对入口，参数仍由 URL 解析和解码。
+    if (!/^marshal:\/\/pair\/?\?/i.test(url.trim())) return null
     const parsed = new URL(url)
-    if (parsed.protocol !== 'marshal:' || parsed.hostname !== 'pair') return null
     const code = parsed.searchParams.get('code')?.trim() ?? ''
     if (!code || code.length > 128) return null
     const hub = parsed.searchParams.get('hub')

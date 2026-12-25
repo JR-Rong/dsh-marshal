@@ -1,3 +1,5 @@
+import type { RosterEntry, SessionControls, Target } from './marshal.ts'
+
 export type SessionCategory = 'single' | 'group' | 'ticketRoom'
 interface SessionHints { kind: 'single' | 'group'; ticketRoom?: boolean }
 
@@ -94,6 +96,43 @@ export function preserveScrollAnchor(prevScrollHeight: number, nextScrollHeight:
 
 export function transcriptMessageKey(message: { id: string; role: string }): string {
   return `${message.role}:${message.id}`
+}
+
+export function toolIssue(payload: Record<string, unknown>): string | undefined {
+  if (payload.isError === true || payload.status === 'error' || payload.status === 'failed') return '失败'
+  if (payload.status === 'interrupted') return '已中断'
+  if (payload.status === 'cancelled') return '已取消'
+}
+
+// Only adjacent execution events can be folded. Assistant text has no reliable
+// intermediate/final marker, so keep every reply and tool problem in the timeline.
+export function groupConversationSteps<T extends { role: string; turnId?: string; toolIssue?: string }>(
+  messages: readonly T[],
+): (T | T[])[] {
+  const rows: (T | T[])[] = []
+  let steps: T[] | undefined
+  let turnId: string | undefined
+  for (const message of messages) {
+    if ((message.role !== 'reason' && message.role !== 'tool') || message.toolIssue) {
+      rows.push(message)
+      steps = undefined
+      continue
+    }
+    if (!steps || (turnId && message.turnId && turnId !== message.turnId)) {
+      steps = []
+      rows.push(steps)
+      turnId = undefined
+    }
+    turnId ??= message.turnId
+    steps.push(message)
+  }
+  return rows
+}
+
+export function stepSummary(steps: readonly { role: string }[], running: boolean): string {
+  const count = steps.filter(step => step.role === 'tool').length
+  if (!count) return running ? '正在思考…' : '思考过程'
+  return `${running ? '执行中' : '执行过程'} · ${count} 步`
 }
 
 interface TranscriptMessage {
@@ -223,6 +262,19 @@ export function historyPageProgress(cursor: string, nextCursor: string | undefin
   }
 }
 
+/** 花名册上的是智能体预设，不能代替会话当前模型或参与发送参数。 */
+export function sessionModelInfo(target: Target, roster: readonly RosterEntry[], controls: SessionControls | null,
+  modelChoice: string, effortChoice: string) {
+  const id = modelChoice || controls?.current.model || ''
+  const model = controls?.models.find(entry => entry.id === id)
+  const preset = !id && target.agent === 'dsh' && target.sessionId
+    ? roster.find(row => row.deviceId === target.deviceId && row.directSessionId === target.sessionId)?.model
+    : undefined
+  const efforts = model?.efforts ?? []
+  const effort = effortChoice || (id === controls?.current.model ? controls.current.reasoning : '')
+  return { id, label: model?.label || id, preset, efforts, effort: effort && efforts.includes(effort) ? effort : '' }
+}
+
 export const EFFORT_META: Readonly<Record<string, { label: string; description: string }>> = {
   off: { label: '关闭', description: '直接作答，不额外推理' },
   low: { label: '低', description: '轻量思考，适合简单任务' },
@@ -245,4 +297,58 @@ export function formatThoughtSummary(message: { open: boolean; at?: number; ende
   return Number.isFinite(elapsed) && elapsed > 0
     ? `已深度思考 ${Math.max(1, Math.round(elapsed / 1000))} 秒 ›`
     : '已深度思考 ›'
+}
+
+/** Authorization loss supersedes foreground work. */
+export function createGroupRequests(state: { groupBusy: boolean; room: unknown }, stopPolling: () => void) {
+  let generation = 0
+  function invalidate(): void {
+    generation++
+    state.groupBusy = false
+  }
+  return {
+    invalidate,
+    accept(result: { ok: boolean; error?: string; message?: string }, denied: (message: string) => void) {
+      if (!result.ok && result.error === 'unauthorized') {
+        state.room = null
+        invalidate()
+        stopPolling()
+        denied(result.message ?? '')
+        return false
+      }
+      return true
+    },
+    async run(work: (current: () => boolean) => Promise<void>, settled: () => void) {
+      const request = ++generation
+      const current = () => request === generation
+      state.groupBusy = true
+      try { await work(current) }
+      finally {
+        if (current()) {
+          state.groupBusy = false
+          settled()
+        }
+      }
+    },
+  }
+}
+
+// Reconcile only the user part of this turn. DSH uses different IDs for
+// streamed and stored assistant text, so merging the entire page duplicates it.
+export function dshTurnPrompts<T extends { kind: string; payload?: Record<string, unknown> }>(
+  items: readonly T[], turnId: string,
+): T[] {
+  const start = items.findIndex(item => item.kind === 'turn.started' && item.payload?.turnId === turnId)
+  if (start < 0) return []
+  const prompts: T[] = []
+  for (const item of items.slice(start + 1)) {
+    if (item.kind === 'turn.completed' || item.kind === 'turn.started') break
+    if (item.kind === 'user.message') prompts.push(item)
+  }
+  return prompts
+}
+
+/** Only follow the newest reply if the reader was already at the bottom before the keyboard opened. */
+export function pinTranscriptOnResize(previousHeight: number, height: number, contentHeight: number, top: number): boolean {
+  return height < previousHeight && previousHeight > 0 && contentHeight - previousHeight - top <= 24
 }

@@ -43,6 +43,11 @@ jobs:
         run: pnpm run typecheck:test
       - name: vitest
         run: pnpm exec vitest run
+      - name: Install FFmpeg for the plugin audio round trips
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
       - name: plugin tests
         run: node --test plugin-build/test/*.test.js
       - name: plugin package matches sources

@@ -1,4 +1,9 @@
 import './styles.css'
+import './pairing.css'
+import './conversations.css'
+import './collections.css'
+import './office.css'
+import './workbench.css'
 import { start } from './app.ts'
 
 async function boot(): Promise<void> {

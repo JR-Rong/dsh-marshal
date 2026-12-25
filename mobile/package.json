@@ -25,6 +25,7 @@
     "@capacitor/android": "8.6.2",
     "@capacitor/app": "8.1.2",
     "@capacitor/camera": "^8.2.6",
+    "@capacitor/clipboard": "8.0.2",
     "@capacitor/core": "8.6.2",
     "@capacitor/ios": "8.6.2",
     "@capacitor/keyboard": "8.0.6",
@@ -33,10 +34,12 @@
     "@capacitor/splash-screen": "8.0.2",
     "@capacitor/status-bar": "8.0.4",
     "jsqr": "^1.4.0",
-    "marshal-stream": "file:./plugins/marshal-stream"
+    "marshal-stream": "file:./plugins/marshal-stream",
+    "three": "0.160.1"
   },
   "devDependencies": {
     "@capacitor/cli": "8.6.2",
+    "@types/three": "0.160.0",
     "playwright-core": "^1.65.1",
     "qrcode": "^1.5.4",
     "qrcode-generator": "^2.0.4",

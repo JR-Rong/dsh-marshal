@@ -19,6 +19,13 @@ export interface QrScannerHandle {
 
 const STYLE_ID = 'qr-scanner-style'
 const OVERLAY_ID = 'qr-scanner'
+let cancelScan: (() => void) | undefined
+
+export function closeQrScanner(): boolean {
+  if (!cancelScan) return false
+  cancelScan()
+  return true
+}
 
 function injectStyle(): void {
   if (document.getElementById(STYLE_ID)) return
@@ -34,7 +41,7 @@ function injectStyle(): void {
     '#' + OVERLAY_ID + ' .qr-frame:after{right:-3px;bottom:-3px;border-left:0;border-top:0}',
     '#' + OVERLAY_ID + ' .qr-top{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;justify-content:space-between;padding:calc(env(safe-area-inset-top,0px) + 14px) 18px 10px;z-index:2}',
     '#' + OVERLAY_ID + ' .qr-top strong{font-size:16px}',
-    '#' + OVERLAY_ID + ' button{border:1px solid #3a4350;background:rgba(20,24,30,.72);color:#eef2f6;border-radius:12px;min-height:40px;padding:8px 14px;font:inherit}',
+    '#' + OVERLAY_ID + ' button{border:1px solid #3a4350;background:rgba(20,24,30,.72);color:#eef2f6;border-radius:12px;min-height:44px;padding:8px 14px;font:inherit}',
     '#' + OVERLAY_ID + ' .qr-hint{position:absolute;left:24px;right:24px;bottom:calc(env(safe-area-inset-bottom,0px) + 42px);text-align:center;color:#c3ccd6;font-size:13px;line-height:1.6;z-index:2}',
     '#' + OVERLAY_ID + ' .qr-error{position:relative;z-index:3;max-width:320px;background:#171c22;border:1px solid #3a4350;border-radius:16px;padding:18px;text-align:center;display:flex;flex-direction:column;gap:12px}',
     '#' + OVERLAY_ID + ' .qr-error strong{font-size:16px}',
@@ -54,7 +61,7 @@ async function requestCameraPermission(): Promise<void> {
 }
 
 export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
-  document.getElementById(OVERLAY_ID)?.remove()
+  closeQrScanner()
   injectStyle()
 
   const overlay = document.createElement('div')
@@ -77,7 +84,7 @@ export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
   top.append(title, closeButton)
   const hint = document.createElement('div')
   hint.className = 'qr-hint'
-  hint.textContent = '把电脑「跨设备」页的二维码放进框内'
+  hint.textContent = '将电脑「设备与手机」里的二维码放入框内'
   const canvas = document.createElement('canvas')
   canvas.style.display = 'none'
   overlay.append(video, mask, frame, top, hint, canvas)
@@ -101,18 +108,18 @@ export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
     settled = true
     stop()
     overlay.remove()
+    cancelScan = undefined
     if (canceled) options.onCancel?.()
   }
 
   const finish = (text: string): void => {
     if (settled) return
-    settled = true
-    stop()
-    overlay.remove()
+    close()
     options.onResult(text)
   }
 
-  closeButton.addEventListener('click', () => { canceled = true; close() })
+  cancelScan = () => { canceled = true; close() }
+  closeButton.addEventListener('click', cancelScan)
 
   const showError = (message: string): void => {
     stop()
@@ -121,12 +128,12 @@ export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
     const strong = document.createElement('strong')
     strong.textContent = '相机不可用'
     const paragraph = document.createElement('p')
-    paragraph.textContent = message + '\n可关闭后改用「手动输入」粘贴配对链接。'
+    paragraph.textContent = message + '\n可关闭后手动粘贴配对链接。'
     const retry = document.createElement('button')
     retry.type = 'button'
     retry.textContent = '重试'
     retry.addEventListener('click', () => {
-      overlay.remove()
+      close()
       openQrScanner(options)
     })
     card.append(strong, paragraph, retry)
@@ -136,6 +143,7 @@ export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
   const start = async (): Promise<void> => {
     try {
       await requestCameraPermission()
+      if (settled) return
       if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
         throw new Error('当前 WebView 不支持摄像头')
       }
@@ -150,11 +158,7 @@ export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
       }
       video.srcObject = stream
       await video.play()
-      if (settled) {
-        for (const track of stream.getTracks()) track.stop()
-        stream = null
-        return
-      }
+      if (settled) return
       const context = canvas.getContext('2d', { willReadFrequently: true })
       if (!context) throw new Error('无法创建取景画布')
       timer = setInterval(() => {
@@ -172,7 +176,7 @@ export function openQrScanner(options: QrScannerOptions): QrScannerHandle {
       }, 140)
     } catch (error) {
       const message = error instanceof Error ? error.message : '无法打开相机'
-      showError(message)
+      if (!settled) showError(message)
     }
   }
 

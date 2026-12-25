@@ -3,9 +3,7 @@
  * Bundled into dsh-marshal so fresh installs work out of the box without installing separate plugins.
  * Deduplicated via a process-wide guard and route check so co-installation is conflict-free.
  */
-import z from "@deepseek-ai/schemastery";
-import { defineTool } from "@deepseek-ai/dsh-tools";
-import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { z, defineTool, createUserMessage } from "../dsh-host-deps.js";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -302,16 +300,19 @@ function parseRunRequestBody(value) {
 	if (body === void 0 || !exactKeys(body, [
 		"teamId",
 		"memberId",
-		"firstMessage"
+		"firstMessage",
+		"purpose"
 	])) return void 0;
 	const teamId = definitionId(body.teamId);
 	const memberId = definitionId(body.memberId);
 	if (teamId === void 0 || memberId === void 0) return void 0;
 	if (body.firstMessage !== void 0 && !boundedString(body.firstMessage, 32e3)) return void 0;
+	if (body.purpose !== void 0 && body.purpose !== "direct" && body.purpose !== "ticket") return void 0;
 	const firstMessage = typeof body.firstMessage === "string" && body.firstMessage.trim() !== "" ? body.firstMessage : void 0;
 	return {
 		teamId,
 		memberId,
+		...body.purpose === void 0 ? {} : { purpose: body.purpose },
 		...firstMessage === void 0 ? {} : { firstMessage }
 	};
 }
@@ -1294,7 +1295,10 @@ function isLoopbackAddress(address) {
 }
 function carriesBrowserAuthCookie(header) {
 	if (header === void 0) return false;
-	return header.split(";").some((segment) => segment.trim().startsWith(BROWSER_AUTH_COOKIE_PREFIX));
+	return header.split(";").some((segment) => {
+		const trimmed = segment.trim();
+		return trimmed.startsWith(BROWSER_AUTH_COOKIE_PREFIX) || trimmed.startsWith("dsh-desktop-session=");
+	});
 }
 /**
 * Whether the request carries a browser same-origin signal. This is a tripwire,
@@ -1946,6 +1950,7 @@ function readRunRow(value) {
 		sessionId: row.sessionId,
 		createdAt: row.createdAt,
 		status: row.status,
+		...(kind === "member" && (row.purpose === "direct" || row.purpose === "ticket")) ? { purpose: row.purpose } : {},
 		...row.failure === void 0 ? {} : { failure: row.failure },
 		...kind === "squad" ? { kind: "squad" } : {},
 		...row.goal === void 0 ? {} : { goal: row.goal }
@@ -2021,24 +2026,28 @@ var AgentsLedger = class AgentsLedger {
 		const directory = options.dir ?? agentsHomeDirectory();
 		const now = options.now ?? Date.now;
 		const ownerPid = options.pid ?? process.pid;
+		const sharedInProcess = options.sharedInProcess === true;
 		mkdirSync(directory, { recursive: true });
 		const lockFile = join(directory, AGENTS_LEDGER_LOCK_FILE);
 		const lockToken = ownerPid + "-" + now() + "-" + Math.random().toString(16).slice(2);
-		const lockFd = acquireLock(lockFile, ownerPid, lockToken, now);
+		const lockFd = acquireLock(lockFile, ownerPid, lockToken, now, sharedInProcess);
 		try {
 			const ledger = new AgentsLedger(directory, ownerPid, now, lockToken, lockFd, readDocument(join(directory, AGENTS_LEDGER_FILE)));
 			if (!existsSync(ledger.file)) ledger.commit();
 			return ledger;
 		} catch (error) {
-			closeLock(lockFd);
-			try {
-				unlinkSync(lockFile);
-			} catch {}
+			if (lockFd !== void 0) {
+				closeLock(lockFd);
+				try {
+					unlinkSync(lockFile);
+				} catch {}
+			}
 			throw error;
 		}
 	}
 	/** The current revision the document was written at. */
 	get revision() {
+		if (this.lockFd === void 0 && existsSync(this.file)) this.document = readDocument(this.file);
 		return this.document.revision;
 	}
 	/**
@@ -2047,6 +2056,7 @@ var AgentsLedger = class AgentsLedger {
 	* @returns teams in stored order and runs newest first.
 	*/
 	snapshot() {
+		if (this.lockFd === void 0 && existsSync(this.file)) this.document = readDocument(this.file);
 		return {
 			teams: structuredClone(this.document.teams),
 			runs: structuredClone(this.document.runs)
@@ -2062,6 +2072,7 @@ var AgentsLedger = class AgentsLedger {
 	* @returns whatever the callback returns.
 	*/
 	mutate(change) {
+		if (this.lockFd === void 0 && existsSync(this.file)) this.document = readDocument(this.file);
 		const draft = structuredClone(this.document);
 		const result = change(draft);
 		draft.revision = this.document.revision + 1;
@@ -2136,7 +2147,7 @@ function closeLock(fd) {
 * Take the exclusive owner lock, reclaiming one whose pid is dead.
 * @throws AgentsError `ledger-owned` when a live process holds it.
 */
-function acquireLock(lockFile, pid, token, now) {
+function acquireLock(lockFile, pid, token, now, sharedInProcess = false) {
 	for (let attempt = 0; attempt < 2; attempt += 1) try {
 		const fd = openSync(lockFile, "wx", 384);
 		writeFileSync(fd, JSON.stringify({
@@ -2158,6 +2169,7 @@ function acquireLock(lockFile, pid, token, now) {
 		} catch {
 			throw new AgentsError("ledger-owned", "the dsh-agents ledger lock is unreadable: " + lockFile);
 		}
+		if (sharedInProcess && ownerPid === pid) return void 0;
 		if (ownerPid !== void 0 && processIsAlive(ownerPid)) throw new AgentsError("ledger-owned", "the dsh-agents ledger is already owned by process " + ownerPid);
 		try {
 			unlinkSync(lockFile);
@@ -2393,7 +2405,9 @@ var AgentsHostService = class {
 		try {
 			this.ledger = AgentsLedger.open({
 				dir: this.directory,
-				now: this.now
+				now: this.now,
+				...(options.pid === void 0 ? {} : { pid: options.pid }),
+				...(options.sharedInProcess === true ? { sharedInProcess: true } : {})
 			});
 		} catch (error) {
 			this.ledger = void 0;
@@ -2608,17 +2622,18 @@ var AgentsHostService = class {
 		} catch (error) {
 			throw new AgentsError("session-create-failed", "the host refused to create the member session: " + describe(error));
 		}
+		const fail = (code, message) => this.failRun(team, member, sessionId, code, message, request.purpose);
 		const title = team.name + " / " + member.name;
 		try {
 			await this.gateway.renameSession(sessionId, title);
 		} catch (error) {
-			throw this.failRun(team, member, sessionId, "session-rename-failed", "the session could not be renamed to \"" + title + "\": " + describe(error));
+			throw fail("session-rename-failed", "the session could not be renamed to \"" + title + "\": " + describe(error));
 		}
 		try {
 			if (member.permission !== void 0) await this.gateway.applyPermission(sessionId, member.permission);
 			if (route !== void 0) await this.gateway.selectModel(sessionId, route, member.reasoningEffort);
 		} catch (error) {
-			throw this.failRun(team, member, sessionId, "session-pin-failed", "the session refused the pinned permission or model: " + describe(error));
+			throw fail("session-pin-failed", "the session refused the pinned permission or model: " + describe(error));
 		}
 		if (request.firstMessage !== void 0) try {
 			await this.gateway.prompt({
@@ -2626,9 +2641,9 @@ var AgentsHostService = class {
 				text: request.firstMessage
 			});
 		} catch (error) {
-			throw this.failRun(team, member, sessionId, "session-prompt-failed", "the first message could not be queued: " + describe(error));
+			throw fail("session-prompt-failed", "the first message could not be queued: " + describe(error));
 		}
-		return this.recordRun(team, member, sessionId, "running");
+		return this.recordRun(team, member, sessionId, "running", undefined, request.purpose);
 	}
 	/** Release the owner lock. Idempotent. */
 	dispose() {
@@ -2751,11 +2766,11 @@ var AgentsHostService = class {
 	* Append a failed run record for a session that exists, and return the error to
 	* throw. A session this Host opened is never left without its record.
 	*/
-	failRun(team, member, sessionId, code, message) {
-		this.recordRun(team, member, sessionId, "failed", message);
+	failRun(team, member, sessionId, code, message, purpose) {
+		this.recordRun(team, member, sessionId, "failed", message, purpose);
 		return new AgentsError(code, message);
 	}
-	recordRun(team, member, sessionId, status, failure) {
+	recordRun(team, member, sessionId, status, failure, purpose) {
 		const run = {
 			id: this.idFactory(),
 			teamId: team.id,
@@ -2763,6 +2778,7 @@ var AgentsHostService = class {
 			sessionId,
 			createdAt: this.now(),
 			status,
+			...purpose === void 0 ? {} : { purpose },
 			...failure === void 0 ? {} : { failure }
 		};
 		this.requireLedger().mutate((document) => {
@@ -2999,7 +3015,10 @@ function resolveTeamMode(ctx) {
 }
 /** Read the injected typert gateway (the Host's own service call surface). */
 function resolveTypertGateway(ctx) {
-	return ctx.typertGateway;
+	try {
+		if (ctx?.typertGateway !== void 0) return ctx.typertGateway;
+	} catch {}
+	return readService(ctx, "typertGateway", false);
 }
 /**
 * Register the `team:squad` context with the host system-prompt registry.
@@ -3160,4 +3179,37 @@ function apply(ctx, config) {
 	sync();
 }
 //#endregion
-export { AGENTS_TOOL_SECTION_NAME, Config, DEFAULT_ANNOUNCE_TO_AGENT, DEFAULT_ENABLED, SQUAD_CONTEXT_NAME, SQUAD_CONTEXT_ORDER, agentsHomeDirectory, apply, inject, registerSquadPromptContext, resolveAgents, resolveCommandDispatcher, resolveLlm, resolveTeamMode, resolveToolRegistry, resolveWorkspaceRegistry };
+function createMarshalAgentsService(ctx, options = {}) {
+	const typert = resolveTypertGateway(ctx);
+	const commands = resolveCommandDispatcher(ctx);
+	const agents = resolveAgents(ctx);
+	if (!options.allowHeadless && typert === void 0 && commands === void 0 && agents === void 0) return void 0;
+	const abort = new AbortController();
+	const workspaces = () => resolveWorkspaceRegistry(ctx);
+	const gateway = createHostRunGateway({
+		...typert === void 0 ? {} : { gateway: typert },
+		...commands === void 0 ? {} : { commands },
+		...agents === void 0 ? {} : { agents },
+		signal: abort.signal
+	});
+	const service = new AgentsHostService({
+		dir: options.dir ?? agentsHomeDirectory(),
+		...(options.pid === void 0 ? {} : { pid: options.pid }),
+		gateway,
+		workspaces,
+		describer: createLlmSquadDescriber(() => resolveLlm(ctx)),
+		sharedInProcess: options.sharedInProcess !== false
+	});
+	if (service.failure !== void 0) {
+		abort.abort();
+		service.dispose();
+		return void 0;
+	}
+	const rawDispose = service.dispose.bind(service);
+	service.dispose = () => {
+		abort.abort();
+		rawDispose();
+	};
+	return service;
+}
+export { AGENTS_TOOL_SECTION_NAME, Config, DEFAULT_ANNOUNCE_TO_AGENT, DEFAULT_ENABLED, SQUAD_CONTEXT_NAME, SQUAD_CONTEXT_ORDER, agentsHomeDirectory, apply, createMarshalAgentsService, gateMemberRequestBody, gateTeamRequestBody, inject, isAgentsError, parseDescribeRequestBody, parseMemberDeleteRequestBody, parseRunRequestBody, parseSquadRunRequestBody, parseTeamDeleteRequestBody, registerSquadPromptContext, resolveAgents, resolveCommandDispatcher, resolveLlm, resolveTeamMode, resolveToolRegistry, resolveWorkspaceRegistry, statusForCode };

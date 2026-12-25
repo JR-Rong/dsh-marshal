@@ -902,13 +902,27 @@ export function registerMarshalRoutes(options: ApiOptions): { dispose(): void } 
       if (!auth?.ok) { deny(res, 401, 'unauthorized'); return }
       json(res, 200, { ok: true, entries: phone.readMemory(auth) }); return
     }
-    if (req.method !== 'POST' || parsed.kind !== 'node') { deny(res, 403, 'forbidden'); return }
+    if (req.method !== 'POST') { deny(res, 405, 'method-not-allowed'); return }
+    if (parsed.kind === 'phone') {
+      const auth = phone.authenticate(parsed.token)
+      if (!auth.ok) { deny(res, 401, 'unauthorized'); return }
+      const read = await readJsonBody(req, res, SMALL_BODY_LIMIT)
+      if (!read.ok) return
+      try {
+        const queued = phone.queueMemoryDecision(auth, asRecord(read.value) ?? {})
+        json(res, 200, { ok: true, code: 'queued', ...queued })
+      } catch (err) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : 'invalid'
+        json(res, code === 'forbidden' ? 403 : code === 'size-limit' ? 429 : 400, { ok: false, code })
+      }
+      return
+    }
     const auth = phone.authenticateNode(parsed.token)
     if (!auth.ok) { deny(res, 401, 'unauthorized'); return }
     const read = await readJsonBody(req, res, 65_536)
     if (!read.ok) return
-    phone.writeMemory(auth, asRecord(read.value) ?? {})
-    json(res, 200, { ok: true })
+    const out = phone.writeMemory(auth, asRecord(read.value) ?? {})
+    json(res, 200, { ok: true, ...(out?.decisions?.length ? { decisions: out.decisions } : {}) })
   }))
 
   register('/marshal/api/roster', guard(async (req, res) => {
@@ -986,9 +1000,12 @@ export function registerMarshalRoutes(options: ApiOptions): { dispose(): void } 
     if (parseBearer(headerValue(req, 'authorization'))?.kind === 'node') { deny(res, 401, 'unauthorized'); return }
     if (phoneFrom(req) === undefined && authorize(req, res, readAccess) === undefined) return
     const query = new URL(req.url ?? '/', 'http://localhost').searchParams
-    // 空串 `?device=` 与缺参等价。
+    // 空串 `?device=` 与缺参等价；按最近更新时间倒序返回，避免客户端分页截断最新会话。
     const device = query.get('device') || undefined
-    json(res, 200, { sessions: relay.sessions(device).map(row => publicSession(row, relay)) })
+    const sessions = [...relay.sessions(device)]
+      .sort((a, b) => (b.updatedAt - a.updatedAt) || a.sessionId.localeCompare(b.sessionId))
+      .map(row => publicSession(row, relay))
+    json(res, 200, { sessions })
   }))
 
   register('/marshal/api/discussions', guard(async (req, res) => {
@@ -1201,6 +1218,51 @@ export function registerMarshalRoutes(options: ApiOptions): { dispose(): void } 
       ? { ok: true, status: outcome.status, result: { items: result.items,
           completeness: result.completeness, ...(typeof result.nextCursor === 'string' ? { nextCursor: result.nextCursor } : {}) } }
       : publicOutcome(outcome))
+  }))
+
+  // 远端文件/图片/视频分片只读拉取：严格按节点路径安全边界与脱敏策略执行。
+  register('/marshal/api/artifact', guard(async (req, res) => {
+    if (parseBearer(headerValue(req, 'authorization'))?.kind === 'node') { deny(res, 401, 'unauthorized'); return }
+    if (req.method !== 'POST') { methodNotAllowed(res, 'POST'); return }
+    if (phoneFrom(req) === undefined && authorize(req, res, { allowToken: true, refresh: true, write: true }) === undefined) return
+    const read = await readJsonBody(req, res, SMALL_BODY_LIMIT)
+    if (!read.ok) return
+    const body = asRecord(read.value)
+    const target = body?.target
+    const filePath = body?.path
+    const offset = body?.offset
+    const maxBytes = body?.maxBytes
+    if (body === undefined
+      || Object.keys(body).some(key => key !== 'target' && key !== 'path' && key !== 'offset' && key !== 'maxBytes')
+      || !isTarget(target)
+      || typeof filePath !== 'string' || filePath.trim() === '' || filePath.length > 4096
+      || (offset !== undefined && (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 50 * 1024 * 1024))
+      || (maxBytes !== undefined && (typeof maxBytes !== 'number' || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > 524_288))) {
+      json(res, 400, { ok: false, code: 'invalid-args' }); return
+    }
+    const outcome = await relay.requestArtifact(target, filePath, offset, maxBytes)
+    if (!outcome.ok) {
+      const status = outcome.code === 'device-offline' || outcome.code === 'disposed' ? 503
+        : outcome.code === 'record-unavailable' ? 404
+          : outcome.code === 'size-limit' ? 413
+            : outcome.code === 'unsupported' ? 403
+              : outcome.code === 'invalid-args' ? 400
+                : 504
+      json(res, status, { ok: false, code: outcome.code })
+      return
+    }
+    json(res, 200, {
+      ok: true,
+      name: outcome.name,
+      mime: outcome.mime,
+      kind: outcome.kind,
+      size: outcome.size,
+      offset: outcome.offset,
+      bytes: outcome.bytes,
+      eof: outcome.eof,
+      encoding: outcome.encoding,
+      data: outcome.data,
+    })
   }))
 
   register('/marshal/api/stream', guard(async (req, res) => {

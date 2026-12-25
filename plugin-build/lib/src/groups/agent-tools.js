@@ -13,13 +13,34 @@ function render(args, value) {
     return [{ type: 'text', text }];
 }
 
-export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
+export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch, directService } = {}) {
+    const resolveDirect = async () => {
+        try { return typeof directService === 'function' ? await directService() : directService; }
+        catch { return undefined; }
+    };
     const base = () => {
         const value = typeof baseUrl === 'function' ? baseUrl() : baseUrl;
         if (typeof value !== 'string' || value === '') throw new Error('marshal: agents no-web-server');
         return value.replace(/\/+$/, '');
     };
+    const requestDirect = async (service, path, body) => {
+        if (path === '/dsh-agents/api/state') return await service.stateView();
+        if (path === '/dsh-agents/api/team') return { team: service.saveTeam(body?.team) };
+        if (path === '/dsh-agents/api/team/delete') { service.deleteTeam(body?.teamId); return { ok: true }; }
+        if (path === '/dsh-agents/api/member') return { team: service.saveMember(body?.teamId, body?.member) };
+        if (path === '/dsh-agents/api/member/delete') return { team: service.deleteMember(body?.teamId, body?.memberId) };
+        if (path === '/dsh-agents/api/run') return { run: await service.run(body) };
+        if (path === '/dsh-agents/api/squad/run') return { run: await service.runSquad(body) };
+        if (path === '/dsh-agents/api/describe') return { description: await service.describe(body) };
+        return undefined;
+    };
     const request = async (path, body, signal) => {
+        const direct = await resolveDirect();
+        if (direct && typeof direct.stateView === 'function') {
+            signal?.throwIfAborted?.();
+            const handled = await requestDirect(direct, path, body);
+            if (handled !== undefined) return handled;
+        }
         const root = base();
         const response = await fetchImpl(root + path, body === undefined ? {
             signal, headers: { origin: root, 'sec-fetch-site': 'same-origin' },
@@ -50,7 +71,21 @@ export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
         if (agent === undefined) throw new Error('agent-not-found');
         return agent;
     };
-    const chatMember = async (teamId, memberId, signal) => (await request('/dsh-agents/api/run', { teamId, memberId }, signal)).run;
+    let supportsRunPurpose = null;
+    const chatMember = async (teamId, memberId, signal, purpose) => {
+        if (purpose && supportsRunPurpose !== false) {
+            try {
+                const data = await request('/dsh-agents/api/run', { teamId, memberId, purpose }, signal);
+                supportsRunPurpose = true;
+                return data.run;
+            } catch (error) {
+                const msg = String(error?.message || '');
+                if (!msg.includes('invalid-request') && !msg.includes('HTTP 400')) throw error;
+                supportsRunPurpose = false;
+            }
+        }
+        return (await request('/dsh-agents/api/run', { teamId, memberId }, signal)).run;
+    };
     return {
         async workspace(id, signal) {
             const state = await request('/dsh-agents/api/state', undefined, signal);
@@ -58,6 +93,17 @@ export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
             return typeof workspace?.path === 'string' ? workspace.path : undefined;
         },
         chatMember,
+        async unpinWorkspace(team) {
+            if (!team?.id || !team?.name) return;
+            return request('/dsh-agents/api/team', {
+                team: {
+                    id: team.id,
+                    name: team.name,
+                    ...(team.description ? { description: team.description } : {}),
+                    ...(team.leadPreset ? { leadPreset: team.leadPreset } : {}),
+                },
+            });
+        },
         async list() {
             return collect(await request('/dsh-agents/api/state'));
         },
@@ -92,13 +138,25 @@ export function createAgentsHttpClient({ baseUrl, fetchImpl = fetch } = {}) {
             return data?.team ?? { members: [] };
         },
         async chat(memberId) {
-            const agent = await findAgent(memberId);
-            return chatMember(agent.squadId, memberId);
+            const state = await request('/dsh-agents/api/state');
+            const agent = collect(state).find(item => item.id === memberId);
+            if (agent === undefined) throw new Error('agent-not-found');
+            const existing = (state.runs || []).find(run =>
+                run
+                && run.teamId === agent.squadId
+                && run.memberId === memberId
+                && run.status !== 'failed'
+                && (!run.purpose || run.purpose === 'direct')
+                && typeof run.sessionId === 'string'
+                && run.sessionId.length > 0,
+            );
+            if (existing) return existing;
+            return chatMember(agent.squadId, memberId, undefined, 'direct');
         },
     };
 }
 
-export function agentToolDefinitions({ agents, service, tasks } = {}) {
+export function agentToolDefinitions({ agents, service, tasks, getIm } = {}) {
     const agentTool = {
         name: 'marshal_agent',
         description: '管理调度官里的智能体（不是小队）：list 列出；create 创建；update 修改；delete 删除；chat 打开/创建该智能体的常驻会话，返回 sessionId。修改会整条替换定义，清空的字段恢复默认。',
@@ -246,6 +304,40 @@ export function agentToolDefinitions({ agents, service, tasks } = {}) {
             },
         };
         tools.push(taskTool);
+    }
+    if (typeof getIm === 'function') {
+        tools.push({
+            name: 'marshal_im',
+            description: '调度官微信/飞书通道：status查绑定状态；send主动向机主微信或飞书推送文字、图片/文件（filePath）或专属音色语音条（voice:true）；call_link生成实时语音通话链接。',
+            parameters: {
+                action: { type: 'string', required: true, enum: ['status', 'send', 'call_link'] },
+                channel: { type: 'string', enum: ['auto', 'wechat', 'feishu'], description: '目标通道，默认 auto' },
+                botId: { type: 'string', description: '微信或飞书机器人 ID（可选）' },
+                agentKey: { type: 'string', description: '发送智能体Key或名字（留空取当前智能体专属机器人）' },
+                to: { type: 'string', description: '收件人或群 chatId（留空发最近活跃会话）' },
+                text: { type: 'string', description: '发送的消息正文' },
+                filePath: { type: 'string', description: '要发送的本地图片或文件绝对路径' },
+                voice: { type: 'boolean', description: '是否同时合成原生语音气泡发送' },
+                includeCallLink: { type: 'boolean', description: '是否附带一键实时语音通话链接' },
+            },
+            output: { schema: textOutput(), render },
+            async execute(args, exec) {
+                const im = getIm();
+                if (!im) throw new Error('IM 通道服务尚未就绪');
+                const callerSessionId = exec?.agent?.session?.id || exec?.session?.id || exec?.sessionId || '';
+                if (args.action === 'status') return JSON.stringify(await im.getPublicState());
+                if (args.action === 'call_link') {
+                    if (typeof im.mintCallTicketFor === 'function') {
+                        return JSON.stringify(await im.mintCallTicketFor({ agentKey: args.agentKey, callerSessionId }));
+                    }
+                    const st = await im.getPublicState();
+                    const key = st.agents?.find(a => a.isPrimary)?.agentKey || st.agents?.[0]?.agentKey || '';
+                    return JSON.stringify(im.mintCallTicket(key));
+                }
+                if (args.action === 'send') return JSON.stringify(await im.proactiveSend({ ...args, callerSessionId }));
+                throw new Error('unknown marshal_im action');
+            },
+        });
     }
     for (const tool of tools) tool.parameters = specToJsonSchema(tool.parameters);
     return tools;
