@@ -75,9 +75,47 @@
   -webkit-user-select: none;
 }
 .office-stage:not([hidden]) { display: grid; place-items: center; }
-.office-stage.no-3d { height: auto; padding: 18px 16px; }
+/* Match the visible floor, including the partially occupied last floor. */
+.office-stage[data-rows="1"] { height: auto; aspect-ratio: 1.07; }
+.office-stage[data-rows="2"] { height: auto; aspect-ratio: .9; }
+@media (min-width: 640px) and (max-height: 480px) and (orientation: landscape) {
+  /* Keep the scene and patrol button clear of the fixed tab bar. */
+  .app.office-home:has(.office-stage:not([hidden], .no-3d)) {
+    --scene-width: min(44vw, 106dvh);
+    --directory-left: calc(var(--safe-left) + var(--scene-width) + 28px);
+    max-width: none;
+    padding-left: var(--directory-left);
+  }
+  .office-home .office-stage:not([hidden], .no-3d) {
+    position: fixed;
+    inset: calc(var(--safe-top) + 8px) auto calc(var(--safe-bottom) + 8px) calc(var(--safe-left) + 14px);
+    width: var(--scene-width);
+    height: auto;
+    aspect-ratio: auto;
+  }
+  .app.office-home:has(.office-stage:not([hidden], .no-3d)) .tabbar,
+  .app.office-home:has(.office-stage:not([hidden], .no-3d))::after { left: var(--directory-left); }
+}
+.office-stage.no-3d { aspect-ratio: auto; height: auto; padding: 18px 16px; }
 .office-empty, .office-stage.no-3d, .office-loading { color: var(--secondary); font-size: .9375rem; text-align: center; }
-.office-empty { padding-top: 24px; }
+.office-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  padding: 24px 0 7dvh;
+}
+.office-empty > svg { width: 46px; height: 46px; margin-bottom: 5px; stroke-width: 1.45; }
+.office-empty h2 { font-size: 1.25rem; letter-spacing: -.02em; color: var(--text); }
+.office-empty p { line-height: 1.5; max-width: 18em; text-wrap: balance; }
+.office-empty > div { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.office-empty button { border-radius: var(--radius-pill); font-weight: 550; padding-inline: 20px; }
+@media (max-height: 480px) and (orientation: landscape) {
+  .office-empty { padding: 6px 0; gap: 4px; }
+  .office-empty > svg { display: none; }
+  .office-empty > div { margin-top: 6px; }
+}
 .office-stage canvas { width: 100%; height: 100%; display: block; position: absolute; inset: 0; cursor: grab; }
 .office-stage canvas:active { cursor: grabbing; }
 .office-controls {
@@ -137,9 +175,30 @@
   padding: 0;
   background: transparent;
   transition: none;
+  touch-action: none;
+  -webkit-touch-callout: none;
   will-change: transform;
 }
-.office-state, .office-pin > span {
+.office-pin:not(.visiting) {
+  max-width: var(--hit-size, none);
+  max-height: var(--hit-size, none);
+  min-height: min(44px, var(--hit-size, 44px));
+}
+/* The pin stays on the head when its label shifts around a neighbour. */
+.office-pin:not(.visiting)::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  pointer-events: none;
+  height: 1px;
+  background: color-mix(in srgb, var(--text) 48%, transparent);
+  box-shadow: 0 0 2px var(--surface);
+  width: max(0px, hypot(var(--pointer-x), var(--pointer-y)) - 13px);
+  transform-origin: left center;
+  transform: rotate(atan2(calc(-1 * var(--pointer-y)), calc(-1 * var(--pointer-x)))) translateX(13px);
+}
+.office-state {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -153,20 +212,30 @@
   left: 50%;
   bottom: calc(50% + 12px);
   transform: translateX(-50%);
-  border-radius: 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  text-align: center;
+  white-space: nowrap;
+  border-radius: 10px;
   color: var(--text);
   background: var(--floating);
   box-shadow: 0 1px 4px #101a3030, 0 0 0 .5px var(--rule);
-  padding: 3px 7px;
+  padding: 3px 5px;
   width: max-content;
-  max-width: min(27vw, 105px);
-  gap: 4px;
+  min-width: 4.5em;
+  /* Allow four CJK characters plus the status dot at Android's larger text scale. */
+  max-width: clamp(82px, 23vw, 108px);
   font-size: .75rem;
-  line-height: 1.3;
+  line-height: 1.15;
   letter-spacing: normal;
 }
 .office-pin b, .office-focus b { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-.office-pin > span::before, .office-state::before {
+.office-pin small {
+  font-weight: 500;
+  font-size: max(.6875rem, .86em);
+  color: color-mix(in srgb, var(--text) 33%, var(--secondary));
+}
+.office-pin b::before, .office-state::before {
   content: "";
   width: 6px;
   height: 6px;
@@ -174,12 +243,14 @@
   border-radius: 50%;
   background: var(--dot, #279863);
 }
+.office-pin b::before { display: inline-block; vertical-align: .15em; margin-right: 4px; }
 .office-state[data-mode="work"], .office-count [data-mode="work"] { color: var(--accent); }
 .office-state[data-mode="wait"], .office-count [data-mode="wait"] { color: var(--orange); }
 :is(.office-pin, .office-state)[data-mode="work"] { --dot: var(--accent); }
 :is(.office-pin, .office-state)[data-mode="away"] { --dot: var(--secondary); }
 :is(.office-pin, .office-state)[data-mode="wait"] { --dot: #ee941c; }
-.office-pin:is(:focus-visible,:active) > span { box-shadow: 0 0 0 2px var(--accent); }
+.office-pin:is(:focus-visible,:active,[data-phase="lift"]) > span { box-shadow: 0 0 0 2px var(--accent); }
+.office-pin[data-phase="lift"] { cursor: grabbing; }
 .office-pin.visiting { height: 110px; width: 92px; }
 .office-pin.visiting span { bottom: calc(50% + 50px); font-size: .9375rem; padding: 5px 12px; max-width: min(64vw,240px); }
 .office-focus:not([hidden]) {
@@ -203,24 +274,24 @@
   overflow: hidden;
   background: var(--surface);
   border-radius: var(--radius-card);
-  box-shadow: var(--panel-shadow);
 }
 .office-person, .office-ticket {
   position: relative;
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 12px;
+  padding: 14px var(--row-pad);
   background: transparent;
   border-radius: 0;
-  font-size: 1rem;
+  font-size: var(--row-font);
   text-align: left;
 }
 /* Let the model use the full second line, even when the status is long. */
 .office-person {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) auto 15px;
+  --rule-inset: calc(var(--row-pad) + 56px);
+  grid-template-columns: 44px minmax(0, 1fr) auto 9px;
   row-gap: 2px;
 }
 .office-person .office-avatar { grid-area: 1 / 1 / 3 / 2; }
@@ -228,25 +299,13 @@
 .office-desc strong { grid-area: 1 / 2; font-weight: 600; overflow-wrap: anywhere; text-wrap: balance; }
 .office-desc small { grid-area: 2 / 2 / 3 / 4; overflow-wrap: anywhere; }
 .office-person .office-state { grid-area: 1 / 3; }
-.office-rows button + button::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto 14px;
-  background: var(--rule);
-  height: 1px;
-  transform: scaleY(.5);
-}
-.office-rows .office-person + .office-person::before { left: 68px; }
 .office-ticket small { flex: none; }
-.office-rows button:active { background: var(--fill); }
-.office-rows button:focus-visible { outline-offset: -3px; }
 @media (max-width: 335px) {
-  .office-person { padding-inline: 10px; column-gap: 7px; }
-  .office-rows .office-person + .office-person::before { left: 61px; }
+  .office-person { --rule-inset: 61px; padding-inline: 10px; column-gap: 7px; }
 }
-.office-person svg { grid-area: 1 / 4 / 3 / 5; transform: rotate(-90deg); width: 15px; height: 15px; margin-left: -5px; color: var(--secondary); }
+.office-person svg { grid-area: 1 / 4 / 3 / 5; transform: rotate(-90deg); width: 15px; height: 15px; margin-left: -5px; color: var(--accessory); stroke-width: 2.5; }
 .office-ticket span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.office-desc small, .office-ticket small { display: block; color: var(--secondary); font-size: .8125rem; line-height: 1.4; }
+.office-desc small, .office-ticket small { display: block; color: var(--secondary); font-size: var(--row-detail); line-height: 1.4; }
 .office-avatar {
   background-size: cover;
   background-color: color-mix(in srgb, var(--uniform, var(--secondary)) 9%, var(--surface-2));
@@ -279,10 +338,33 @@
 .office-sheet-inner textarea::placeholder { color: var(--secondary); opacity: 1; }
 .office-actions > button { flex: 1; padding-inline: 8px; min-height: 48px; background: var(--accent-soft); color: var(--accent); font-weight: 600; border-radius: var(--radius-pill); }
 .office-actions .office-dispatch { background: var(--action); color: var(--on-accent); flex: 1.5; transition-property: transform, opacity; }
+@media (max-height: 560px) {
+  .office-sheet:has(.office-sheet-inner) { max-height: 96dvh; }
+  .office-sheet-inner { padding-bottom: 8px; }
+  .office-sheet-inner::before { margin: 6px auto 8px; }
+  .office-sheet-inner .office-avatar { width: 42px; }
+  .office-sheet-inner p:first-of-type, .office-target { margin-top: 6px; }
+  .office-sheet-inner textarea { height: 70px; margin-block: 8px; }
+  .office-actions { position: sticky; bottom: 0; padding-block: 4px; background: var(--surface); }
+}
 .office-dispatch:disabled { background: var(--fill); color: var(--secondary); opacity: 1; }
-.office-options button { display: flex; align-items: center; gap: 12px; width: 100%; background: transparent; color: inherit; padding-inline: 8px; }
+.office-options { padding-inline: 0; }
+.office-options button {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 54px;
+  font-size: var(--row-font);
+  font-weight: 500;
+  background: transparent;
+  color: inherit;
+  border-radius: 0;
+  padding-inline: 22px;
+  --rule-inset: 58px;
+}
 .office-options button svg { color: var(--accent); }
-.office-options .office-close { justify-content: center; border-top: 1px solid var(--rule); color: var(--accent); border-radius: 0; }
+.office-options .office-close { --rule-inset: 0px; justify-content: center; color: var(--accent); }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .office-focus, .office-camera::before, .office-controls > button::before { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .office-home .office-focus, .office-pin span { background: var(--surface); }

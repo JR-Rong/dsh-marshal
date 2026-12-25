@@ -208,7 +208,9 @@ function applyNode(ctx: MarshalContext, config: MarshalConfig): void {
 
   if (config.agents.includes('dsh')) {
     let dshRelay: QuestionRelay | undefined
-    const dshAdapter = createDshAdapter(createDshSurface(ctx.sessionController!), {
+    const dshAdapter = createDshAdapter(createDshSurface(ctx.sessionController!, {
+      getModelController: () => lookupService(ctx, 'modelController'),
+    }), {
       deviceId: config.deviceId!,
       nodeEpoch,
       answers: {

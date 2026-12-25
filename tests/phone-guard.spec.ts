@@ -62,6 +62,51 @@ describe('phone guard', () => {
     expect(allowed.statusCode).not.toBe(401)
   })
 
+  it('relays paired phone model catalogs and bounded attachments without granting configuration or acquisition', async () => {
+    const devices = freshStore()
+    const phone = createPhoneHub({ store: devices })
+    const client = phone.redeem(phone.issuePairing('account-a', ORIGIN).code, 'Phone', 'test-install')
+    const registry = new DeviceRegistry()
+    const relay = new HubRelay({ registry, now: Date.now, hubEpoch: 'hub-test' })
+    const binding = { connectionId: 'conn-1', nodeEpoch: 'epoch-1' }
+    const session = { deviceId: 'mac', agent: 'dsh', sessionId: 's1' }
+    const controls = { models: [{ id: 'provider/model', label: 'Model', efforts: ['low'] }], current: { model: 'provider/model' } }
+    const upload = {
+      id: '12345678-1234-4123-8123-123456789012', name: 'test.txt', mime: 'text/plain',
+      size: 1, offset: 0, data: 'YQ==', sha256: 'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb',
+    }
+    const receipt = { attachmentId: upload.id, bytes: 1, complete: true }
+    const sent: unknown[] = []
+    registry.attach({ id: 'mac', name: 'Mac', agents: ['dsh'] }, { send(text) {
+      const { op, commandId, args, target } = JSON.parse(text)
+      sent.push({ op, args, target })
+      relay.settle({
+        v: 2, type: 'ack', commandId, ...binding, status: 'accepted',
+        result: { ...(op === 'controls' ? { controls } : receipt), private: 'not for export' },
+      }, { deviceId: 'mac', ...binding })
+    } }, Date.now(), binding)
+    const channel = createMemoryWeb()
+    routes = registerMarshalRoutes({
+      webServer: channel.webServer, registry, relay, requireToken: TOKEN, publicOrigin: ORIGIN, phone,
+    })
+    const command = (op: string, args: unknown, target = session) => channel.request('/marshal/api/command', {
+      method: 'POST', headers: { authorization: 'Bearer ' + client.credential, 'content-type': 'application/json' },
+      body: JSON.stringify({ op, target, args, idempotencyKey: op }),
+    })
+    expect((await command('controls', {})).json()).toEqual({ ok: true, status: 'accepted', result: { controls } })
+    expect((await command('upload', upload)).json()).toEqual({ ok: true, status: 'accepted', result: receipt })
+    expect((await command('controls', { model: 'other' })).statusCode).toBe(400)
+    expect((await command('controls', {}, { ...session, sessionId: 's'.repeat(257) })).statusCode).toBe(400)
+    expect((await command('upload', { ...upload, size: 10 * 1024 * 1024 + 1 })).statusCode).toBe(400)
+    expect((await command('acquire', {})).statusCode).toBe(403)
+    expect((await command('configure', { expectedRevision: '1', field: 'model', value: 'other' })).statusCode).toBe(403)
+    phone.revoke(client.record.id)
+    expect((await command('controls', {})).statusCode).toBe(401)
+    expect((await command('upload', upload)).statusCode).toBe(401)
+    expect(sent).toEqual([{ op: 'controls', args: {}, target: session }, { op: 'upload', args: upload, target: session }])
+    relay.dispose()
+  })
+
   it('drops phone memory on withdrawal, a changed grant, a disconnect, or a stale projection', async () => {
     const devices = freshStore()
     const node = devices.add('mac', 'Mac')

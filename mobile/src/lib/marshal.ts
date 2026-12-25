@@ -350,10 +350,17 @@ export class MarshalApi {
   }
 
   /** 读取会话可用的模型/思考强度目录（不会改会话设置）。 */
-  async controls(target: Target): Promise<ApiResult<SessionControls | null>> {
+  async controls(target: Target): Promise<ApiResult<SessionControls>> {
     const result = await this.command('controls', target, {})
-    if (!result.ok) return result
-    return { ok: true, data: parseControls(result.data?.result) }
+    if (!result.ok) {
+      if (result.code === 'unsupported') return { ...result, message: '该会话未开放模型目录，请检查主机能力和内容共享权限。' }
+      if (result.code === 'device-offline' || result.code === 'sync-required') {
+        return { ...result, message: '主机尚未连接或同步完成，请稍后重试。' }
+      }
+      return result
+    }
+    const controls = parseControls(result.data?.result)
+    return controls ? { ok: true, data: controls } : { ok: false, error: 'malformed', message: '主机未返回有效的模型目录。' }
   }
 
   /**
@@ -404,6 +411,12 @@ export class MarshalApi {
     const result = await this.request<Record<string, unknown>>('/marshal/api/command', {
       body: { op, target, args, idempotencyKey },
     })
+    // 已配对手机在旧版 Hub 上缺少这两项命令权限，和 WebView 的 Origin 无关。
+    if (!result.ok && result.status === 403 && result.code === 'forbidden' && this.token.startsWith('mph1.')
+      && (op === 'controls' || op === 'upload')) {
+      const action = op === 'controls' ? '读取模型目录' : '上传附件'
+      return { ...result, message: 'Hub 未允许手机' + action + '，请检查 Hub 版本和权限。' }
+    }
     if (!result.ok) return result
     const body = result.data ?? {}
     if (body.ok === false || body.status === 'rejected') {
@@ -817,23 +830,22 @@ export function decisionIsSafe(decision: CardOption): boolean {
 export function parseControls(value: unknown): SessionControls | null {
   const wrapped = (value as { controls?: unknown } | null | undefined)?.controls
   const source = (wrapped ?? value) as Record<string, unknown> | null | undefined
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return null
+  if (!source || !Array.isArray(source.models)) return null
   const models: ModelRow[] = []
-  if (Array.isArray(source.models)) {
-    for (const row of source.models) {
-      if (typeof row !== 'object' || row === null) continue
-      const item = row as Record<string, unknown>
-      if (typeof item.id !== 'string' || !item.id) continue
-      const efforts = Array.isArray(item.efforts)
-        ? item.efforts.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0)
-        : []
-      models.push({
-        id: item.id,
-        label: typeof item.label === 'string' && item.label ? item.label : item.id,
-        efforts,
-      })
-    }
+  for (const row of source.models) {
+    if (typeof row !== 'object' || row === null) continue
+    const item = row as Record<string, unknown>
+    if (typeof item.id !== 'string' || !item.id) continue
+    const efforts = Array.isArray(item.efforts)
+      ? item.efforts.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0)
+      : []
+    models.push({
+      id: item.id,
+      label: typeof item.label === 'string' && item.label ? item.label : item.id,
+      efforts,
+    })
   }
+  if (source.models.length && !models.length) return null
   const rawCurrent = (source.current ?? {}) as Record<string, unknown>
   return {
     models,

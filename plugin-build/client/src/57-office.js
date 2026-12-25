@@ -74,7 +74,8 @@
       const floors = Math.ceil(team.length / 12);
       const current = Math.max(0, Math.min(floors - 1, floor));
       const members = team.slice(current * 12, current * 12 + 12);
-      const signature = JSON.stringify(members.map(row => [row.key, row.mode, row.seat]));
+      const signature = JSON.stringify(members.map(row => [row.key, row.seat]));
+      const activeMembers = React.useRef(members);
       const active = team.find(row => row.key === selected);
       const visiting = members[focus];
       const working = team.filter(p => p.mode === 'work').length;
@@ -89,10 +90,13 @@
         }
       }, [selected]);
       React.useEffect(() => {
+        activeMembers.current = members;
+        scene.current?.updateActivity(members);
+      }, [signature, members.map(row => row.mode).join(',')]);
+      React.useEffect(() => {
         if (!stage.current || !members.length) return;
         const root = stage.current;
         const pins = [...root.querySelectorAll('.office-pin')];
-        const actors = members.map((person, i) => ({ person, pin: pins[i] }));
         // The host can switch appearance independently of the OS while this tab stays mounted.
         let dark, columns;
         let visitingIndex = -1;
@@ -108,6 +112,7 @@
           const looks = {};
           try {
             setFailed(false);
+            const actors = activeMembers.current.map((person, i) => ({ person, pin: pins[i] }));
             scene.current = mvOfficeEngine().mountOfficeScene(root, actors, dark, (i, url) => {
               looks[members[i].key] = url;
             }, changeFocus, () => setFailed(true), columns);
@@ -162,15 +167,21 @@
         style: faces[p.key] ? { backgroundImage: 'url(' + faces[p.key] + ')' } : {} }, !faces[p.key] && p.name?.slice(0, 1));
       const state = p => h('span', { className: 'mv-office-state', 'data-mode': p.mode }, p.label);
       const seat = p => '工位 ' + String(p.seat).padStart(2, '0');
-      if (!team.length) return data.loading ? null : h('p', { className: 'mv-muted' }, '暂无可用智能体');
+      if (!team.length) return data.loading || data.error ? null : h(EmptyState, {
+        title: h('span', { style: { fontSize: 17 } }, '团队里还没有智能体'),
+        hint: '点击上方「新建智能体」添加第一位成员。',
+        action: refresh && h('span', { className: 'mv-line', style: { color: 'var(--dsw-alias-marshal-accent)' } },
+          h(MvIcon, { name: 'refresh' }), '刷新团队'),
+        onAction: refresh,
+      });
       return h('div', { className: 'mv-office' },
         h('div', { className: 'mv-office-grid' },
           h('div', { className: 'office-stage', ref: stage, 'aria-label': '三维办公室' },
             failed && h('p', { role: 'status' }, '三维场景暂不可用，请从团队名单打开会话。'),
             ...members.map(p => h('button', { key: p.key, type: 'button', className: 'office-pin', hidden: true,
               'aria-label': seat(p) + ' ' + p.name + ' ' + p.label, 'aria-pressed': selected === p.key,
-              title: p.name, 'data-mode': p.mode, onClick: () => choose(p.key) },
-              h('span', null, p.name))),
+              title: p.name + ' · 单击看详情，按住可拖动', 'data-mode': p.mode, onClick: () => choose(p.key) },
+              h('span', null, h('b', null, p.name), h('small')))),
             !failed && h('div', { className: 'office-controls', role: 'group', 'aria-label': '办公室视角' },
               floors > 1 && h('button', { type: 'button', 'aria-label': '切换楼层', onClick: () => setFloor((current + 1) % floors) }, (current + 1) + ' / ' + floors + ' 层'),
               h('button', { type: 'button', className: 'office-overview', 'aria-pressed': focus < 0, onClick: () => scene.current?.overview() }, '全景'),

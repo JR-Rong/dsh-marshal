@@ -3847,7 +3847,9 @@ export function mountGroups(ctx, config, options = {}) {
         }
         return result;
     };
-    const surface = createDshSurface(ctx.sessionController);
+    const surface = createDshSurface(ctx.sessionController, {
+        getModelController: () => ctx.get?.('modelController'),
+    });
     let defaultModel;
     ctx.inject(['agentDefaultModel'], (scoped) => {
         scoped.effect(() => {

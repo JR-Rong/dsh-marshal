@@ -5,6 +5,7 @@ import { pinTranscriptOnResize, dshTurnPrompts, categorizeSession, filterSession
   validateWizardState, WELCOME_STARTERS, sessionCenterRoute, groupBackCategory, roomRetryId, createGroupRequests,
   beginCreateAttempt, finishCreateAttempt, canCloseCreateSheet, isWelcomeEmpty, isUnconfirmedEmpty,
   fillWelcomeStarter, shouldTriggerOlderHistory, preserveScrollAnchor, mergeTranscriptSnapshot,
+  groupConversationSteps, stepSummary, toolIssue,
   appendTranscriptDelta, historyPageProgress, buildEffortSheetOptions, formatThoughtSummary } from '../src/lib/chat-ui.ts'
 
 test('ticket-linked rooms take priority over both kinds; categories are exclusive', () => {
@@ -200,6 +201,44 @@ test('effort sheet returns a single ordered list filtered by model capability, w
   assert.deepEqual(buildEffortSheetOptions(['medium'], 'off').map(({ id, badge }) => [id, badge]), [['medium', '']])
   assert.deepEqual(buildEffortSheetOptions([], 'off'), [])
   assert.doesNotMatch(JSON.stringify(rows), /[\u2713\u2611]/u)
+})
+
+test('adjacent thought and tools grow into one group and only tool calls count as steps', () => {
+  const thought = { role: 'reason', id: 'r' }
+  const read = { role: 'tool', id: 'read' }
+  const write = { role: 'tool', id: 'write' }
+  assert.deepEqual(groupConversationSteps([read]), [[read]])
+  assert.equal(stepSummary([thought], true), '正在思考…')
+  assert.equal(stepSummary([thought], false), '思考过程')
+  const live = [thought, read]
+  assert.deepEqual(groupConversationSteps(live), [live])
+  assert.equal(stepSummary(live, true), '执行中 · 1 步')
+  const steps = [...live, write]
+  const answer = { role: 'assistant', id: 'reply' }
+  assert.deepEqual(groupConversationSteps([...steps, answer]), [steps, answer])
+  assert.equal(stepSummary(steps, false), '执行过程 · 2 步')
+})
+
+test('execution groups stop at dialogue, system notices and turn changes even with partial history', () => {
+  const first = { role: 'tool', turnId: 'a' }
+  const thought = { role: 'reason' }
+  const next = { role: 'tool', turnId: 'b' }
+  assert.deepEqual(groupConversationSteps([first, thought, next]), [[first, thought], [next]])
+  for (const role of ['user', 'assistant', 'system']) {
+    const message = { role }
+    assert.deepEqual(groupConversationSteps([first, message, thought]), [[first], message, [thought]])
+  }
+})
+
+test('tool failures and interruptions stay visible between folded steps', () => {
+  const step = { role: 'tool', toolIssue: toolIssue({ status: 'ok' }) }
+  assert.equal(step.toolIssue, undefined)
+  assert.equal(toolIssue({ isError: true }), '失败')
+  for (const [status, label] of Object.entries({ error: '失败', failed: '失败', interrupted: '已中断', cancelled: '已取消' })) {
+    const issue = { role: 'tool', toolIssue: toolIssue({ status }) }
+    assert.equal(issue.toolIssue, label)
+    assert.deepEqual(groupConversationSteps([step, issue, step]), [[step], issue, [step]])
+  }
 })
 
 test('thought summary distinguishes streaming, elapsed and saved completion time', () => {

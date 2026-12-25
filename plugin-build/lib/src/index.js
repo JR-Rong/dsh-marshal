@@ -210,7 +210,9 @@ function applyNode(ctx, config) {
     let stopRelay;
     if (config.agents.includes('dsh')) {
         let dshRelay;
-        const dshSurface = createDshSurface(ctx.sessionController);
+        const dshSurface = createDshSurface(ctx.sessionController, {
+            getModelController: () => lookupService(ctx, 'modelController'),
+        });
         const dshAdapter = createDshAdapter(dshSurface, {
             deviceId: config.deviceId,
             nodeEpoch,

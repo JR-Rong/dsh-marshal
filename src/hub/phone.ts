@@ -148,7 +148,7 @@ export function phoneAnswerAllowed(args: unknown, card: PendingDecisionCard | un
 }
 
 export function controllerCommandAllowed(op: string, args: unknown, card?: PendingDecisionCard): boolean {
-  const allowed = new Set(['prompt', 'answer', 'interrupt', 'create', 'fork', 'observe', 'cancel'])
+  const allowed = new Set(['prompt', 'answer', 'interrupt', 'create', 'fork', 'observe', 'cancel', 'controls', 'upload'])
   if (!allowed.has(op)) return false
   if (op !== 'answer') return true
   return phoneAnswerAllowed(args, card)

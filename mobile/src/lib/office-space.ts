@@ -231,7 +231,46 @@ function amenities(b: Furniture, dark: boolean, sideOffset: number) {
   b.cylinder(cream, [sideOffset + 5.64, 1.68, -3.37], .22, .07)
   for (const side of [-1, 1]) {
     b.shade(side * (sideOffset + 5.14), .008, -3.32, 1.55, .95, .44)
-    plant(b, side * (sideOffset + 5.82), -1.72, 0, side === 1 ? 1.14 : .92)
+    plant(b, side * (sideOffset + 5.99), -2.115, 0, side === 1 ? 1.14 : .92)
+  }
+}
+
+function waterCooler(b: Furniture, x: number, dark: boolean) {
+  const z = -3.32
+  const enamel = dark ? 0xb5c7d5 : porcelain
+  b.shade(x, .009, z, .82, .66, .46)
+  b.box(0x4a6074, [x, .105, z], [.78, .21, .66], .056)
+  b.box(enamel, [x, .74, z], [.86, 1.25, .72], .09)
+  b.box(0x355066, [x, .852, z + .35], [.649, .593, .052], .024)
+  b.box(0x7193a5, [x, .585, z + .407], [.66, .066, .19], .023)
+  for (const s of [-1, 1]) {
+    b.box(s < 0 ? 0xe78263 : 0x4ba9f9, [x + s * .15, 1.09, z + .4], [.17, .113, .16], .024)
+    b.cylinder(enamel, [x + s * .15, .996, z + .446], .039, .094)
+  }
+  // 水桶的肩部、加强筋与高光都烘焙进家具网格，不需要透明材质。
+  b.cylinder(0x4a799a, [x, 1.391, z], .24, .105)
+  b.cylinder(0x4ea7de, [x, 1.55, z], .337, .217, .16)
+  b.cylinder(0x70c1eb, [x, 1.89, z], .337, .47)
+  for (const y of [1.68, 1.99, 2.12]) b.cylinder(0x4999cd, [x, y, z], .356, .044)
+  b.cylinder(0xa4e1fa, [x, 2.165, z], .287, .071, .336)
+  b.oval(0xbfeaff, [x - .125, 1.9, z + .317], [.034, .188, .026])
+}
+
+// 坐垫正面朝 +Z，给中间的角色留出座位和落脚处。
+function sofa(b: Furniture, x: number, z: number, dark: boolean) {
+  const fabric = dark ? 0x447b80 : 0x63a19b
+  const seat = dark ? 0x63959a : 0x90c5b9
+  b.box(dark ? 0x726461 : 0xe9c99f, [x, .012, z + .18], [2.74, .023, 1.96], .01)
+  b.shade(x, .028, z, 1.68, .9, .42)
+  b.box(fabric, [x, .259, z - .12], [2.33, .263, 1.03], .102)
+  b.box(fabric, [x, .698, z - .548], [2.31, .931, .32], .126, [-.093, 0, 0])
+  for (const s of [-1, 1]) {
+    const side = x + s * 1.044
+    for (const dz of [-.495, .249]) b.cylinder(0x8f684b, [side, .11, z + dz], .087, .17, .067)
+    b.box(fabric, [side, .545, z - .091], [.287, .46, 1.09], .108)
+    b.box(seat, [x + s * .441, .412, z - .038], [.873, .18, .791], .075)
+    b.box(seat, [x + s * .444, .805, z - .375], [.875, .688, .253], .095, [-.16, 0, 0])
+    b.box(s < 0 ? 0xf7ca84 : 0xf09e85, [x + s * .704, .732, z - .037], [.424, .45, .28], .112, [-.33, 0, -.28 * s])
   }
 }
 
@@ -252,7 +291,9 @@ function meeting(b: Furniture, z: number, dark: boolean, sideOffset: number) {
   for (const side of [-1, 1]) {
     b.box(0xfff8ed, [side * .6, .904, z - side * .14], [.4, .025, .55], 0, [0, side * .34, 0])
   }
-  for (const side of [-1, 1]) plant(b, side * (sideOffset + 5.72), z + .73, 0, side === 1 ? .94 : 1.15)
+  // Keep the walk around the sofa clear on the left.
+  plant(b, -sideOffset - 6.18, z - .45, 0, .72)
+  plant(b, sideOffset + 5.72, z + .73, 0, .94)
 }
 
 export function createOfficeSpace(rows: number, dark: boolean, width = 13): THREE.Group {
@@ -263,6 +304,8 @@ export function createOfficeSpace(rows: number, dark: boolean, width = 13): THRE
   const b = new Furniture()
   b.box(dark ? 0x354358 : 0xdbc9b5, [0, -.19, length / 2 - 4], [width, .37, length], .09)
   amenities(b, dark, sideOffset)
+  waterCooler(b, width / 2 - 3.15, dark)
+  sofa(b, 2.95 - width / 2, last + 3.65, dark)
   meeting(b, last + 3.75, dark, sideOffset)
   b.finish(room)
   // A baked contact shadow under the plinth avoids a floating cutout on wide screens.

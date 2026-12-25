@@ -71,17 +71,30 @@ export function createDshSurface(controller, options = {}) {
         return { items, completeness };
     };
     const controls = async (sessionId, signal) => {
-        if (!controller.modelCatalog || !controller.selectModel)
+        signal.throwIfAborted();
+        if (!controller.selectModel)
             throw new PreCallRejection('unsupported');
-        const [catalog, sessions] = await Promise.all([controller.modelCatalog(), list(signal)]);
-        const selection = sessions.items.find(row => row.sessionId === sessionId)?.projections?.values?.modelSelection?.next;
-        return {
-            models: (catalog.groups ?? []).flatMap((group) => (group.models ?? []).map((model) => ({
-                id: group.id + '/' + model.id, label: group.name + ' · ' + (model.name || model.id),
-                efforts: (model.reasoning?.efforts ?? []).map((effort) => effort.id),
-            }))).slice(0, 100),
-            ...(selection ? { current: { model: selection.provider + '/' + selection.model, ...(selection.reasoningEffort ? { reasoning: selection.reasoningEffort } : {}) } } : {}),
-        };
+        const directory = controller.modelCatalog ? undefined : options.getModelController?.();
+        const read = controller.modelCatalog?.() ?? directory?.catalog?.();
+        if (!read)
+            throw new PreCallRejection('unsupported');
+        const [catalog, sessions] = await Promise.all([read, list(signal)]);
+        signal.throwIfAborted();
+        const row = sessions.items.find(item => item.sessionId === sessionId);
+        if (!row && sessions.completeness === 'complete')
+            throw new PreCallRejection('session-unknown');
+        const selection = row?.projections?.values?.modelSelection?.next ?? (row && catalog.default);
+        const current = selection && { model: selection.provider + '/' + selection.model,
+            ...(selection.reasoningEffort ? { reasoning: selection.reasoningEffort } : {}) };
+        const models = (catalog.groups ?? []).flatMap((group) => (group.models ?? []).map((model) => ({
+            id: group.id + '/' + model.id, label: group.name + ' · ' + (model.name || model.id),
+            efforts: (model.reasoning?.efforts ?? []).map((effort) => effort.id),
+        })));
+        // 线协议只容纳 100 项，当前模型可能排在长目录末尾。
+        const selected = models.findIndex(model => model.id === current?.model);
+        if (selected >= 100)
+            models[99] = models[selected];
+        return { models: models.slice(0, 100), ...(current ? { current } : {}) };
     };
     const prompt = async ({ sessionId, text, requestId, ...extras }) => {
         const abort = new AbortController();

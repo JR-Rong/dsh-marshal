@@ -477,8 +477,9 @@
         return () => { clearTimeout(id); controller.abort(); };
       }, [sessionId, pendingDrawer, runtime, navigation]);
       if (!agent) return null;
-      return h('div', { className: 'mv-scope mv-actions mv-composer-dock', 'aria-label': '智能体会话快捷操作' },
-        h(MvIcon, { name: 'agent' }), h('strong', { className: 'mv-truncate' }, agent.name),
+      return h('div', { className: 'mv-scope mv-actions mv-composer-dock mv-direct-dock', role: 'group', 'aria-label': '智能体会话快捷操作' },
+        h('span', { className: 'mv-dock-owner', title: agent.name },
+          h(MvIcon, { name: 'agent' }), h('strong', { className: 'mv-truncate' }, agent.name)),
         h(MvButton, { icon: 'room', 'aria-label': '任务清单 · ' + pending + ' 待处理',
           onClick: async () => {
             if (owner) { runtime.drawer.set(sessionId); return; }
@@ -487,9 +488,10 @@
           } },
           '任务清单', h('span', { className: 'mv-model' }, pending)),
         mvGuidanceButton(runtime, agent, selection, true),
-        voice && h(MvButton, { icon: 'phone', iconOnly: true, label: calling ? '查看语音通话' : '语音通话',
-          onClick: () => mvStartVoice(voice, call, agent, selection.ticket) }),
-        h('span', { className: 'mv-muted' }, 'SenseVoice 听写仍在输入框'),
+        voice && h('span', { className: 'mv-dock-call' },
+          h(MvButton, { icon: 'phone', iconOnly: true, label: calling ? '查看语音通话' : '语音通话',
+            onClick: () => mvStartVoice(voice, call, agent, selection.ticket) }),
+          h('span', { className: 'mv-dock-tip', role: 'tooltip' }, 'SenseVoice 听写仍在输入框')),
         drawerError && drawerError.sessionId === sessionId && h('span', { className: 'mv-danger', role: 'status' }, drawerError.message));
     }
 

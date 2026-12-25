@@ -1,3 +1,5 @@
+import type { RosterEntry, SessionControls, Target } from './marshal.ts'
+
 export type SessionCategory = 'single' | 'group' | 'ticketRoom'
 interface SessionHints { kind: 'single' | 'group'; ticketRoom?: boolean }
 
@@ -94,6 +96,43 @@ export function preserveScrollAnchor(prevScrollHeight: number, nextScrollHeight:
 
 export function transcriptMessageKey(message: { id: string; role: string }): string {
   return `${message.role}:${message.id}`
+}
+
+export function toolIssue(payload: Record<string, unknown>): string | undefined {
+  if (payload.isError === true || payload.status === 'error' || payload.status === 'failed') return '失败'
+  if (payload.status === 'interrupted') return '已中断'
+  if (payload.status === 'cancelled') return '已取消'
+}
+
+// Only adjacent execution events can be folded. Assistant text has no reliable
+// intermediate/final marker, so keep every reply and tool problem in the timeline.
+export function groupConversationSteps<T extends { role: string; turnId?: string; toolIssue?: string }>(
+  messages: readonly T[],
+): (T | T[])[] {
+  const rows: (T | T[])[] = []
+  let steps: T[] | undefined
+  let turnId: string | undefined
+  for (const message of messages) {
+    if ((message.role !== 'reason' && message.role !== 'tool') || message.toolIssue) {
+      rows.push(message)
+      steps = undefined
+      continue
+    }
+    if (!steps || (turnId && message.turnId && turnId !== message.turnId)) {
+      steps = []
+      rows.push(steps)
+      turnId = undefined
+    }
+    turnId ??= message.turnId
+    steps.push(message)
+  }
+  return rows
+}
+
+export function stepSummary(steps: readonly { role: string }[], running: boolean): string {
+  const count = steps.filter(step => step.role === 'tool').length
+  if (!count) return running ? '正在思考…' : '思考过程'
+  return `${running ? '执行中' : '执行过程'} · ${count} 步`
 }
 
 interface TranscriptMessage {
@@ -221,6 +260,19 @@ export function historyPageProgress(cursor: string, nextCursor: string | undefin
     reachedStart: !nextCursor && completeness === 'complete',
     notice: stalled ? '历史分页未推进，已暂停加载' : !nextCursor && completeness !== 'complete' ? '暂时无法确认更早的历史' : '',
   }
+}
+
+/** 花名册上的是智能体预设，不能代替会话当前模型或参与发送参数。 */
+export function sessionModelInfo(target: Target, roster: readonly RosterEntry[], controls: SessionControls | null,
+  modelChoice: string, effortChoice: string) {
+  const id = modelChoice || controls?.current.model || ''
+  const model = controls?.models.find(entry => entry.id === id)
+  const preset = !id && target.agent === 'dsh' && target.sessionId
+    ? roster.find(row => row.deviceId === target.deviceId && row.directSessionId === target.sessionId)?.model
+    : undefined
+  const efforts = model?.efforts ?? []
+  const effort = effortChoice || (id === controls?.current.model ? controls.current.reasoning : '')
+  return { id, label: model?.label || id, preset, efforts, effort: effort && efforts.includes(effort) ? effort : '' }
 }
 
 export const EFFORT_META: Readonly<Record<string, { label: string; description: string }>> = {

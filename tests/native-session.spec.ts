@@ -90,8 +90,10 @@ describe('native session adapter', () => {
     })
     bridge.dispose()
 
-    const controllerPrompt = vi.fn(async () => ({ accepted: true }))
-    const surface = createDshSurface({ list: async () => ({ items: [] }), prompt: controllerPrompt })
+    const controllerPrompt = vi.fn(async (_request: unknown) => ({ accepted: true }))
+    const surface = createDshSurface({
+      list: async () => ({ items: [] }), async *follow() {}, cancel() {}, prompt: controllerPrompt,
+    })
     await surface.prompt({
       sessionId: 's-1',
       text: '看图说话',

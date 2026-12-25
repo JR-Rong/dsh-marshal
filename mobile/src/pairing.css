@@ -136,15 +136,31 @@
 }
 .appearance .theme-options [aria-pressed="true"] { color: var(--accent); font-weight: 600; }
 .appearance .theme-swatch {
-  width: 31px;
-  height: 31px;
-  border-radius: 50%;
-  border: 0;
-  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 10%), 0 0 0 1px rgb(120 120 128 / 27%);
+  position: relative;
+  width: 32px;
+  height: 42px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--separator);
+  background: var(--preview-bg, #fff);
 }
-.theme-options [aria-pressed="true"] .theme-swatch { outline: 2.5px solid var(--accent); outline-offset: 3px; }
+.appearance .theme-swatch::before, .appearance .theme-swatch::after {
+  content: "";
+  position: absolute;
+  top: 9px;
+  left: 4px;
+  width: 24px;
+  height: 11px;
+  border-radius: 4px;
+  background: var(--preview-tint, #0a70e7);
+}
+.appearance .theme-swatch::after {
+  top: 24px;
+  height: 3px;
+  background: var(--preview-line, #c3c8d0);
+  box-shadow: 0 6px var(--preview-line, #c3c8d0);
+}
+.theme-options [aria-pressed="true"] .theme-swatch { outline: 2px solid var(--accent); outline-offset: 3px; }
 [data-choice="system"] .theme-swatch { background: linear-gradient(90deg, #fff 50%, #17171a 50%); }
-[data-choice="white"] .theme-swatch { background: white; }
-[data-choice="dark"] .theme-swatch { background: #18181a; }
-[data-choice="deepseek"] .theme-swatch { background: #4d6bfe; }
-[data-choice="codex"] .theme-swatch { background: #7c3aed; }
+[data-choice="dark"] .theme-swatch { --preview-bg: #18181a; --preview-tint: #70b4ff; --preview-line: #5c6170; }
+[data-choice="deepseek"] .theme-swatch { --preview-bg: #eef3ff; --preview-tint: #3d54d4; --preview-line: #a8b9e5; }
+[data-choice="codex"] .theme-swatch { --preview-bg: #f2ecff; --preview-tint: #7c3aed; --preview-line: #c5b6e7; }

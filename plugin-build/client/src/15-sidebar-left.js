@@ -1,4 +1,6 @@
     const mvGlyphs = {
+      list: 'M4 6h.1M4 12h.1M4 18h.1M9 6h11M9 12h11M9 18h11',
+      search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6',
       phone: 'M7 4H4v3a13 13 0 0 0 13 13h3v-4l-5-2-2 2a10 10 0 0 1-5-5l2-2-2-5Z',
       hangup: 'M3 14a14 14 0 0 1 18 0v4h-5v-3a10 10 0 0 0-8 0v3H3Z',
       chat: 'M4 4h16v12H9l-5 4V4Z M8 9h8M8 12h5',

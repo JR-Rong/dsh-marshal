@@ -135,6 +135,69 @@ describe('dsh surface: paged list', () => {
   })
 })
 
+describe('dsh surface: model controls', () => {
+  const selection = { provider: 'provider', model: 'pro', reasoningEffort: 'high' }
+  const catalog = {
+    default: { provider: 'provider', model: 'flash' },
+    groups: [{ id: 'provider', name: 'Provider', models: [
+      { id: 'flash', name: 'Flash' }, { id: 'pro', name: 'Pro', reasoning: { efforts: [{ id: 'high' }] } },
+    ] }],
+    failures: [{ message: 'private host diagnostic' }],
+  }
+
+  it('reads the split modelController lazily and validates selection on the original session controller', async () => {
+    const row = { ...summary('a'), projections: { values: { modelSelection: { next: selection } } } }
+    const raw = { ...controller([{ items: [row] }, { items: [row] }, { items: [row] }]), selectModel: vi.fn() }
+    const service = { data: catalog, async catalog() { return this.data } }
+    const getModelController = vi.fn<() => unknown>().mockReturnValueOnce(undefined).mockReturnValue(service)
+    const surface = surfaceOf(raw, { getModelController })
+    const signal = new AbortController().signal
+    await expect(surface.controls!('a', signal)).rejects.toMatchObject({ code: 'unsupported' })
+    expect(await surface.controls!('a', signal)).toEqual({
+      models: [
+        { id: 'provider/flash', label: 'Provider · Flash', efforts: [] },
+        { id: 'provider/pro', label: 'Provider · Pro', efforts: ['high'] },
+      ],
+      current: { model: 'provider/pro', reasoning: 'high' },
+    })
+    expect(raw.selectModel).not.toHaveBeenCalled()
+    const prompt = { sessionId: 'a', text: 'text', requestId: 'request' }
+    await expect(surface.prompt({ ...prompt, options: { model: 'invalid' } })).rejects.toMatchObject({ code: 'invalid-args' })
+    expect(raw.selectModel).not.toHaveBeenCalled()
+    expect(raw.prompt).not.toHaveBeenCalled()
+    await surface.prompt({ ...prompt, options: { model: 'provider/pro', reasoning: 'high' } })
+    expect(raw.selectModel).toHaveBeenCalledWith({ sessionId: 'a', ...selection })
+    expect(raw.prompt).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the host default selectable when it falls beyond the first 100 and still supports the old interface', async () => {
+    const oldHost = {
+      ...controller([{ items: [summary('a')] }]), selectModel: vi.fn(),
+      modelCatalog: async () => ({ ...catalog, groups: [
+        { id: 'many', name: 'Many', models: Array.from({ length: 100 }, (_, i) => ({ id: String(i) })) }, ...catalog.groups,
+      ] }),
+    }
+    const getModelController = vi.fn()
+    const result = await surfaceOf(oldHost, { getModelController }).controls!('a', new AbortController().signal)
+    expect(result.current).toEqual({ model: 'provider/flash' })
+    expect(result.models).toHaveLength(100)
+    expect(result.models.at(-1)?.id).toBe(result.current?.model)
+    expect(getModelController).not.toHaveBeenCalled()
+  })
+
+  it('does not offer switching for a missing selector, inaccessible session or cancelled request', async () => {
+    const getModelController = vi.fn(() => ({ catalog: async () => catalog }))
+    const raw = controller([{ items: [] }])
+    const signal = new AbortController().signal
+    await expect(surfaceOf(raw, { getModelController }).controls!('a', signal)).rejects.toMatchObject({ code: 'unsupported' })
+    const source = { ...raw, selectModel: vi.fn() }
+    const surface = surfaceOf(source, { getModelController })
+    await expect(surface.controls!('a', AbortSignal.abort())).rejects.toThrow()
+    expect(getModelController).not.toHaveBeenCalled()
+    await expect(surface.controls!('a', signal)).rejects.toMatchObject({ code: 'session-unknown' })
+  })
+})
+
 describe('dsh surface: prompt and turn binding', () => {
   it('prompt 只发 requestId/sessionId/content，不带 mode', async () => {
     const raw = controller([])

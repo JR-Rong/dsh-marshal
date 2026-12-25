@@ -65,7 +65,7 @@ export function phoneAnswerAllowed(args, card) {
     });
 }
 export function controllerCommandAllowed(op, args, card) {
-    const allowed = new Set(['prompt', 'answer', 'interrupt', 'create', 'fork', 'observe', 'cancel']);
+    const allowed = new Set(['prompt', 'answer', 'interrupt', 'create', 'fork', 'observe', 'cancel', 'controls', 'upload']);
     if (!allowed.has(op))
         return false;
     if (op !== 'answer')

@@ -104,7 +104,7 @@
       const [error, setError] = React.useState('');
       const [catalog, setCatalog] = React.useState(null);
       const [selection, setSelection] = React.useState({ model: '', reasoning: '' });
-      const [drawerOpen, setDrawerOpen] = React.useState(Boolean(agent?.isPrimary));
+      const [drawerOpen, setDrawerOpen] = React.useState(false);
       const [steerDrafts, setSteerDrafts] = React.useState({});
       const [steerBusyId, setSteerBusyId] = React.useState('');
       const [steerNotice, setSteerNotice] = React.useState('');
@@ -312,18 +312,17 @@
       const managed = sessionInfo?.managedSessions ?? [];
       const isPrimary = Boolean(sessionInfo?.isPrimary ?? agent?.isPrimary);
 
-      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
-        h('header', { style: { padding: '10px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 } },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
-            h(Avatar, { name: agent?.name || '?', size: 30 }),
-            h('div', { style: { minWidth: 0 } },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-                h('strong', { style: { fontSize: 14 } }, agent?.name || '智能体'),
-                h('span', { style: { fontSize: 11, padding: '1px 7px', borderRadius: 999, border: '1px solid ' + dswTheme.border, color: dswTheme.muted } },
-                  isPrimary ? '驻机主智能体' : '专职智能体')),
-              h('div', { style: { fontSize: 11, color: dswTheme.faint } },
-                isPrimary ? ('独立记忆 · 自动统管本机 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定任何代码工作区'))),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+      return h('div', { className: 'mv-direct-pane' },
+        h('header', { className: 'mv-direct-head' },
+          h('div', { className: 'mv-direct-identity' },
+            h(Avatar, { name: agent?.name || '?', size: 36 }),
+            h('div', { className: 'mv-copy' },
+              h('div', { className: 'mv-line' },
+                h('strong', { className: 'mv-truncate', title: agent?.name }, agent?.name || '智能体'),
+                h('span', { className: 'mv-direct-role' }, isPrimary ? '驻机主智能体' : '专职智能体')),
+              h('div', { className: 'mv-muted mv-truncate' },
+                isPrimary ? ('独立记忆 · 统管 ' + managed.length + ' 个工作区会话') : '独立长期记忆 · 默认不绑定工作区'))),
+          h('div', { className: 'mv-direct-tools' },
             !isNativeDirect && catalog?.models?.length > 0 && h('select', {
               'aria-label': '对话模型',
               value: selection.model,
@@ -350,14 +349,15 @@
               onClick: () => setDrawerOpen(v => !v),
             }))),
         error && h('div', { role: 'alert', style: { margin: '8px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12, color: dswTheme.danger, border: '1px solid ' + dswTheme.border } }, error),
-        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
-          h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+        h('div', { className: 'mv-direct-body' },
+          h('div', { className: 'mv-direct-session' },
             loading && !binding
               ? h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '正在连接 ' + (agent?.name || '智能体') + '…')
               : binding && SessionProvider && renderSlot
                 ? h(SessionProvider, { session: binding, key: (sessionInfo?.sessionId || '') + ':' + (binding.sessionId || '') }, renderSlot('marshal.native.body', { canSend: true, reason: '', nativeSession: isNativeDirect }))
                 : h('p', { style: { margin: 'auto', color: dswTheme.muted, fontSize: 13 } }, '当前宿主环境未挂载嵌入式对话组件')),
-          drawerOpen && h('aside', { 'aria-label': '名下会话与切换', style: { width: 290, flexShrink: 0, borderLeft: '1px solid ' + dswTheme.border, padding: 12, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 } },
+          drawerOpen && h('aside', { className: 'mv-direct-drawer', 'aria-label': '名下会话与切换' },
+            h(MvButton, { icon: 'close', iconOnly: true, label: '关闭会话侧栏', className: 'mv-drawer-close', onClick: () => setDrawerOpen(false) }),
             isPrimary && h('section', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
                 h('strong', { style: { fontSize: 12 } }, '本机工作区会话 (' + managed.length + ')'),
@@ -365,7 +365,7 @@
               steerNotice && h('div', { role: 'status', style: { fontSize: 11, color: dswTheme.muted } }, steerNotice),
               managed.length === 0
                 ? h('p', { style: { fontSize: 12, color: dswTheme.faint, margin: 0 } }, '当前各代码工作区暂无活跃会话。你在左侧原生工作区开启的会话会自动归入此处统管。')
-                : managed.map(ms => h('div', { key: ms.id, style: { border: '1px solid ' + dswTheme.border, borderRadius: 8, padding: 9, display: 'flex', flexDirection: 'column', gap: 6 } },
+                : managed.map(ms => h('div', { key: ms.id, className: 'mv-managed-item' },
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
                       h('span', { className: ms.running ? 'mv-online' : 'mv-muted' }, h(MvIcon, { name: 'dot', size: 10 })),
                       h('span', { style: { fontSize: 12, fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: ms.title }, ms.title)),
@@ -387,11 +387,11 @@
               ...historyItems.slice(0, 12).map(item => h('button', {
                 key: item.sessionId,
                 type: 'button',
-                style: { ...uiButton(item.sessionId === sessionInfo?.sessionId), textAlign: 'left', padding: '6px 9px', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 2 },
-                onClick: () => setSessionInfo(prev => ({ ...(prev || {}), sessionId: item.sessionId })),
+                className: 'mv-recent-chat', 'aria-current': item.sessionId === sessionInfo?.sessionId ? 'true' : undefined,
+                onClick: () => { setSessionInfo(prev => ({ ...(prev || {}), sessionId: item.sessionId })); setDrawerOpen(false); },
               },
                 h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title || '单聊会话'),
-                h('span', { style: { fontSize: 10, opacity: 0.7 } }, formatSessionTime(item.updatedAt || item.createdAt))))))));
+                h('span', { className: 'mv-muted' }, formatSessionTime(item.updatedAt || item.createdAt))))))));
     }
 
     function AgentDirectChatsView({ openSession, mvOpenDirect, onOpenAgents, onOpenMemory, onStartVoice,
@@ -486,22 +486,20 @@
         finally { setBusy(false); }
       };
 
-      return h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
-        h('aside', { style: { width: 210, flexShrink: 0, borderRight: '1px solid ' + dswTheme.border, overflow: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 4 } },
-          h('div', { style: { fontSize: 11, color: dswTheme.faint, padding: '4px 8px', fontWeight: 600 } }, '按智能体筛选'),
+      return h('div', { className: 'mv-direct' },
+        h('aside', { className: 'mv-direct-rail', 'aria-label': '按智能体筛选' },
+          h('div', { className: 'mv-rail-title' }, '按智能体筛选'),
           h('button', {
-            type: 'button',
-            style: { ...tabStyle(selectedAgentId === 'all'), textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px' },
+            type: 'button', 'aria-pressed': selectedAgentId === 'all', title: '全部历史单聊',
             onClick: () => { setSelectedAgentId('all'); setMode('history'); },
-          }, h('span', null, '全部历史单聊'), h('span', { style: { fontSize: 11, opacity: .65 } }, String(sessions.length))),
+          }, h(MvIcon, { name: 'list', size: 18 }), h('span', { className: 'mv-copy mv-truncate' }, '全部历史单聊'), h('small', null, sessions.length)),
           agents.map(agent => h('button', {
-            key: agent.id, type: 'button',
-            style: { ...tabStyle(selectedAgentId === agent.id), textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px' },
+            key: agent.id, type: 'button', 'aria-pressed': selectedAgentId === agent.id, title: agent.name,
             onClick: () => { setSelectedAgentId(agent.id); setMode('chat'); setPickedSessionId(''); },
           },
-            h(Avatar, { name: agent.name, size: 22 }),
-            h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, agent.name),
-            h('span', { style: { fontSize: 11, opacity: .65 } }, String(countForAgent(agent)))))),
+            h(Avatar, { name: agent.name, size: 26 }),
+            h('span', { className: 'mv-copy mv-truncate' }, agent.name),
+            h('small', null, countForAgent(agent))))),
         canEmbedOfficial && mode === 'chat'
           ? h(MarshalAgentEmbeddedPane, {
               key: (selectedAgent.id ?? selectedAgent.agentId ?? selectedAgent.agentKey) + ':' + (pickedSessionId || 'main'),
@@ -519,13 +517,13 @@
           : h('div', { style: { flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' } },
           h('div', { style: { padding: '12px 16px', borderBottom: '1px solid ' + dswTheme.border, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
             h('div', { style: { fontSize: 14, fontWeight: 600 } }, selectedAgent ? selectedAgent.name + ' · 单聊历史' : '全部智能体单聊历史'),
-            h('input', { value: search, onChange: event => setSearch(event.target.value), placeholder: '搜索历史会话标题或智能体…', style: { ...uiInput, width: 220, marginLeft: 'auto' } }),
+            h('input', { value: search, onChange: event => setSearch(event.target.value), placeholder: '搜索历史会话标题或智能体…', style: { ...uiInput, width: 220, maxWidth: '100%', marginLeft: 'auto' } }),
             canEmbedOfficial && h('button', { type: 'button', style: uiButton(true), onClick: () => setMode('chat') }, '返回实时对话'),
             !canEmbedOfficial && selectedAgent && mvOpenDirect && h(mvDirectLink, { key: selectedAgent.id, agent: selectedAgent, open: mvOpenDirect }),
             selectedAgent && h('button', { type: 'button', disabled: busy, style: uiButton(false), onClick: () => { void startNewChat(selectedAgent); } }, busy ? '创建中…' : '＋ 新建单聊'),
             h('button', { type: 'button', style: uiButton(false), onClick: () => { void load(); } }, '刷新')),
           error && h('div', { style: { padding: '8px 16px', color: dswTheme.danger, fontSize: 12 } }, error),
-          h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { className: 'mv-chat-history' },
             filtered.length === 0
               ? h(EmptyState, {
                 title: selectedAgent ? '还没有与「' + selectedAgent.name + '」的闲聊记录' : '暂无历史单聊会话',
@@ -535,7 +533,7 @@
               })
               : filtered.map(item => h('div', {
                 key: item.sessionId,
-                style: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', borderRadius: 10, border: '1px solid ' + dswTheme.border, background: dswTheme.layer, cursor: renamingId === item.sessionId ? 'default' : 'pointer' },
+                className: 'mv-chat-record', 'data-editing': renamingId === item.sessionId || undefined,
                 onClick: () => {
                   if (renamingId === item.sessionId) return;
                   if (canEmbedOfficial) { setPickedSessionId(item.sessionId); setMode('chat'); }
@@ -550,7 +548,7 @@
                           value: renameDraft,
                           autoFocus: true,
                           placeholder: '输入新标题（留空恢复自动标题）',
-                          style: { ...uiInput, flex: 1, padding: '4px 8px', fontSize: 12 },
+                          style: { ...uiInput, flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 },
                           onChange: e => setRenameDraft(e.target.value),
                           onKeyDown: e => { if (e.key === 'Enter') void saveRename(item.sessionId); if (e.key === 'Escape') setRenamingId(''); },
                         }),
@@ -564,10 +562,10 @@
                         item.legacyReadOnly && h('span', { title: '原独立工作区已迁出清壳，仅作历史查阅；继续对话请点「新建闲聊」', style: { fontSize: 10, color: '#f59e0b', border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)', background: 'color-mix(in srgb, #f59e0b 10%, transparent)', borderRadius: 999, padding: '1px 6px', flexShrink: 0 } }, '历史只读')),
                   h('div', { style: { fontSize: 11, color: dswTheme.faint, marginTop: 3 } },
                     [item.agentName || '智能体', formatSessionTime(item.updatedAt || item.createdAt), item.sessionId.slice(0, 8)].filter(Boolean).join(' · '))),
-                renamingId !== item.sessionId && h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 }, onClick: e => e.stopPropagation() },
-                  h('button', { type: 'button', title: '手动重命名', style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { setRenamingId(item.sessionId); setRenameDraft(item.title || ''); } }, '重命名'),
-                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, style: { ...uiButton(false), padding: '5px 8px', fontSize: 11 }, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '自动总结'),
-                  h('button', { type: 'button', style: { ...uiButton(false), padding: '5px 10px', fontSize: 11 }, onClick: () => openSession && openSession(item.sessionId) }, '打开')))))));
+                renamingId !== item.sessionId && h('div', { className: 'mv-history-actions', onClick: e => e.stopPropagation() },
+                  h('button', { type: 'button', title: '手动重命名', onClick: () => { setRenamingId(item.sessionId); setRenameDraft(item.title || ''); } }, '重命名'),
+                  h('button', { type: 'button', title: '根据会话首句重新总结标题', disabled: summarizingId === item.sessionId, onClick: () => { void summarizeTitle(item.sessionId); } }, summarizingId === item.sessionId ? '总结中…' : '自动总结'),
+                  h('button', { type: 'button', onClick: () => openSession && openSession(item.sessionId) }, '打开')))))));
     }
 
     function pairingErrorText(code, status) {

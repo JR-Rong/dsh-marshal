@@ -1,8 +1,8 @@
-import { Office, employeeSheet } from './lib/office-view.ts'
+import { Office, directoryAvatar, employeeSheet } from './lib/office-view.ts'
 import { officeTeam, type Employee } from './lib/office-team.ts'
 import { MarshalStream } from 'marshal-stream'
 import {
-  el, clear, button, toast, formatTime, type Child,
+  el, clear, append, button, toast, formatTime, type Child,
 } from './lib/dom.ts'
 import {
   DEFAULT_HUB, consoleUrl, hubLabel, normalizeHubUrl, normalizeToken, makeConfig, CONFIG_VERSION,
@@ -28,9 +28,9 @@ import {
   artifactKindLabel, collectSessionArtifacts, extractToolArtifacts, formatBytes, parseArtifactTarget,
   type DiffLine, type ToolArtifactItem,
 } from './lib/artifacts.ts'
-import { hasStoredBridge, loadBridgeDevice, openBridgeWorkbench, saveBridgeDevice } from './bridge/workbench.ts'
+import { clearBridgeDevice, closeBridgeWorkbench, hasStoredBridge, loadBridgeDevice, openBridgeWorkbench, saveBridgeDevice } from './bridge/workbench.ts'
 import { classifyPairing, pairBridge, parsePairPayload, parseUnifiedPairing } from './lib/bridge.ts'
-import { openQrScanner } from './lib/scanner.ts'
+import { closeQrScanner, openQrScanner } from './lib/scanner.ts'
 import { ConfigReadError, installationId, readConfig, readPinGuard, writePinGuard, readTheme, writeTheme, writeNodePreference } from './lib/storage.ts'
 import { createConnectivity } from './lib/connectivity.ts'
 import { createSummaryCapDraft, renderSummaryCap } from './lib/summary-cap.ts'
@@ -43,7 +43,7 @@ import { livePhaseAfterApproval } from './lib/live.ts'
 import { resolveSettingsToken, SETTINGS_TOKEN_PLACEHOLDER } from './lib/settings-token.ts'
 import {
   setupChrome, syncStatusBar, inNativeShell, openExternal, vibrate, exitApp,
-  watchNetwork, watchDeepLinks, watchBackButton,
+  watchNetwork, watchDeepLinks, watchBackButton, copyText,
 } from './lib/native.ts'
 import { computeTabBadges, formatTabBadge, scheduleBoardPoll } from './lib/tab-badges.ts'
 import { createPendingInputs, inputTarget, inputTargetKey } from './lib/pending-inputs.ts'
@@ -53,7 +53,8 @@ import { filterSessionsByCategory, initialWizardState, moveWizardStep, selectWiz
   sessionCenterRoute, groupBackCategory, roomRetryId, createGroupRequests, beginCreateAttempt, finishCreateAttempt, canCloseCreateSheet,
   isWelcomeEmpty, isUnconfirmedEmpty, fillWelcomeStarter, shouldTriggerOlderHistory, preserveScrollAnchor,
   pinTranscriptOnResize, dshTurnPrompts, mergeTranscriptSnapshot, appendTranscriptDelta, historyPageProgress, transcriptMessageKey,
-  EFFORT_META, buildEffortSheetOptions, formatThoughtSummary,
+  groupConversationSteps, stepSummary, toolIssue,
+  EFFORT_META, buildEffortSheetOptions, formatThoughtSummary, sessionModelInfo,
   WELCOME_STARTERS, type HistoryStatus, type SessionCategory, type WizardStep } from './lib/chat-ui.ts'
 
 import { BOARD_STATUS_LABELS, TICKET_TEMPLATES, filterTickets, ticketFilter, ticketStageIndex, parseDiffPreview, reduceTicketNavigation,
@@ -75,6 +76,8 @@ interface Message {
   snapshotPrefix?: string
   streamText?: string
   completed?: boolean
+  turnId?: string
+  toolIssue?: string
   toolTitle?: string
   toolArgs?: string
   artifacts?: ToolArtifactItem[]
@@ -312,16 +315,26 @@ function render(prependHistory = false): void {
     ? [activeInput.selectionStart, activeInput.selectionEnd] as const : null
   transcriptObserver?.disconnect()
   transcriptObserver = undefined
-  clear(app)
+  const routeChanged = !app.classList.contains('screen-' + state.view)
+  // Removing even a reused stage releases the WebView's pointer capture in the
+  // middle of a drag. Replace its siblings in place on Hub updates.
+  let stage = office ? app.querySelector<HTMLElement>(':scope > .office-stage') : null
+  if (stage) {
+    for (const node of [...app.childNodes]) if (node !== stage) node.remove()
+  } else clear(app)
+  if (routeChanged) window.scrollTo(0, 0)
   const withTabs = TAB_VIEWS.has(state.view) || state.view === 'ticketGroup' || state.view === 'groups'
   app.className = 'app screen-' + state.view + (withTabs ? ' has-tabs' : '')
   app.classList.toggle('office-home', showingOffice())
-  app.append(el('p', { id: 'config-read-error', class: 'banner warn', role: 'status', hidden: !configReadError, text: configReadError }))
+  app.insertBefore(el('p', { id: 'config-read-error', class: 'banner warn', role: 'status', hidden: !configReadError, text: configReadError }), stage)
   for (const child of screenChildren()) {
     // 浏览器 append(null) 会渲染出 "null" 字样，必须先过滤空槽位。
     if (child === null || child === undefined || child === false) continue
-    app.append(child as Node)
+    if (child === stage) stage = null
+    else if (stage) stage.before(child as Node)
+    else app.append(child as Node)
   }
+  stage?.remove()
   const transcript = state.view === 'session' ? app.querySelector<HTMLElement>('.transcript') : null
   if (transcript) {
     const nextAnchor = anchor && [...transcript.querySelectorAll<HTMLElement>('[data-msg]')]
@@ -563,6 +576,9 @@ async function registerBackButton(): Promise<void> {
   disposeBack?.()
   disposeBack = await watchBackButton(() => {
     if (appConfirmation) { appConfirmation.cancel(); return true }
+    if (closeQrScanner() || closeBridgeWorkbench()) return true
+    if (state.view === 'lock') { cancelPin(); return true }
+    if (dismissPreview()) return true
     if (composerSheet) { composerSheet.close(); return true }
     if (chatSheet) { chatSheet.close(); return true }
     if (state.view === 'groupRoom' || state.view === 'groupNew') { returnToGroups(); return true }
@@ -574,7 +590,7 @@ async function registerBackButton(): Promise<void> {
     }
     const to = parent[state.view]
     if (to) { state.view = to; render(); return true }
-    if (state.view === 'lock' || state.view === 'setup') return false
+    if (state.view === 'setup') { void exitApp(); return true }
     void exitApp()
     return true
   })
@@ -844,9 +860,12 @@ const transcriptChunks = new Map<string, Map<number, string>>()
 const expandedMessages = new Set<string>()
 const historyScrollPositions = new WeakMap<HTMLElement, number>()
 let transcriptObserver: ResizeObserver | undefined
-let composerSheet: { session: number; close: () => void } | null = null
+let composerSheet: { session: number; close: () => void; refreshModels?: () => void } | null = null
+let controlsBusy = false
+let controlsError = ''
 let receivedLiveCapability = false
 let receivedLiveRunning = false
+let liveTurnId: string | undefined
 
 async function openSession(deviceId: string, row: SessionRow, assignment = ''): Promise<void> {
   const api = state.api
@@ -861,6 +880,7 @@ async function openSession(deviceId: string, row: SessionRow, assignment = ''): 
   state.running = row.running
   receivedLiveCapability = false
   receivedLiveRunning = false
+  liveTurnId = undefined
   state.messages = []
   state.historyCursor = null
   historyStatus = 'loading'
@@ -875,6 +895,7 @@ async function openSession(deviceId: string, row: SessionRow, assignment = ''): 
   transcriptChunks.clear()
   expandedMessages.clear()
   state.controls = null
+  controlsBusy = false
   state.modelChoice = ''
   state.effortChoice = ''
   state.attachments = []
@@ -885,6 +906,8 @@ async function openSession(deviceId: string, row: SessionRow, assignment = ''): 
   draft = ''
   state.view = 'session'
   state.statusText = '正在订阅…'
+  // 独立读取目录，历史分页、订阅和待答卡片不应阻塞模型选择。
+  void refreshControls()
   render()
 
   const target = targetOf(state.session)
@@ -898,15 +921,11 @@ async function openSession(deviceId: string, row: SessionRow, assignment = ''): 
   }
   subscriptionId = subscribed.ok ? subscribed.data : null
 
-  const [, , controls] = await Promise.all([
+  await Promise.all([
     reloadTranscript(),
     loadPendingInputs(api, target),
-    api.controls(target),
   ])
   if (state.api !== api || state.session !== opened) return
-  if (controls.ok) {
-    state.controls = controls.data
-  }
   // 能力文档以 sessions 列表为准，读一次刷新。
   const sessions = await api.sessions(deviceId)
   if (state.api !== api || state.session !== opened) return
@@ -972,11 +991,13 @@ export function historyToMessage(item: { kind: string; payload?: Record<string, 
     case 'tool.completed': {
       const raw = extractPayloadText(payload.text ?? payload.output ?? payload.content)
       const isChunk = Number(payload.chunkIndex) > 0
-      const prefix = isChunk ? '' : (payload.isError === true || payload.status === 'error' ? '失败：' : '完成：')
+      const issue = toolIssue(payload)
+      const prefix = isChunk ? '' : (issue ?? '完成') + '：'
       const body = isChunk ? raw : truncateWithNotice(raw, TOOL_OUTPUT_PREVIEW_LIMIT)
       return {
         id, role: 'tool',
         text: prefix + body,
+        toolIssue: issue,
         toolTitle: String(payload.name ?? payload.tool ?? '工具结果'),
         open: false, at, completed: true,
       }
@@ -993,11 +1014,16 @@ export function historyToMessage(item: { kind: string; payload?: Record<string, 
 
 function historyMessages(items: Parameters<typeof historyToMessage>[0][]): Message[] {
   const messages = new Map<string, Message>()
+  let turnId: string | undefined
   for (const item of items) {
+    if (item.kind === 'turn.started' || item.kind === 'turn.completed') {
+      turnId = item.kind === 'turn.started' && typeof item.payload?.turnId === 'string' ? item.payload.turnId : undefined
+    }
     const message = historyToMessage(item)
     if (!message) continue
     const key = transcriptMessageKey(message)
     const previous = messages.get(key)
+    message.turnId = previous?.turnId ?? turnId
     if (previous && (item.kind === 'reasoning.delta' || item.kind === 'message.delta' || item.kind === 'tool.output'
       || ((item.kind === 'user.message' || item.kind === 'message.completed' || item.kind === 'tool.completed') && Number(item.payload?.chunkIndex) > 0))) {
       if (item.kind === 'tool.output') {
@@ -1142,6 +1168,7 @@ async function onFrame(frame: StreamFrame): Promise<void> {
   if (event.deviceId !== target.deviceId || event.agent !== target.agent || event.sessionId !== target.sessionId) return
   if (event.nodeEpoch !== lastNodeEpoch) {
     lastNodeEpoch = event.nodeEpoch
+    liveTurnId = undefined
     lastSeq = 0
     transcriptChunks.clear()
   }
@@ -1197,13 +1224,18 @@ async function onFrame(frame: StreamFrame): Promise<void> {
     case 'turn.completed': {
       receivedLiveRunning = true
       const running = state.running = kind === 'turn.started'
+      liveTurnId = running && typeof payload.turnId === 'string' ? payload.turnId : undefined
       const indexed = state.sessions.find(s => sameTarget(s, target))
       if (indexed) indexed.running = running
       if (running && target.agent === 'dsh' && state.view === 'session' && state.api
         && typeof payload.turnId === 'string' && state.messages.at(-1)?.role !== 'user') {
         void recoverDesktopPrompt(state.api, target, payload.turnId)
       }
-      if (!running) closeOpenMessages()
+      if (!running) {
+        closeOpenMessages()
+        const notice = historyToMessage(transcriptEvent)
+        if (notice) state.messages = mergeTranscriptSnapshot([notice], state.messages)
+      }
       void showLive(running ? '运行中' : '已结束', running ? 'run-start' : 'run-finish', target.sessionId ?? 'run', !running)
       if (state.view === 'session') render()
       return
@@ -1215,6 +1247,7 @@ async function onFrame(frame: StreamFrame): Promise<void> {
       const message = historyToMessage(transcriptEvent)
       if (!message || !message.text) return
       if (message.role === 'tool') {
+        message.turnId = liveTurnId
         const current = state.messages.find(entry => transcriptMessageKey(entry) === transcriptMessageKey(message))
         if (current) {
           if (kind === 'tool.output') {
@@ -1226,6 +1259,7 @@ async function onFrame(frame: StreamFrame): Promise<void> {
             }
           } else if (message.completed) {
             current.text = current.toolArgs ? `参数：\n${current.toolArgs}\n\n${message.text}` : message.text
+            current.toolIssue = message.toolIssue
             current.completed = true
           } else if (!current.completed) {
             current.text = message.text
@@ -1248,13 +1282,15 @@ function appendDelta(id: string, role: Role, text: string, at: number): void {
     if (existing.completed) return
     Object.assign(existing, appendTranscriptDelta(existing, text))
   } else {
-    state.messages = mergeTranscriptSnapshot([{ id, role, text, open: true, at, streamText: text }], state.messages)
+    state.messages = mergeTranscriptSnapshot([{ id, role, text, open: true, at, streamText: text, turnId: liveTurnId }], state.messages)
   }
   if (state.view !== 'session') return
   const transcript = rootNode().querySelector<HTMLElement>('.transcript')
   const key = transcriptMessageKey({ id, role })
   const node = existing && transcript && [...transcript.querySelectorAll<HTMLElement>('[data-msg]')]
     .find(entry => entry.dataset.msg === key)
+  // Collapsed groups build their contents on demand from the latest messages.
+  if (existing && role === 'reason' && !node) return
   const body = node && node.querySelector('.msg-body')
   if (body && existing && transcript && node?.classList.contains('streaming')) {
     const follow = transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 24
@@ -1485,12 +1521,6 @@ async function handleFiles(files: FileList | File[] | null): Promise<void> {
   }
 }
 
-function effectiveEfforts(controls: SessionControls | null, modelChoice: string): string[] {
-  if (!controls) return []
-  const id = modelChoice || controls.current.model
-  return controls.models.find((model) => model.id === id)?.efforts ?? []
-}
-
 function shortModelLabel(label: string): string {
   const short = label.split('·').pop()?.trim()
   return short && short.length > 0 ? short : label
@@ -1503,27 +1533,34 @@ function effortLabel(effort: string): string {
 async function refreshControls(notify = false): Promise<void> {
   const api = state.api
   const session = state.session
-  if (!api || !session) return
+  if (!api || !session || controlsBusy) return
   const generation = sessionGeneration
+  controlsBusy = true
+  controlsError = ''
+  if (notify) {
+    render()
+    composerSheet?.refreshModels?.()
+  }
   const result = await api.controls(targetOf(session))
   if (generation !== sessionGeneration || state.api !== api) return
-  if (result.ok) {
-    state.controls = result.data
-    if (state.modelChoice && !result.data?.models.some((model) => model.id === state.modelChoice)) {
-      state.modelChoice = ''
-      state.effortChoice = ''
-    }
-    if (notify) toast('模型列表已刷新')
-  } else if (notify) {
-    toast(result.message, 'error')
+  controlsBusy = false
+  state.controls = result.ok ? result.data : null
+  controlsError = !result.ok ? result.message : result.data.models.length ? '' : '主机未提供可选模型。'
+  const selected = state.modelChoice || state.controls?.current.model
+  const model = state.controls?.models.find(entry => entry.id === selected)
+  if (!model) state.modelChoice = ''
+  if (!model?.efforts.includes(state.effortChoice)) state.effortChoice = ''
+  if (state.view === 'session' || state.view === 'controls') {
+    render()
+    composerSheet?.refreshModels?.()
+    if (notify && !controlsError && state.view === 'controls') toast('模型列表已刷新')
   }
-  if (state.view === 'session' || state.view === 'controls') render()
 }
 
 function openControls(): void {
   state.view = 'controls'
-  render()
   void refreshControls()
+  render()
 }
 
 async function cancelCard(card: InputCard): Promise<void> {
@@ -1622,6 +1659,11 @@ function setupView(): Child[] {
     button('打开 DSH 工作台（手动输入）', openDshWorkbench, { class: 'block' }),
   )
 
+  manual.addEventListener('toggle', () => {
+    if (manual.open) manual.scrollIntoView({ block: 'start' })
+    else window.scrollTo(0, 0)
+  })
+
   // A decorative pairing diagram; the inset symbol is deliberately not a real code.
   const diagram = document.createElementNS(SVG_NS, 'svg')
   diagram.setAttribute('viewBox', '0 0 240 164')
@@ -1655,7 +1697,7 @@ function setupView(): Child[] {
     el('section', { class: 'setup-pair' },
       diagram,
       el('h2', { text: '连接电脑' }),
-      el('p', {}, '在电脑端调度官打开「设备与手机」，', el('br'), '显示配对二维码，然后用手机扫描。'),
+      el('p', {}, '在电脑上打开「设备与手机」', el('br'), '扫描调度官显示的配对码'),
       scan,
       ...(state.config?.lanBridge && hasStoredBridge() ? [button('打开局域网工作台', openDshWorkbench, { class: 'block' })] : []),
     ),
@@ -1709,8 +1751,14 @@ function openDshWorkbench(): void {
   openBridgeWorkbench({
     onClose: () => { /* 覆盖层自己移除；底层保持原界面 */ },
     requestUnpair: () => confirmInApp('解除配对', '解除这台手机的 DSH 配对？', '解除'),
+    onOpenHubMemory: () => {
+      if (!phoneApi()) { toast('请先扫描电脑配对码', 'error'); return }
+      memoryMember = null
+      memoryLayer = 'all'
+      switchTab('memory')
+    },
     onOpenHubGroups: () => {
-      if (!state.account) { toast('请先配对 Hub 群聊账号', 'error'); return }
+      if (!phoneApi()) { toast('请先扫描电脑配对码', 'error'); return }
       openGroups('home')
     },
     onHubPairLink: (raw) => { void handleDeepLink(raw) },
@@ -1762,7 +1810,7 @@ function appLockRow(config: MarshalConfig): HTMLElement {
       el('div', { class: 'label' }, el('strong', { text: '应用锁' }), el('span', { text: '已开启，启动需 6 位 PIN' })),
       button('关闭', () => { disableLock() }, { class: 'icon-button danger' }))
     : el('div', { class: 'row-between' },
-      el('div', { class: 'label' }, el('strong', { text: '应用锁' }), el('span', { text: '开启后每次启动要输 6 位 PIN' })),
+      el('div', { class: 'label' }, el('strong', { text: '应用锁' }), el('span', { text: '使用 6 位 PIN 保护会话' })),
       button('开启', () => { openLockSetup() }, { class: 'icon-button' }))
 }
 
@@ -1803,10 +1851,10 @@ function nodeSecurityCard(config: MarshalConfig): HTMLElement {
     slider.addEventListener('touchend', finishDrag)
     slider.addEventListener('blur', finishDrag)
   }
-  return el('section', { class: 'card' }, el('h2', { text: '安全与隐私边界' }), appLockRow(config),
+  return el('section', { class: 'card' }, el('h2', { text: '安全与隐私' }), appLockRow(config),
     el('div', { class: 'node-preference' },
       el('strong', { text: metadata ? '本机记忆显示：仅元数据' : '本机记忆显示：正文（如已授权）' }),
-      el('p', { class: 'node-caption', text: '手机上只能单向收紧，收紧后不显示记忆标题和正文。真实内容授权以电脑端为准，此处不会修改 Hub 权限。' }),
+      el('p', { class: 'node-caption', text: metadata ? '这台手机已隐藏记忆标题和正文。' : '收紧后，这台手机会隐藏记忆标题和正文。手机上无法撤销此操作。' }),
       metadata ? null : el('div', { class: 'node-pref-actions' }, tighten, cancel)),
     capNode, status)
 }
@@ -1906,7 +1954,7 @@ function nodeTopologyCard(config: MarshalConfig): HTMLElement {
         hubReachable ? 'Hub 可达' : '状态未确认'),
       topologyNode('monitor', '运行主机', 'WSS', hostSummary),
     ),
-    el('p', { class: 'node-caption', text: '手机与主机均主动连接调度中心，手机不开放入站端口。' }),
+    el('p', { class: 'node-caption', text: '手机主动连接电脑，无需开放端口。' }),
     el('h3', { class: 'node-subtitle', text: '我的主机' }),
     el('div', { class: 'node-hosts' }, ...(rows.length ? rows : [el('p', { class: 'empty', text: '暂无可显示的主机' })])),
   )
@@ -1947,7 +1995,7 @@ function homeView(): Child[] {
         button('打开', () => { memoryEntries = []; state.view = 'memory'; render(); void loadMemory() }, { class: 'icon-button' }),
       ),
     ),
-    el('div', { class: 'foot', text: 'v' + APP_VERSION + ' · 手机端 node · 出站直连，不承载 hub' }),
+    el('div', { class: 'foot', text: APP_TITLE + '  ' + APP_VERSION }),
   ]
 }
 
@@ -2202,11 +2250,11 @@ function openChatSheet(): void {
       const hostSel = el('select', { 'aria-label': '所属主机', disabled: busy, onChange: () => { agentDraft.deviceId = hostSel.value } },
         ...dshHosts.map(d => optionNode(d.id, d.name))) as HTMLSelectElement
       hostSel.value = agentDraft.deviceId
-      const nameInput = el('input', { type: 'text', placeholder: '智能体名称（如：架构师、审查员）', value: agentDraft.name, maxlength: 80, disabled: busy,
+      const nameInput = el('input', { type: 'text', placeholder: '智能体名称，如设计顾问', value: agentDraft.name, maxlength: 80, disabled: busy,
         onInput: () => { agentDraft.name = nameInput.value } }) as HTMLInputElement
-      const briefInput = el('textarea', { rows: 3, placeholder: '角色职责与人设说明（无需绑定工作区，自带独立记忆）', value: agentDraft.brief, maxlength: 2000, disabled: busy,
+      const briefInput = el('textarea', { rows: 2, placeholder: '描述它的职责和工作方式', value: agentDraft.brief, maxlength: 2000, disabled: busy,
         onInput: () => { agentDraft.brief = briefInput.value } }) as HTMLTextAreaElement
-      const modelInput = el('input', { type: 'text', placeholder: '模型（留空使用默认）', value: agentDraft.model, maxlength: 160, disabled: busy,
+      const modelInput = el('input', { type: 'text', placeholder: '使用默认模型', value: agentDraft.model, maxlength: 160, disabled: busy,
         onInput: () => { agentDraft.model = modelInput.value } }) as HTMLInputElement
       body.append(
         dshHosts.length === 0
@@ -2377,14 +2425,13 @@ function agentRow(member: RosterEntry, device: DeviceRow, primary = false): HTML
   const model = member.model?.split('/').pop()
   const detail = [state.deviceId === ALL_DEVICES_ID ? device.name : '', model].filter(Boolean).join(' · ') || device.name
   const name = member.name.trim()
-  const tone = Array.from(name).reduce((v, letter) => v + letter.codePointAt(0)!, 0) % 5
   return el('div', { class: 'agent-row' },
     el('button', {
       type: 'button', class: 'session', disabled: busy,
       onClick: () => { vibrate(); void openRosterAgentChat(member) },
     },
-      el('span', { class: 'avatar ' + (primary ? 'lead' : 'tone-' + tone), 'aria-hidden': 'true' },
-        primary ? tabIcon('thought') : Array.from(name)[0]?.toUpperCase() || tabIcon('agents'),
+      el('span', { class: 'avatar', 'aria-hidden': 'true' },
+        directoryAvatar(member) ?? (primary ? tabIcon('thought') : Array.from(name)[0]?.toUpperCase() || tabIcon('agents')),
         el('span', { class: 'presence' + (online ? ' available' : '') })),
       el('span', { class: 'copy' },
         el('strong', { text: name }),
@@ -2452,6 +2499,18 @@ function inspectEmployee(key: string) {
   })
 }
 
+async function refreshOfficeTeam() {
+  if (!state.online) { toast('网络未连接，请稍后重试', 'error'); return }
+  const scope = state.deviceId
+  toast('正在刷新团队…')
+  await refreshDevices()
+  if (!showingOffice() || scope !== state.deviceId || hubUnavailable) return
+  const device = state.devices.find(d => d.id === scope)
+  if (device) await openDevice(device)
+  else if (scope === ALL_DEVICES_ID) await openAllDevices()
+  if (showingOffice() && !state.statusText && connectivity.snapshot(Date.now()).roster) toast('团队已刷新')
+}
+
 function officeMenu() {
   openOfficeDialog('总部操作', close => {
     const item = (label: string, icon: string, action: () => void) => el('button', {
@@ -2461,12 +2520,7 @@ function officeMenu() {
       item('新建会话', 'plus', openChatSheet),
       item('群聊', 'agents', () => showSessionCategory('group')),
       item('工单群', 'chat', () => showSessionCategory('ticketRoom')),
-      item('刷新团队', 'refresh', () => {
-        void refreshDevices()
-        const device = state.devices.find(d => d.id === state.deviceId)
-        if (device) void openDevice(device)
-        else if (state.deviceId === ALL_DEVICES_ID) void openAllDevices()
-      }),
+      item('刷新团队', 'refresh', refreshOfficeTeam),
       button('取消', close, { class: 'office-close' }))
   })
 }
@@ -2493,6 +2547,7 @@ function sessionsView(): Child[] {
     if (!office) window.scrollTo(0, 0)
     office ??= new Office({
       icon: tabIcon, menu: officeMenu, employee: inspectEmployee,
+      nodes: () => switchTab('home'), refresh: refreshOfficeTeam,
       list: () => { officeMode = false; render(); window.scrollTo(0, 0) },
       board: () => switchTab('board'),
       ticket: ticket => {
@@ -2502,7 +2557,8 @@ function sessionsView(): Child[] {
     })
     const team = officeTeam(visibleDevices.map(device => ({ device, ...managedSessionsForDevice(device.id) })),
       state.sessions, memberConnectivity, target => pendingInputs.cards(target))
-    const children = office.view(team, scope, boardTasks.filter(t => isAllDevices || t.deviceId === device?.id), state.statusText)
+    const children = office.view(team, scope, boardTasks.filter(t => isAllDevices || t.deviceId === device?.id),
+      state.statusText, visibleDevices.length > 0)
     if (officeSelection) {
       const current = team.find(p => p.key === officeSelection?.key)
       if (!current) chatSheet?.dismiss()
@@ -2523,6 +2579,10 @@ function sessionsView(): Child[] {
     onInput: updateQuery,
   }) as HTMLInputElement
   search.addEventListener('compositionend', updateQuery)
+  // Re-focus after filtering can leave the field underneath the sticky toolbar.
+  search.addEventListener('focus', () => requestAnimationFrame(() => {
+    if (document.activeElement === search) search.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }))
 
   const q = sessionQuery.trim().toLowerCase()
   const primaryCards: Child[] = []
@@ -2608,7 +2668,7 @@ function chatIconButton(icon: string, label: string, action: () => void, props: 
 
 async function copyReply(text: string, label = '已复制回复'): Promise<void> {
   try {
-    await navigator.clipboard.writeText(text)
+    await copyText(text)
     toast(label)
   } catch {
     toast('无法访问剪贴板，可长按内容手动复制', 'error')
@@ -2715,7 +2775,7 @@ function openExternalImageViewer(url: string, alt: string): void {
 function openArtifactViewer(item: ToolArtifactItem): void {
   const api = state.api
   const session = state.session
-  const dialog = el('dialog', { class: 'artifact-viewer', 'aria-label': item.name })
+  const dialog = el('dialog', { class: 'artifact-viewer' + (item.kind === 'text' ? ' document-preview' : ''), 'aria-label': item.name })
   let aborted = false
   let objectUrl: string | null = null
   const close = () => {
@@ -2725,6 +2785,7 @@ function openArtifactViewer(item: ToolArtifactItem): void {
     dialog.remove()
   }
   dialog.addEventListener('cancel', (event) => { event.preventDefault(); close() })
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) close() })
 
   const hasLocalDiff = Boolean((item.diffLines && item.diffLines.length > 0) || item.content !== undefined)
   let mode: 'diff' | 'full' | 'markdown' = hasLocalDiff && item.kind === 'text' ? 'diff' : 'full'
@@ -2739,8 +2800,10 @@ function openArtifactViewer(item: ToolArtifactItem): void {
   const subtitle = el('span', { text: item.path })
   const body = el('div', { class: 'artifact-viewer-body' })
   const copyBtn = button('复制', () => {
-    const text = remoteData?.text ?? item.content ?? item.diffLines?.map((l) => (l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' ') + l.text).join('\n') ?? item.path
-    void copyReply(text, '已复制内容')
+    const text = mode === 'diff'
+      ? item.content ?? item.diffLines?.map((l) => (l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' ') + l.text).join('\n')
+      : remoteData?.text
+    void copyReply(text ?? item.path, text === undefined ? '已复制路径' : '已复制内容')
   }, { type: 'button', class: 'icon-button' })
 
   dialog.append(
@@ -2762,6 +2825,7 @@ function openArtifactViewer(item: ToolArtifactItem): void {
   function draw(): void {
     const nodes: Child[] = []
     const tabs: Array<[typeof mode, string]> = []
+    copyBtn.textContent = mode === 'diff' || remoteData?.text !== undefined ? '复制' : '复制路径'
     if (hasLocalDiff) tabs.push(['diff', item.action === 'write' ? '本次写入' : '变更 Diff'])
     if (isMarkdownFile && remoteData?.text) tabs.push(['markdown', '渲染视图'])
     tabs.push(['full', item.kind === 'image' || item.kind === 'video' || item.kind === 'audio' ? artifactKindLabel(item.kind) + '预览' : '完整文件'])
@@ -2902,7 +2966,7 @@ function openArtifactViewer(item: ToolArtifactItem): void {
 
 function openSessionArtifactsSheet(): void {
   const items = collectSessionArtifacts(state.messages)
-  const dialog = el('dialog', { class: 'ticket-sheet', 'aria-labelledby': 'session-artifacts-title' })
+  const dialog = el('dialog', { class: 'ticket-sheet composer-sheet', 'aria-labelledby': 'session-artifacts-title' })
   const close = () => { dialog.close(); dialog.remove() }
   dialog.addEventListener('cancel', (event) => { event.preventDefault(); close() })
   dialog.addEventListener('click', (event) => { if (event.target === dialog) close() })
@@ -2941,7 +3005,14 @@ function openSessionArtifactsSheet(): void {
 function conversationRows(messages: Message[]): HTMLElement[] {
   const rows: HTMLElement[] = []
   let previous = 0
-  for (const message of messages) {
+  for (const row of groupConversationSteps(messages)) {
+    if (Array.isArray(row)) {
+      const last = row[row.length - 1]
+      rows.push(row.length === 1 ? messageNode(last) : stepGroupNode(row, state.running && last === messages.at(-1)))
+      previous = last.at
+      continue
+    }
+    const message = row
     if (message.role === 'user' && message.at - previous >= 5 * 60_000) {
       const date = new Date(message.at)
       if (Number.isFinite(date.getTime())) {
@@ -2957,7 +3028,44 @@ function conversationRows(messages: Message[]): HTMLElement[] {
   return rows
 }
 
-function messageNode(message: Message): HTMLElement {
+function messageDisclosure(keys: string[], icon: string, label: string, panel: HTMLElement, populate?: () => HTMLElement[]) {
+  const toggle = button('', () => {
+    const transcript = toggle.closest<HTMLElement>('.transcript')
+    const top = toggle.getBoundingClientRect().top
+    const expand = panel.hidden
+    for (const key of keys) {
+      if (expand) expandedMessages.add(key)
+      else expandedMessages.delete(key)
+    }
+    update(expand)
+    if (transcript) {
+      // Keep the tapped header in view even when collapsing a long, scrolled group.
+      transcript.scrollTop += toggle.getBoundingClientRect().top - top
+      historyScrollPositions.set(transcript, transcript.scrollTop)
+    }
+  }, { type: 'button', class: 'msg-disclosure' })
+  toggle.append(tabIcon(icon), el('span', { class: 'step-label', text: label }),
+    el('span', { class: 'chevron', 'aria-hidden': 'true' }))
+  function update(expanded: boolean) {
+    toggle.setAttribute('aria-expanded', String(expanded))
+    panel.hidden = !expanded
+    if (populate) panel.replaceChildren(...(expanded ? populate() : []))
+  }
+  // Splitting a group on failure must not open the individual logs.
+  update(populate ? keys.some(key => expandedMessages.has(key)) : expandedMessages.has(keys[0]))
+  return toggle
+}
+
+function stepGroupNode(steps: Message[], running: boolean): HTMLElement {
+  // A history prepend can change the first step, while a live event changes the last.
+  const keys = steps.map(step => 'steps:' + transcriptMessageKey(step))
+  const panel = el('div', { class: 'step-list' })
+  const toggle = messageDisclosure(keys, 'list', stepSummary(steps, running), panel,
+    () => steps.map(step => messageNode(step, true)))
+  return el('div', { class: 'msg-steps', 'data-msg': keys[0] }, toggle, panel)
+}
+
+function messageNode(message: Message, nested = false): HTMLElement {
   const key = transcriptMessageKey(message)
   const cls = 'msg msg-' + message.role + (message.failed ? ' failed' : '') + (message.open ? ' streaming' : '')
   const body = message.role === 'assistant'
@@ -2965,34 +3073,17 @@ function messageNode(message: Message): HTMLElement {
     : el('div', { class: 'msg-body', text: message.text })
   if (message.role === 'reason' || message.role === 'tool') {
     const isReason = message.role === 'reason'
-    const label = el('span')
-    const toggle = button('', () => {
-      const transcript = toggle.closest<HTMLElement>('.transcript')
-      const top = transcript?.scrollTop ?? 0
-      if (expandedMessages.has(key)) expandedMessages.delete(key)
-      else expandedMessages.add(key)
-      update()
-      if (transcript) {
-        transcript.scrollTop = top
-        // A shorter panel may clamp scrollTop; that isn't an upward gesture.
-        historyScrollPositions.set(transcript, transcript.scrollTop)
-      }
-    }, { type: 'button', class: 'msg-disclosure' })
-    toggle.append(tabIcon(isReason ? 'thought' : 'terminal'), label)
-    function update(): void {
-      const expanded = expandedMessages.has(key)
-      toggle.setAttribute('aria-expanded', String(expanded))
-      body.hidden = !expanded
-      if (isReason) {
-        const summary = formatThoughtSummary(message)
-        label.textContent = expanded ? summary.replace(/ ›$/, '') + ' ▾' : summary
-      } else label.textContent = `${message.toolTitle ?? '工具调用'} ${expanded ? '▴' : '▾'}`
-    }
-    update()
-    const artifactCards = !isReason && message.artifacts && message.artifacts.length > 0
+    const label = isReason ? formatThoughtSummary(message).replace(/ ›$/, '') : message.toolTitle ?? '工具调用'
+    const artifactCards = message.artifacts?.length
       ? el('div', { class: 'tool-artifact-list' }, ...message.artifacts.map(toolArtifactCardNode))
       : null
-    return el('div', { class: cls, 'data-msg': key }, toggle, artifactCards, body)
+    const panel = !nested && artifactCards ? el('div', {}, artifactCards, body) : body
+    // Keep an open single step visible if more steps arrive while it is being read.
+    const keys = nested ? [key] : [key, 'steps:' + key]
+    const toggle = messageDisclosure(keys, isReason ? 'thought' : 'terminal',
+      message.toolIssue ? message.toolIssue + ' · ' + label : label, panel)
+    if (message.toolIssue) toggle.classList.add('step-issue')
+    return el('div', { class: cls, 'data-msg': key }, toggle, nested ? artifactCards : null, panel)
   }
   const role = message.role === 'assistant' ? agentLabel(state.session?.agent ?? '') : message.role === 'user' ? '我' : '系统'
   return el('div', { class: cls, 'data-msg': key },
@@ -3028,13 +3119,14 @@ function cardNode(card: InputCard): HTMLElement {
       const node = button(option.label, () => {
         const picked = new Set(question.multi ? (selections.get(question.id) ?? []) : [])
         if (question.multi && picked.has(option.id)) picked.delete(option.id)
-        else { picked.clear(); picked.add(option.id) }
+        else picked.add(option.id)
         selections.set(question.id, picked)
         for (const entry of optionButtons) {
           const id = entry.dataset.optionId ?? ''
           entry.classList.toggle('picked', picked.has(id))
+          entry.setAttribute('aria-pressed', String(picked.has(id)))
         }
-      }, { class: 'choice' })
+      }, { class: 'choice', 'aria-pressed': 'false' })
       node.dataset.optionId = option.id
       return node
     })
@@ -3103,13 +3195,18 @@ function openComposerSheet(title: string, trigger: string, options: (close: () =
     dialog.remove()
     rootNode().querySelector<HTMLElement>(`.${trigger}`)?.focus({ preventScroll: true })
   }
+  const body = el('div', { class: 'ticket-sheet-body composer-options' }, ...options(close))
   composerSheet = { session: sessionGeneration, close }
+  if (trigger === 'composer-model') {
+    // 弹层挂在 document.body，页面 render 不会更新其内容。
+    composerSheet.refreshModels = () => { clear(body); append(body, options(close)) }
+  }
   dialog.addEventListener('cancel', event => { event.preventDefault(); close() })
   dialog.addEventListener('click', event => { if (event.target === dialog) close() })
   dialog.append(el('div', {},
     el('div', { class: 'ticket-sheet-header row-between' },
       el('h2', { id: 'composer-sheet-title', text: title }), button('关闭', close, { class: 'ghost' })),
-    el('div', { class: 'ticket-sheet-body composer-options' }, ...options(close)),
+    body,
   ))
   document.body.append(dialog)
   dialog.showModal()
@@ -3123,11 +3220,48 @@ function composerOption(label: string, description: string, badge: string, actio
   )
 }
 
+function modelSheetOptions(close: () => void): Child[] {
+  if (controlsBusy) return [el('p', { class: 'notice', role: 'status', text: '正在读取模型目录…' })]
+  const session = state.session
+  if (!session) return []
+  const models = state.controls?.models ?? []
+  const { id, preset } = sessionModelInfo(session, roster, state.controls, state.modelChoice, state.effortChoice)
+  const choose = (model?: SessionControls['models'][number]) => {
+    state.modelChoice = model?.id ?? ''
+    if (!model?.efforts.includes(state.effortChoice)) state.effortChoice = ''
+    close()
+    render()
+    rootNode().querySelector<HTMLElement>('.composer-model')?.focus({ preventScroll: true })
+  }
+  return [
+    preset ? el('p', { class: 'notice', text: '智能体预设为 ' + preset + '，会话当前模型尚未确认。' }) : null,
+    controlsError ? el('p', { class: 'notice', role: 'status', text: controlsError }) : null,
+    ...models.map(entry => {
+      const label = shortModelLabel(entry.label)
+      const duplicate = models.some(other => other.id !== entry.id && shortModelLabel(other.label) === label)
+      return composerOption(label, duplicate ? entry.id : '', entry.id === id ? '当前' : '', () => choose(entry))
+    }),
+    state.modelChoice || state.effortChoice ? button('沿用会话模型', () => choose(), { class: 'ghost' }) : null,
+    models.length ? null : button('重新读取模型', () => { void refreshControls(true) }, { class: 'ghost' }),
+  ]
+}
+
 function sessionView(): Child[] {
   const session = state.session
   if (!session) { state.view = 'sessions'; return sessionsView() }
   const generation = sessionGeneration
   const cards = pendingInputs.cards(session)
+  const empty = !historyPageNotice && isWelcomeEmpty(historyStatus, historyItemCount, state.messages.length, Boolean(state.historyCursor))
+  const pendingOnly = empty && cards.length > 0
+  const member = session.agent === 'dsh' ? roster.find(row =>
+    row.deviceId === session.deviceId && row.directSessionId === session.sessionId) : undefined
+  const name = member?.name.trim() || agentLabel(session.agent)
+  const profile = el('div', { class: 'session-profile' },
+    el('div', {},
+      (member && directoryAvatar(member)) || el('span', { class: 'avatar', 'aria-hidden': 'true' },
+        member ? Array.from(name)[0]?.toUpperCase() : tabIcon('terminal')),
+      el('strong', { text: name }),
+      el('small', { text: deviceName(session.deviceId) })))
   const sessionArtifactCount = collectSessionArtifacts(state.messages).length
   const peerManaged = session.deviceId ? managedSessionsForDevice(session.deviceId).managedRows.filter(r => r.sessionId !== session.sessionId) : []
   const openManagedPeersSheet = () => openComposerSheet('工作区会话', 'session-more', close =>
@@ -3149,12 +3283,9 @@ function sessionView(): Child[] {
   const header = topbar(sessionTitle(session), agentLabel(session.agent) + ' · ' + (state.running ? '运行中' : '空闲'), [
     chatIconButton('more', '会话详情', openDetails, { class: 'nav-action session-more', 'aria-haspopup': 'dialog' }),
   ], backButton('sessions'))
-  const controls = state.controls
-  const currentModel = state.modelChoice || controls?.current.model || ''
-  const modelLabel = shortModelLabel(controls?.models.find(model => model.id === currentModel)?.label || currentModel || '会话模型')
-  const efforts = effectiveEfforts(controls, state.modelChoice)
-  const currentEffort = state.effortChoice || (state.modelChoice && state.modelChoice !== controls?.current.model ? '' : controls?.current.reasoning ?? '')
-  const effortActive = Boolean(currentEffort && currentEffort !== 'off' && efforts.includes(currentEffort))
+  const { label, preset, efforts, effort: currentEffort } = sessionModelInfo(session, roster, state.controls, state.modelChoice, state.effortChoice)
+  const modelLabel = label ? shortModelLabel(label) : controlsBusy ? '正在读取…' : preset ? '预设 · ' + preset.split('/').pop() : '会话模型'
+  const effortActive = Boolean(currentEffort && currentEffort !== 'off')
   const stop = state.running && can(state.capability, 'interrupt')
 
   const filePickers = [
@@ -3189,26 +3320,8 @@ function sessionView(): Child[] {
       close()
       rootNode().querySelector<HTMLInputElement>(`[data-attachment-picker="${index}"]`)?.click()
     }))), { class: 'composer-add', 'aria-haspopup': 'dialog', disabled: state.uploading || state.attachments.length >= 8 || state.busy })
-  const model = button('', () => openComposerSheet('本次发送模型', 'composer-model', close => {
-    const models = controls?.models ?? []
-    if (models.length === 0) return [button('读取模型', () => { close(); void refreshControls(true) }, { class: 'ghost' })]
-    return [
-      ...models.map(entry => composerOption(shortModelLabel(entry.label), '', entry.id === currentModel ? '当前' : '', () => {
-        state.modelChoice = entry.id
-        if (!entry.efforts.includes(state.effortChoice)) state.effortChoice = ''
-        close()
-        render()
-        rootNode().querySelector<HTMLElement>('.composer-model')?.focus({ preventScroll: true })
-      })),
-      state.modelChoice ? button('沿用会话模型', () => {
-        state.modelChoice = ''
-        state.effortChoice = ''
-        close()
-        render()
-        rootNode().querySelector<HTMLElement>('.composer-model')?.focus({ preventScroll: true })
-      }, { class: 'ghost' }) : null,
-    ]
-  }), { class: 'composer-model', 'aria-haspopup': 'dialog', 'aria-label': `选择模型：${modelLabel}` })
+  const model = button('', () => openComposerSheet('本次发送模型', 'composer-model', modelSheetOptions),
+    { class: 'composer-model', 'aria-haspopup': 'dialog', 'aria-label': `选择模型：${modelLabel}` })
   model.append(el('span', { text: modelLabel }), tabIcon('down'))
   const effort = button('', () => openComposerSheet('深度思考强度', 'composer-effort', close =>
     buildEffortSheetOptions(efforts, currentEffort).map(option => composerOption(option.label, option.description, option.badge, () => {
@@ -3236,25 +3349,28 @@ function sessionView(): Child[] {
 
   return [
     header,
-    cards.length > 0 ? el('div', { class: 'session-pending' }, ...cards.map(cardNode)) : null,
+    cards.length > 0 ? el('div', { class: 'session-pending' + (pendingOnly ? ' pending-only' : '') },
+      pendingOnly ? profile : null, ...cards.map(cardNode)) : null,
     (() => {
       const forward = historyLoadsForward(session.agent)
       const loadMoreBtn = state.historyCursor && !olderRequest && historyStatus !== 'loading'
         ? button(forward ? '加载后续对话' : '加载更早对话', () => { void loadOlder() }, { type: 'button', class: 'history-load-more' })
         : null
       return el('div', { class: 'transcript', tabindex: 0, 'aria-label': reachedHistoryStart ? '对话记录，已加载全部历史' : '对话记录' },
+        cards.length ? null : profile,
         el('p', { role: 'status', class: 'history-indicator', text: olderRequest ? (forward ? '正在同步后续对话…' : '正在同步更早对话…') : historyPageNotice }),
         forward ? null : loadMoreBtn,
         ...conversationRows(state.messages),
         forward ? loadMoreBtn : null,
         historyStatus === 'loading' ? el('p', { role: 'status', class: 'notice', text: '正在读取历史…' }) : null,
-      historyStatus === 'error' ? el('div', { class: 'card' },
-        el('p', { role: 'status', class: 'banner error', text: historyError }),
-        button('重试读取历史', () => { void reloadTranscript() }, { class: 'block' })) : null,
-        ...(!historyPageNotice && isWelcomeEmpty(historyStatus, historyItemCount, state.messages.length, Boolean(state.historyCursor)) ? [el('div', { class: 'chat-welcome card' },
-          el('h2', { text: '开始对话' }), ...WELCOME_STARTERS.map(starter => button(starter, () => {
-            draft = fillWelcomeStarter(input, starter)
-          })))] : []),
+        historyStatus === 'error' ? el('div', { class: 'card' },
+          el('p', { role: 'status', class: 'banner error', text: historyError }),
+          button('重试读取历史', () => { void reloadTranscript() }, { class: 'block' })) : null,
+        empty && !cards.length ? el('div', { class: 'chat-welcome' },
+          el('h2', { text: '开始对话' }),
+          ...WELCOME_STARTERS.map(starter => el('button', {
+            type: 'button', onClick: () => { draft = fillWelcomeStarter(input, starter) },
+          }, starter, tabIcon('send')))) : null,
       )
     })(),
     el('div', { class: 'session-composer' },
@@ -3271,6 +3387,7 @@ function controlsView(): Child[] {
   const capability = state.capability
   const controls = state.controls
   const current = controls?.current ?? {}
+  const choice = session && sessionModelInfo(session, roster, controls, state.modelChoice, state.effortChoice)
   const tunables = capability?.tunables ?? []
   const counts = session?.counts ?? {}
   const unavailable = capability?.unavailable
@@ -3280,21 +3397,20 @@ function controlsView(): Child[] {
 
   return [
     topbar('控制项', session ? sessionTitle(session) : '未选择会话', [
-      button('刷新', () => { void refreshControls(true) }, { class: 'icon-button' }),
+      button('刷新', () => { void refreshControls(true) }, { class: 'icon-button', disabled: controlsBusy }),
     ], backButton('session')),
     el('div', { class: 'card' },
       el('h2', { text: '本次发送' }),
-      el('p', { class: 'empty', text: '模型：' + (state.modelChoice || current.model || '沿用会话默认') }),
-      el('p', { class: 'empty', text: '思考强度：' + (state.effortChoice || current.reasoning || '默认') }),
+      el('p', { class: 'empty', text: '模型：' + (choice?.id || '沿用会话默认') }),
+      choice?.preset ? el('p', { class: 'notice', text: '智能体预设为 ' + choice.preset + '，会话当前模型尚未确认。' }) : null,
+      el('p', { class: 'empty', text: '思考强度：' + (choice?.effort ? effortLabel(choice.effort) : '默认') }),
       el('p', { class: 'notice', text: '模型与思考强度按「本次发送」生效；回会话页选择。' }),
     ),
     el('div', { class: 'card' },
       el('h2', { text: '模型目录（' + (controls?.models.length ?? 0) + '）' }),
-      ...(controls === null
-        ? [el('p', { class: 'empty', text: '尚未读取到模型列表。' })]
-        : controls.models.length === 0
-          ? [el('p', { class: 'empty', text: '此会话未上报模型目录。' })]
-          : [
+      ...(controlsBusy || !controls?.models.length
+        ? [el('p', { class: 'empty', role: 'status', text: controlsBusy ? '正在读取模型目录…' : controlsError })]
+        : [
             ...controls.models.slice(0, 12).map((model) => el('div', { class: 'row-between' },
               el('div', { class: 'label' },
                 el('strong', { text: model.label }),
@@ -3303,7 +3419,7 @@ function controlsView(): Child[] {
               el('span', { class: 'chip' + (model.id === current.model ? ' on' : ''), text: model.id === current.model ? '当前' : '可选' }),
             )),
             ...(controls.models.length > 12
-              ? [el('p', { class: 'notice', text: '另有 ' + (controls.models.length - 12) + ' 个模型，可在会话页下拉框选择。' })]
+              ? [el('p', { class: 'notice', text: '另有 ' + (controls.models.length - 12) + ' 个模型，可在会话页选择。' })]
               : []),
           ]),
     ),
@@ -3391,11 +3507,19 @@ function groupStateLabel(value: string): string {
   if (value === 'idle') return '空闲'
   if (value === 'running') return '进行中'
   if (value === 'closed') return '已结束'
+  if (value === 'stopped') return '已停止'
   return value || '未知'
 }
 
 function accountUsable(): boolean {
   return !!state.account && state.account.expiresAt > Date.now()
+}
+
+function dismissPreview(): boolean {
+  const preview = document.querySelector<HTMLDialogElement>('dialog.artifact-viewer[open], dialog[aria-labelledby="session-artifacts-title"][open]')
+  if (!preview) return false
+  preview.dispatchEvent(new Event('cancel', { cancelable: true }))
+  return true
 }
 
 async function watchForegroundLock(): Promise<void> {
@@ -3407,8 +3531,11 @@ async function watchForegroundLock(): Promise<void> {
       if (!away) return
       away = false
       void registerDevicePush()
-      document.getElementById('bridge-workbench')?.remove()
       if (!state.config?.lock) return
+      closeQrScanner()
+      closeBridgeWorkbench()
+      dismissPreview()
+      resetPin()
       state.view = 'lock'
       render()
     })
@@ -3441,7 +3568,7 @@ function confirmInApp(title: string, message: string, label = '继续'): Promise
       el('div', { class: 'ticket-sheet-body' },
         el('p', { id: 'app-confirm-message', text: message }),
         el('div', { class: 'choices' }, button('取消', cancel, { autofocus: true }),
-          button(label, () => finish(true), { class: label === '解除' ? 'danger' : 'primary' }))),
+          button(label, () => finish(true), { class: label === '解除' || label === '清除' ? 'danger' : 'primary' }))),
     )
     document.body.append(dialog)
     dialog.showModal()
@@ -4309,16 +4436,22 @@ function groupsView(): Child[] {
       kind: 'group' as const, ticketRoom: true, id, task,
     })), 'ticketRoom')
     return [
-      ...chatCenterHeader('工单关联会话'),
-      el('section', { class: 'card room-list' },
-        boardError ? el('p', { class: 'banner error', text: boardError }) : null,
-        ...rooms.map(({ id, task }) => el('button', { type: 'button', class: 'session', onClick: () => { void openRoom(id, 'ticketRoom') } },
-          el('span', { class: 'node-icon' }, tabIcon('board')),
-          el('span', { class: 'copy' }, el('strong', { text: task.title }), el('span', { text: task.id })),
-          el('span', { class: 'chevron', 'aria-hidden': 'true' }))),
-        rooms.length ? null : el('p', { class: 'empty', text: !phoneApi() ? '请先扫描电脑配对码。'
-          : !boardLoaded && !boardError ? '正在读取工单群…' : '暂无已关联群聊的工单。' }),
-      ),
+      ...chatCenterHeader(rooms.length ? `${rooms.length} 个工单群` : '工单关联会话'),
+      boardError ? el('p', { class: 'banner error', text: boardError }) : null,
+      rooms.length ? el('section', { class: 'card room-list', 'aria-label': '工单群列表' },
+        ...rooms.map(({ id, task }) => {
+          const status = BOARD_STATUS_LABELS[task.status] ?? task.status
+          return el('button', { type: 'button', class: 'session', onClick: () => { void openRoom(id, 'ticketRoom') } },
+            el('span', { class: 'node-icon' }, tabIcon('board')),
+            el('span', { class: 'copy' },
+              el('strong', { text: task.title }),
+              task.detail && task.detail !== task.title ? el('span', { class: 'room-preview', text: task.detail }) : null,
+              el('span', { text: [status, deviceName(task.deviceId), task.id].filter(Boolean).join(' · ') })),
+            el('span', { class: 'chevron', 'aria-hidden': 'true' }))
+        }),
+      ) : !boardError ? el('div', { class: 'directory-empty', role: 'status' }, tabIcon('board'),
+        el('p', { text: !phoneApi() ? '请先扫描电脑配对码。' : !boardLoaded ? '正在读取工单群…' : '暂无关联的工单群' }),
+        phoneApi() && boardLoaded ? button('查看工单', () => switchTab('board'), { class: 'primary' }) : null) : null,
     ]
   }
   const account = state.account
@@ -4353,9 +4486,10 @@ function groupsView(): Child[] {
     rooms.length ? el('section', { class: 'card room-list', 'aria-label': '群聊列表' }, ...rooms)
       : el('div', { class: 'directory-empty', role: 'status' }, tabIcon('chat'),
         el('p', { text: roomListBusy ? '正在读取群聊…' : '还没有群聊' }),
-        !roomListBusy ? button('新建群聊', openGroupNew, { class: 'ghost' }) : null),
+        !roomListBusy ? el('small', { text: '选择 2 至 4 名成员，围绕同一个问题讨论。' }) : null,
+        !roomListBusy ? button('新建群聊', openGroupNew, { class: 'primary' }) : null),
     account && accountUsable() ? el('p', {
-      class: 'notice', text: '账号会话将于 ' + new Date(account.expiresAt).toLocaleString('zh-CN') + ' 到期。届时请重新生成 ticket。',
+      class: 'notice', text: '账号会话将于 ' + new Date(account.expiresAt).toLocaleString('zh-CN') + ' 到期。届时请使用新票据登录。',
     }) : null,
   ]
 }
@@ -4373,8 +4507,14 @@ function groupMessageNode(room: DiscussionRoom, message: DiscussionRoom['message
 }
 
 function groupMessageNodes(room: DiscussionRoom): HTMLElement[] {
-  return room.messages.length ? room.messages.map(message => groupMessageNode(room, message))
-    : [el('p', { class: 'empty', text: '暂无群聊消息。' })]
+  if (!room.messages.length) return [el('p', { class: 'empty', text: '暂无群聊消息。' })]
+  const moderator = room.members.find(member => member.id === room.moderatorId)
+  const profile = el('div', { class: 'session-profile' },
+    el('div', {},
+      el('span', { class: 'avatar', 'aria-hidden': 'true' }, tabIcon('chat')),
+      el('strong', { text: room.title }),
+      el('small', { text: room.members.length + ' 位成员' + (moderator ? ' · ' + moderator.name + ' 主持' : '') })))
+  return [profile, ...room.messages.map(message => groupMessageNode(room, message))]
 }
 
 const canComposeGroup = (room: DiscussionRoom) => room.state === 'idle' && !room.cleared && room.rounds < 3
@@ -4383,9 +4523,15 @@ const groupProgress = (room: DiscussionRoom) => groupStateLabel(room.state) + ' 
 
 function updateGroupMessages(room: DiscussionRoom): void {
   const app = rootNode()
-  app.querySelector('[data-group-transcript]')?.replaceChildren(...groupMessageNodes(room))
+  const transcript = app.querySelector<HTMLElement>('[data-group-transcript]')
+  if (transcript) {
+    const top = transcript.scrollTop
+    const follow = transcript.scrollHeight - transcript.clientHeight - top <= 24
+    transcript.replaceChildren(...groupMessageNodes(room))
+    transcript.scrollTop = follow ? transcript.scrollHeight : top
+  }
   const send = app.querySelector<HTMLButtonElement>('[data-group-send]')
-  if (send) send.disabled = !canComposeGroup(room)
+  if (send) send.disabled = state.groupBusy || !canComposeGroup(room) || !state.groupDraft.trim()
   const retention = app.querySelector('[data-group-retention]')
   if (retention) retention.textContent = groupRetention(room)
   const progress = app.querySelector('[data-group-progress]')
@@ -4413,11 +4559,14 @@ function groupRoomView(ticketHeader?: HTMLElement): Child[] {
   }))
   const composable = canComposeGroup(room)
   const input = el('input', {
-    type: 'text',
+    type: 'text', 'aria-label': '群聊消息',
     placeholder: '补充问题，由主持人继续组织…',
     value: state.groupDraft,
     maxlength: 8192,
-    onInput: (event: Event) => { state.groupDraft = (event.target as HTMLInputElement).value },
+    onInput: (event: Event) => {
+      state.groupDraft = (event.target as HTMLInputElement).value
+      send.disabled = !state.room || !canComposeGroup(state.room) || state.groupBusy || !state.groupDraft.trim()
+    },
   }) as HTMLInputElement
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) void sendGroupMessage()
@@ -4425,14 +4574,16 @@ function groupRoomView(ticketHeader?: HTMLElement): Child[] {
   const send = button(state.groupBusy ? '发送中…' : '发送', () => { void sendGroupMessage() }, {
     class: 'primary',
     'data-group-send': '',
-    disabled: !composable || state.groupBusy,
+    disabled: !composable || state.groupBusy || !state.groupDraft.trim(),
   })
+  const transcript = el('div', { class: 'transcript', 'data-group-transcript': '' }, ...groupMessageNodes(room))
+  queueMicrotask(() => { if (transcript.isConnected) transcript.scrollTop = transcript.scrollHeight })
   return [
     header,
     ...(state.groupError ? [el('div', { class: 'banner error', text: state.groupError })] : []),
-    el('div', { class: 'stat-row' }, ...members),
+    el('div', { class: 'stat-row room-members', 'aria-label': '群成员' }, ...members),
     el('p', { class: 'notice', 'data-group-retention': '', text: groupRetention(room) }),
-    el('div', { class: 'transcript', 'data-group-transcript': '' }, ...groupMessageNodes(room)),
+    transcript,
     el('div', { class: 'composer-wrap' },
       el('div', { class: 'composer' }, input, send),
     ),
@@ -4500,6 +4651,9 @@ async function previewGroup(): Promise<void> {
     if (!preview) { toast('预览结果无法识别', 'error'); return }
     state.groupPreview = preview
   })
+  if (state.view === 'groupNew' && state.groupPreview) {
+    rootNode().querySelector('#group-preview')?.scrollIntoView({ block: 'start' })
+  }
 }
 
 async function createGroup(): Promise<void> {
@@ -4530,32 +4684,36 @@ function groupNewView(): Child[] {
     setSessionCenterRoute('group')
     return groupsView()
   }
-  const header = topbar('新建群聊', '手机凭证 · 讨论模式', [], backButton(returnToGroups))
+  const header = topbar('新建群聊', '讨论模式', [], backButton(returnToGroups))
+  const invalidatePreview = (): void => {
+    state.groupPreview = null
+    previewNode?.remove()
+  }
   const titleInput = el('input', {
-    type: 'text', value: state.groupTitle, placeholder: '群聊标题', maxlength: 200,
-    onInput: (event: Event) => { state.groupTitle = (event.target as HTMLInputElement).value; state.groupPreview = null },
+    disabled: state.groupBusy, id: 'group-title', type: 'text', value: state.groupTitle, placeholder: '群聊标题', maxlength: 200,
+    onInput: (event: Event) => { state.groupTitle = (event.target as HTMLInputElement).value; invalidatePreview() },
   }) as HTMLInputElement
   const textInput = el('textarea', {
-    rows: 3, value: state.groupText, placeholder: '第一条消息：要讨论/执行什么？', maxlength: 8192,
-    onInput: (event: Event) => { state.groupText = (event.target as HTMLTextAreaElement).value; state.groupPreview = null },
+    disabled: state.groupBusy, id: 'group-topic', rows: 2, value: state.groupText, placeholder: '想讨论什么？', maxlength: 8192,
+    onInput: (event: Event) => { state.groupText = (event.target as HTMLTextAreaElement).value; invalidatePreview() },
   }) as HTMLTextAreaElement
   const chosen = chosenCatalog()
   const catalogRows = state.catalog.map((item) => {
     const picked = state.groupSelected.includes(item.id)
     return el('button', {
       class: 'session' + (picked ? ' picked' : ''), 'aria-pressed': picked,
-      onClick: () => { toggleGroupChoice(item.id) },
+      disabled: state.groupBusy, onClick: () => { toggleGroupChoice(item.id) },
     },
     el('span', { class: 'dot' + (picked ? ' online' : '') }),
     el('span', { class: 'copy' },
-      el('strong', { text: item.deviceName + ' · ' + agentLabel(item.agent) }),
+      el('strong', { text: item.deviceName + ' · ' + agentLabel(item.agent) + (chosen[0]?.id === item.id ? ' · 主持' : '') }),
       el('span', { text: item.model + (item.reasoningEfforts.length > 0 ? ' · 思考：' + item.reasoningEfforts.map(effortLabel).join(' / ') : '') }),
     ),
     )
   })
   const preview = state.groupPreview
   const previewNode = preview
-    ? el('div', { class: 'card' },
+    ? el('div', { class: 'card', id: 'group-preview' },
       el('h2', { text: '确认共享范围' }),
       el('p', { class: 'notice', text: '下面的内容与本群后续回复会交给所选设备及其模型服务。每位成员使用独立、无工具的讨论环境。' }),
       el('pre', { class: 'tool', text: preview.text }),
@@ -4581,12 +4739,13 @@ function groupNewView(): Child[] {
     el('div', { class: 'card' },
       el('h2', { text: '内容' }),
       el('div', { class: 'form' },
-        el('div', { class: 'field' }, el('label', { text: '标题' }), titleInput),
-        el('div', { class: 'field' }, el('label', { text: '第一条消息' }), textInput),
+        el('div', { class: 'field' }, el('label', { for: 'group-title', text: '标题' }), titleInput),
+        el('div', { class: 'field' }, el('label', { for: 'group-topic', text: '第一条消息' }), textInput),
       ),
     ),
     el('div', { class: 'card' },
-      el('h2', { text: '成员（已选 ' + chosen.length + '/4 · 第一项为主持人）' }),
+      el('h2', { class: 'member-caption' }, '成员',
+        el('span', { text: '已选 ' + chosen.length + '/4 · 首位为主持人' })),
       ...(catalogRows.length > 0 ? catalogRows : [el('p', { class: 'empty', text: roomListBusy ? '读取可用模型…' : '暂无可用模型；请返回群聊列表刷新。' })]),
       el('div', { class: 'choices' },
         button(state.groupBusy ? '读取中…' : '预览范围', () => { void previewGroup() }, {
@@ -4607,7 +4766,7 @@ function settingsView(): Child[] {
   const result = el('p', { class: 'empty', text: '' })
   const ticketInput = el('input', {
     type: 'text', autocomplete: 'off',
-    placeholder: '粘贴电脑端 npm run ticket 生成的 ticket / 深链',
+    placeholder: '粘贴配对链接或一次性票据', 'aria-label': '登录票据',
     value: '',
   }) as HTMLInputElement
   const accountResult = el('p', { class: 'empty', text: '' })
@@ -4620,7 +4779,7 @@ function settingsView(): Child[] {
           el('strong', { text: '已登录' }),
           el('span', { text: (account.name ? account.name + ' · ' : '') + '到期 ' + new Date(account.expiresAt).toLocaleString('zh-CN') }),
         ),
-        el('span', { class: 'chip on', text: 'ticket 会话' }),
+        el('span', { class: 'chip on', text: '票据登录' }),
       ),
       el('p', { class: 'notice', text: '退出后，需重新获取登录票据才能再次登录此账号。' }),
       button('退出群聊账号', () => { void logoutAccount() }, { class: 'block danger' }),
@@ -4630,11 +4789,11 @@ function settingsView(): Child[] {
       el('p', { class: 'empty', text: state.groupError || (phoneApi() ? '手机已配对，可直接进入群聊。' : '使用电脑端生成的配对链接或登录票据。') }),
       el('div', { class: 'form' },
         el('div', { class: 'field' },
-          el('label', { text: '配对链接 / 账号 ticket' }),
+          el('label', { text: '登录票据' }),
           ticketInput,
-          el('small', { text: '电脑端可用 npm run onboard 生成配对链接，或用 npm run ticket 生成 60 秒内有效的一次性票据。' }),
+          el('small', { text: '在电脑端获取配对链接或登录票据。票据在 60 秒内有效。' }),
         ),
-        button(state.accountBusy ? '处理中…' : '用配对链接 / ticket 登录', () => {
+        button(state.accountBusy ? '处理中…' : '登录群聊账号', () => {
           void (async () => {
             const raw = ticketInput.value.trim()
             if (/^marshal:\/\//i.test(raw)) {
@@ -4644,7 +4803,7 @@ function settingsView(): Child[] {
               return
             }
             const ticket = extractTicket(raw)
-            if (!ticket) { accountResult.textContent = '请粘贴配对链接或 ticket'; return }
+            if (!ticket) { accountResult.textContent = '请粘贴配对链接或登录票据'; return }
             accountResult.textContent = '正在登录…'
             const ok = await loginTicket(ticket)
             if (!ok) accountResult.textContent = '登录失败，请看下方提示。'
@@ -4666,10 +4825,11 @@ function settingsView(): Child[] {
         el('details', {},
           el('summary', { text: '高级：管理令牌' }),
           el('div', { class: 'field' }, tokenInput,
-            el('small', { text: '管理令牌能控制这台 Hub 上的全部设备。平时用配对码，不要把令牌留在手机上。' })),
+            el('small', { text: '管理令牌可控制全部设备。日常使用建议扫码配对。' })),
         ),
-        button('测试连接', () => { void testSettings(hubInput, tokenInput, result) }, { class: 'block' }),
-        button('保存', () => { void saveSettings(hubInput, tokenInput, result) }, { class: 'primary block' }),
+        el('div', { class: 'settings-actions' },
+          button('测试连接', () => { void testSettings(hubInput, tokenInput, result) }),
+          button('保存', () => { void saveSettings(hubInput, tokenInput, result) }, { class: 'primary' })),
         result,
       ),
     ),
@@ -4688,46 +4848,53 @@ function settingsView(): Child[] {
     el('div', { class: 'card' },
       el('h2', { text: '节点' }),
       el('div', { class: 'row-between' },
-        el('div', { class: 'label' }, el('strong', { text: '角色' }), el('span', { text: 'node（手机侧）' })),
+        el('div', { class: 'label' }, el('strong', { text: '角色' }), el('span', { text: '手机端' })),
         el('span', { class: 'chip on', text: '只出站' }),
       ),
       el('div', { class: 'row-between' },
-        el('div', { class: 'label' }, el('strong', { text: '连接' }), el('span', { text: 'HTTPS 直连 Hub · 原生 SSE' })),
+        el('div', { class: 'label' }, el('strong', { text: '连接' }), el('span', { text: 'HTTPS · SSE' })),
         el('span', { class: 'chip', text: '无入站端口' }),
       ),
-      el('p', { class: 'notice', text: '手机端只向 Hub 发起连接，不承载 hub，也不代替电脑执行会话。' }),
+      el('p', { class: 'notice', text: '会话在电脑上运行，手机用于查看进度和发送指令。' }),
     ),
     el('div', { class: 'card' },
       el('h2', { text: '关于' }),
-      el('p', { class: 'empty', text: APP_TITLE + ' · v' + APP_VERSION + ' · ' + (inNativeShell() ? '原生壳' : '浏览器预览') }),
+      el('p', { class: 'empty', text: APP_TITLE + '  ' + APP_VERSION + (inNativeShell() ? '' : ' · 浏览器预览') }),
       el('p', { class: 'notice', text: CLIENT_ONLY_NOTE }),
       el('div', { class: 'form' },
-        button('浏览器打开 Hub（群聊/账号登录）', () => { void openExternal(consoleUrl(config.hubUrl)) }, { class: 'block' }),
+        button('在浏览器中打开调度中心', () => { void openExternal(consoleUrl(config.hubUrl)) }, { class: 'block' }),
         button('清除本地数据', () => { void wipeData() }, { class: 'block danger' }),
       ),
     ),
   ]
 }
 
+function readSettings(hubInput: HTMLInputElement, tokenInput: HTMLInputElement, config: MarshalConfig) {
+  const hub = normalizeHubUrl(hubInput.value)
+  if (!hub.ok) return hub
+  const token = resolveSettingsToken({ typed: tokenInput.value, saved: config.token, previousHub: config.hubUrl, nextHub: hub.value })
+  if (!token.ok) return token
+  return { ok: true as const, hubUrl: hub.value, token: token.token }
+}
+
 async function testSettings(hubInput: HTMLInputElement, tokenInput: HTMLInputElement, result: HTMLElement): Promise<void> {
-  const parsed = readSetup(hubInput, tokenInput)
+  if (!state.config) return
+  const parsed = readSettings(hubInput, tokenInput, state.config)
   if (!parsed.ok) { result.textContent = parsed.error; return }
   result.textContent = '正在连接…'
-  const devices = await new MarshalApi({ hubUrl: parsed.hubUrl, token: parsed.token }).devices()
+  const devices = await new MarshalApi(parsed).devices()
   result.textContent = devices.ok ? '连接成功：' + devices.data.length + ' 台设备。' : devices.message
 }
 
 async function saveSettings(hubInput: HTMLInputElement, tokenInput: HTMLInputElement, result: HTMLElement): Promise<void> {
   const config = state.config
   if (!config) return
-  const hub = normalizeHubUrl(hubInput.value)
-  if (!hub.ok) { result.textContent = hub.error; return }
-  const token = resolveSettingsToken({ typed: tokenInput.value, saved: config.token, previousHub: config.hubUrl, nextHub: hub.value })
-  if (!token.ok) { result.textContent = token.error; return }
-  const hubChanged = hub.value !== config.hubUrl
+  const parsed = readSettings(hubInput, tokenInput, config)
+  if (!parsed.ok) { result.textContent = parsed.error; return }
+  const hubChanged = parsed.hubUrl !== config.hubUrl
   const patch = {
-    hubUrl: hub.value,
-    token: token.token,
+    hubUrl: parsed.hubUrl,
+    token: parsed.token,
     ...(hubChanged ? { account: null } : {}),
   }
   let next: MarshalConfig
@@ -4743,13 +4910,33 @@ async function saveSettings(hubInput: HTMLInputElement, tokenInput: HTMLInputEle
 }
 
 async function wipeData(): Promise<void> {
-  await accountLogin.clear()
+  if (!await confirmInApp('清除本地数据？', '这会移除这台手机的配对、账号和偏好设置。电脑上的会话和工单会保留。', '清除')) return
+  try {
+    await clearBridgeDevice()
+    await writePinGuard(null)
+    await accountLogin.clear()
+  } catch {
+    toast('未能清除全部本地数据，请重试', 'error')
+    return
+  }
+  sessionGeneration++
+  state.session = null
+  state.messages = []
+  state.attachments = []
+  draft = ''
+  roster = []
+  memoryEntries = []
+  memoryMember = null
+  resetPin()
   summaryCap.reset()
   clearConfigReadError()
   closeMainStream()
   resetGroups()
   clearTimeout(boardPoll)
   state.config = null
+  sessionCategory = 'single'
+  officeMode = true
+  managedFoldState.clear()
   applyTheme('system')
   state.api = null
   resetTicketBoard()
@@ -4787,6 +4974,21 @@ async function persistLock(lock: LockRecord | null): Promise<void> {
 }
 
 let pinBuffer = ''
+let checkingPin = false
+function resetPin(): void {
+  state.lockPurpose = 'unlock'
+  state.pinDraft = pinBuffer = state.pinError = ''
+}
+
+function cancelPin(): void {
+  if (checkingPin) return
+  const unlock = state.lockPurpose === 'unlock'
+  resetPin()
+  if (unlock) { render(); void exitApp(); return }
+  state.view = 'settings'
+  render()
+}
+
 function lockView(): Child[] {
   const dots = el('div', { class: 'pin-dots' })
   const title = ({
@@ -4795,7 +4997,7 @@ function lockView(): Child[] {
     'set-confirm': '再输入一次确认',
     disable: '输入当前 PIN 以关闭应用锁',
   } as const)[state.lockPurpose]
-  const message = el('p', { class: 'empty', text: state.pinError || title })
+  const message = el('p', { class: 'pin-prompt', role: 'status', text: state.pinError || title })
 
   const refreshDots = (): void => {
     clear(dots)
@@ -4827,7 +5029,8 @@ function lockView(): Child[] {
         return
       }
       await persistLock(await createLock(pin))
-      state.pinDraft = ''
+      if (state.lockPurpose !== purpose) return
+      resetPin()
       state.view = 'settings'
       render()
       toast('应用锁已开启')
@@ -4852,6 +5055,8 @@ function lockView(): Child[] {
     await writePinGuard(null)
     if (purpose === 'disable') {
       await persistLock(null)
+      if (state.lockPurpose !== purpose) return
+      resetPin()
       state.view = 'settings'
       render()
       toast('应用锁已关闭')
@@ -4863,25 +5068,27 @@ function lockView(): Child[] {
   }
 
   const press = (digit: string): void => {
-    if (pinBuffer.length >= 6) return
+    if (checkingPin || pinBuffer.length >= 6) return
     pinBuffer += digit
     refreshDots()
-    if (pinBuffer.length === 6) void finish().catch(() => {
+    if (pinBuffer.length < 6) return
+    checkingPin = true
+    void finish().catch(() => {
       pinBuffer = ''
       state.pinError = '未能保存本机应用锁，请重试。'
       render()
-    })
+    }).finally(() => { checkingPin = false })
   }
 
   const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
   refreshDots()
   return [el('div', { class: 'lock' },
     brand(),
-    dots,
     message,
+    dots,
     el('div', { class: 'keypad' },
       ...keys.map((digit) => el('button', { text: digit, onClick: () => press(digit) })),
-      el('button', { class: 'plain', text: '取消', onClick: () => { pinBuffer = ''; refreshDots() } }),
+      el('button', { class: 'plain', text: '取消', onClick: cancelPin }),
       el('button', { text: '0', onClick: () => press('0') }),
       el('button', { class: 'plain', text: '删除', onClick: () => { pinBuffer = pinBuffer.slice(0, -1); refreshDots() } }),
     ),

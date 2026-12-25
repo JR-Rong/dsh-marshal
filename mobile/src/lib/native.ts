@@ -26,6 +26,13 @@ async function applyStatusBar(): Promise<void> {
     await StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined)
   }
   if (Capacitor.getPlatform() === 'android') {
+    // Older EMUI paints the system bar in the OS theme even after a successful
+    // setBackgroundColor. Keep MainActivity's background and matching icons.
+    const ua = navigator.userAgent
+    if (/HUAWEI/i.test(ua) && /Android (?:[89]|1[0-4])\b/.test(ua)) {
+      await StatusBar.setStyle({ style: Style.Default }).catch(() => undefined)
+      return
+    }
     const color = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()
     await StatusBar.setBackgroundColor({ color }).catch(() => undefined)
   }
@@ -141,6 +148,20 @@ export async function watchBackButton(onConsume: () => boolean): Promise<() => v
  */
 export function enterConsole(url: string): void {
   window.location.assign(url)
+}
+
+// Android WebView can expose navigator.clipboard but deny user-initiated writes.
+// Only read in response to an explicit Paste action.
+export async function copyText(text: string): Promise<void> {
+  if (!inNativeShell()) return navigator.clipboard.writeText(text)
+  const { Clipboard } = await import('@capacitor/clipboard')
+  await Clipboard.write({ string: text })
+}
+
+export async function pasteText(): Promise<string> {
+  if (!inNativeShell()) return navigator.clipboard.readText()
+  const { Clipboard } = await import('@capacitor/clipboard')
+  return (await Clipboard.read()).value
 }
 
 /** 退出应用（Android 返回键在首页时使用）。 */
